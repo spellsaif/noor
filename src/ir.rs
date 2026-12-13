@@ -2,9 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
 use crate::typecheck::{
-    CallbackSig, EnumId, ListId, MonoEnumDef, MonoListDef, MonoStructDef, StructId, Type,
-    TypeDecl, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm,
-    TypedParam, TypedPattern, TypedProgram, TypedStmt,
+    ArenaRefId, CallbackSig, EnumId, HandleId, ListId, MapId, MonoArenaRefDef, MonoEnumDef,
+    MonoHandleDef, MonoListDef, MonoMapDef, MonoPoolDef, MonoSharedDef, MonoStructDef,
+    MonoWeakDef, PoolId, SharedId, StructId, Type, TypeDecl, TypedCallArg, TypedExpr,
+    TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm, TypedParam, TypedPattern,
+    TypedProgram, TypedStmt, WeakId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,6 +23,12 @@ pub struct IrProgram {
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
     pub lists: Vec<MonoListDef>,
+    pub arena_refs: Vec<MonoArenaRefDef>,
+    pub maps: Vec<MonoMapDef>,
+    pub handles: Vec<MonoHandleDef>,
+    pub pools: Vec<MonoPoolDef>,
+    pub shares: Vec<MonoSharedDef>,
+    pub weaks: Vec<MonoWeakDef>,
     pub decl_order: Vec<TypeDecl>,
     pub callbacks: Vec<IrLiftedCallback>,
     pub functions: Vec<IrFunction>,
@@ -139,6 +147,7 @@ pub enum IrStmt {
     },
     Break,
     Continue,
+    Scope(Vec<IrStmt>),
     Expr(IrExpr),
 }
 
@@ -275,6 +284,163 @@ pub enum IrExprKind {
         elem_ty: Type,
         callback: Box<IrCallArg>,
     },
+    SpanNew {
+        start: Box<IrExpr>,
+        len: Box<IrExpr>,
+    },
+    SpanStart {
+        expr: Box<IrExpr>,
+    },
+    SpanLen {
+        expr: Box<IrExpr>,
+    },
+    StringSlice {
+        s: Box<IrExpr>,
+        span: Box<IrExpr>,
+    },
+    ArenaNew,
+    ArenaAllocStr {
+        arena: Box<IrExpr>,
+        s: Box<IrExpr>,
+    },
+    ArenaSlice {
+        arena: Box<IrExpr>,
+        span: Box<IrExpr>,
+    },
+    ArenaBytesUsed {
+        arena: Box<IrExpr>,
+    },
+    ArenaAlloc {
+        arena: Box<IrExpr>,
+        elem_ty: Type,
+        ref_id: ArenaRefId,
+        val: Box<IrExpr>,
+    },
+    ArenaGet {
+        arena: Box<IrExpr>,
+        elem_ty: Type,
+        r: Box<IrExpr>,
+    },
+    ArenaSet {
+        arena: Box<IrExpr>,
+        elem_ty: Type,
+        r: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    ArenaWithMut {
+        arena: Box<IrExpr>,
+        elem_ty: Type,
+        r: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    MapNew {
+        map_id: MapId,
+    },
+    MapLen {
+        expr: Box<IrExpr>,
+    },
+    MapContains {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+    },
+    MapInsert {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    MapRemove {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+        option_enum: EnumId,
+    },
+    MapWith {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    MapWithMut {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    MapUpsert {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+        default_val: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    PoolNew {
+        pool_id: PoolId,
+    },
+    PoolLen {
+        expr: Box<IrExpr>,
+    },
+    PoolInsert {
+        pool: Box<IrExpr>,
+        val: Box<IrExpr>,
+        handle_id: HandleId,
+    },
+    PoolContains {
+        pool: Box<IrExpr>,
+        handle: Box<IrExpr>,
+    },
+    PoolRemove {
+        pool: Box<IrExpr>,
+        handle: Box<IrExpr>,
+        option_enum: EnumId,
+    },
+    PoolGet {
+        pool: Box<IrExpr>,
+        handle: Box<IrExpr>,
+    },
+    PoolWith {
+        pool: Box<IrExpr>,
+        handle: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    PoolWithMut {
+        pool: Box<IrExpr>,
+        handle: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    PoolWithPairMut {
+        pool: Box<IrExpr>,
+        h1: Box<IrExpr>,
+        h2: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    SharedNew {
+        shared_id: SharedId,
+        val: Box<IrExpr>,
+    },
+    SharedWith {
+        shared: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    SharedGet {
+        expr: Box<IrExpr>,
+    },
+    SharedDowngrade {
+        expr: Box<IrExpr>,
+        weak_id: WeakId,
+    },
+    SharedStrongCount {
+        expr: Box<IrExpr>,
+    },
+    SharedWeakCount {
+        expr: Box<IrExpr>,
+    },
+    WeakUpgrade {
+        weak: Box<IrExpr>,
+        shared_id: SharedId,
+        option_enum: EnumId,
+    },
+    WeakStrongCount {
+        expr: Box<IrExpr>,
+    },
+    WeakWeakCount {
+        expr: Box<IrExpr>,
+    },
     Clone {
         expr: Box<IrExpr>,
     },
@@ -332,6 +498,12 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
         structs: program.structs.clone(),
         enums: program.enums.clone(),
         lists: program.lists.clone(),
+        arena_refs: program.arena_refs.clone(),
+        maps: program.maps.clone(),
+        handles: program.handles.clone(),
+        pools: program.pools.clone(),
+        shares: program.shares.clone(),
+        weaks: program.weaks.clone(),
         decl_order: program.decl_order.clone(),
         callbacks,
         functions: ir_functions,
@@ -453,7 +625,13 @@ struct LowerCtx<'a> {
 impl<'a> LowerCtx<'a> {
     fn type_needs_drop(&self, ty: Type) -> bool {
         match ty {
-            Type::String | Type::List(_) => true,
+            Type::String
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Pool(_)
+            | Type::Shared(_)
+            | Type::Weak(_)
+            | Type::Arena => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
             Type::Enum(eid) => self.enums[eid.0].needs_drop,
             _ => false,
@@ -1108,6 +1286,54 @@ impl<'a> LowerCtx<'a> {
 
             TypedStmt::Match { expr, arms } => self.lower_match(expr, arms, out),
 
+            TypedStmt::With {
+                var_name,
+                init,
+                body,
+            } => {
+                let mut pre = Vec::new();
+                let mut post_writes = Vec::new();
+                let mut temp_drops = Vec::new();
+                let ir_init = self.lower_expr(
+                    init,
+                    true,
+                    &mut pre,
+                    &mut post_writes,
+                    &mut temp_drops,
+                )?;
+                out.extend(pre);
+                out.extend(post_writes);
+                out.extend(temp_drops);
+
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let local = self.alloc_local(var_name.clone(), Type::Arena, false, false);
+                let c_name = self.locals[local.0].c_name.clone();
+                self.states.insert(local, InitState::Owned);
+
+                let (mut inner_ir, inner_term) = self.lower_block(body, false)?;
+                let scope_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                if !inner_term {
+                    inner_ir.extend(self.emit_drops_for_locals(&scope_locals));
+                }
+                for id in scope_locals {
+                    self.states.remove(&id);
+                }
+
+                let mut wrapped = Vec::with_capacity(1 + inner_ir.len());
+                wrapped.push(IrStmt::Let {
+                    local,
+                    c_name,
+                    ty: Type::Arena,
+                    value: ir_init,
+                    drop_flags: Vec::new(),
+                });
+                wrapped.extend(inner_ir);
+                out.push(IrStmt::Scope(wrapped));
+                Ok(inner_term)
+            }
+
             TypedStmt::Break => {
                 let (loop_depth, _) = self
                     .loop_stack
@@ -1623,6 +1849,445 @@ impl<'a> LowerCtx<'a> {
 
             TypedExprKind::Callback { .. } | TypedExprKind::CallbackParam { .. } => {
                 unreachable!("callbacks are lowered via lower_call_args")
+            }
+
+            TypedExprKind::SpanNew { start, len } => {
+                let ir_start = self.lower_expr(start, false, pre, post_writes, temp_drops)?;
+                let ir_len = self.lower_expr(len, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SpanNew {
+                    start: Box::new(ir_start),
+                    len: Box::new(ir_len),
+                }
+            }
+
+            TypedExprKind::SpanStart { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SpanStart {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::SpanLen { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SpanLen {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::StringSlice { s, span } => {
+                is_owned_rvalue = true;
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_span = self.lower_expr(span, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringSlice {
+                    s: Box::new(ir_s),
+                    span: Box::new(ir_span),
+                }
+            }
+
+            TypedExprKind::ArenaNew => IrExprKind::ArenaNew,
+
+            TypedExprKind::ArenaAllocStr { arena, s } => {
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ArenaAllocStr {
+                    arena: Box::new(ir_arena),
+                    s: Box::new(ir_s),
+                }
+            }
+
+            TypedExprKind::ArenaSlice { arena, span } => {
+                is_owned_rvalue = true;
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                let ir_span = self.lower_expr(span, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ArenaSlice {
+                    arena: Box::new(ir_arena),
+                    span: Box::new(ir_span),
+                }
+            }
+
+            TypedExprKind::ArenaBytesUsed { arena } => {
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ArenaBytesUsed {
+                    arena: Box::new(ir_arena),
+                }
+            }
+
+            TypedExprKind::ArenaAlloc {
+                arena,
+                elem_ty,
+                ref_id,
+                val,
+            } => {
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ArenaAlloc {
+                    arena: Box::new(ir_arena),
+                    elem_ty: *elem_ty,
+                    ref_id: *ref_id,
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::ArenaGet { arena, elem_ty, r } => {
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                let ir_r = self.lower_expr(r, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ArenaGet {
+                    arena: Box::new(ir_arena),
+                    elem_ty: *elem_ty,
+                    r: Box::new(ir_r),
+                }
+            }
+
+            TypedExprKind::ArenaSet {
+                arena,
+                elem_ty,
+                r,
+                val,
+            } => {
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                let ir_r = self.lower_expr(r, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ArenaSet {
+                    arena: Box::new(ir_arena),
+                    elem_ty: *elem_ty,
+                    r: Box::new(ir_r),
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::ArenaWithMut {
+                arena,
+                elem_ty,
+                r,
+                callback,
+            } => {
+                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
+                let ir_r = self.lower_expr(r, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::ArenaWithMut {
+                    arena: Box::new(ir_arena),
+                    elem_ty: *elem_ty,
+                    r: Box::new(ir_r),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::MapNew { map_id } => {
+                is_owned_rvalue = true;
+                IrExprKind::MapNew { map_id: *map_id }
+            }
+
+            TypedExprKind::MapLen { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::MapLen {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::MapContains { map, key } => {
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
+                IrExprKind::MapContains {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                }
+            }
+
+            TypedExprKind::MapInsert { map, key, val } => {
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key =
+                    self.lower_expr(key, !key.ty.is_copy(), pre, post_writes, temp_drops)?;
+                let ir_val =
+                    self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                IrExprKind::MapInsert {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::MapRemove {
+                map,
+                key,
+                option_enum,
+            } => {
+                is_owned_rvalue = true;
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
+                IrExprKind::MapRemove {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::MapWith { map, key, callback } => {
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::MapWith {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::MapWithMut { map, key, callback } => {
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::MapWithMut {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::MapUpsert {
+                map,
+                key,
+                default_val,
+                callback,
+            } => {
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key =
+                    self.lower_expr(key, !key.ty.is_copy(), pre, post_writes, temp_drops)?;
+                let ir_def = self.lower_expr(
+                    default_val,
+                    !default_val.ty.is_copy(),
+                    pre,
+                    post_writes,
+                    temp_drops,
+                )?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::MapUpsert {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                    default_val: Box::new(ir_def),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::PoolNew { pool_id } => {
+                is_owned_rvalue = true;
+                IrExprKind::PoolNew { pool_id: *pool_id }
+            }
+
+            TypedExprKind::PoolLen { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PoolLen {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::PoolInsert {
+                pool,
+                val,
+                handle_id,
+            } => {
+                if let Some((root, _)) = self.extract_root_for_assign(pool) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.insert()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_val =
+                    self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                IrExprKind::PoolInsert {
+                    pool: Box::new(ir_pool),
+                    val: Box::new(ir_val),
+                    handle_id: *handle_id,
+                }
+            }
+
+            TypedExprKind::PoolContains { pool, handle } => {
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PoolContains {
+                    pool: Box::new(ir_pool),
+                    handle: Box::new(ir_h),
+                }
+            }
+
+            TypedExprKind::PoolRemove {
+                pool,
+                handle,
+                option_enum,
+            } => {
+                is_owned_rvalue = true;
+                if let Some((root, _)) = self.extract_root_for_assign(pool) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.remove()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PoolRemove {
+                    pool: Box::new(ir_pool),
+                    handle: Box::new(ir_h),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::PoolGet { pool, handle } => {
+                if consume_value && !ty.is_copy() {
+                    return Err(format!(
+                        "in function '{}': cannot move out of Pool element (use `.remove()`, `.with()`, or `.clone()`)",
+                        self.func_name
+                    ));
+                }
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PoolGet {
+                    pool: Box::new(ir_pool),
+                    handle: Box::new(ir_h),
+                }
+            }
+
+            TypedExprKind::PoolWith {
+                pool,
+                handle,
+                callback,
+            } => {
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::PoolWith {
+                    pool: Box::new(ir_pool),
+                    handle: Box::new(ir_h),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::PoolWithMut {
+                pool,
+                handle,
+                callback,
+            } => {
+                if let Some((root, _)) = self.extract_root_for_assign(pool) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.with_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::PoolWithMut {
+                    pool: Box::new(ir_pool),
+                    handle: Box::new(ir_h),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::PoolWithPairMut {
+                pool,
+                h1,
+                h2,
+                callback,
+            } => {
+                if let Some((root, _)) = self.extract_root_for_assign(pool) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_h1 = self.lower_expr(h1, false, pre, post_writes, temp_drops)?;
+                let ir_h2 = self.lower_expr(h2, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::PoolWithPairMut {
+                    pool: Box::new(ir_pool),
+                    h1: Box::new(ir_h1),
+                    h2: Box::new(ir_h2),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::SharedNew { shared_id, val } => {
+                let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::SharedNew {
+                    shared_id: *shared_id,
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::SharedWith { shared, callback } => {
+                let ir_shared = self.lower_expr(shared, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::SharedWith {
+                    shared: Box::new(ir_shared),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::SharedGet { expr } => {
+                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SharedGet {
+                    expr: Box::new(ir_expr),
+                }
+            }
+
+            TypedExprKind::SharedDowngrade { expr, weak_id } => {
+                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::SharedDowngrade {
+                    expr: Box::new(ir_expr),
+                    weak_id: *weak_id,
+                }
+            }
+
+            TypedExprKind::SharedStrongCount { expr } => {
+                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SharedStrongCount {
+                    expr: Box::new(ir_expr),
+                }
+            }
+
+            TypedExprKind::SharedWeakCount { expr } => {
+                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SharedWeakCount {
+                    expr: Box::new(ir_expr),
+                }
+            }
+
+            TypedExprKind::WeakUpgrade {
+                weak,
+                shared_id,
+                option_enum,
+            } => {
+                let ir_weak = self.lower_expr(weak, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::WeakUpgrade {
+                    weak: Box::new(ir_weak),
+                    shared_id: *shared_id,
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::WeakStrongCount { expr } => {
+                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::WeakStrongCount {
+                    expr: Box::new(ir_expr),
+                }
+            }
+
+            TypedExprKind::WeakWeakCount { expr } => {
+                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::WeakWeakCount {
+                    expr: Box::new(ir_expr),
+                }
             }
 
             TypedExprKind::Println { arg } => {
@@ -2324,7 +2989,7 @@ fn collect_active_flags(stmts: &[IrStmt], flags: &mut HashSet<String>) {
                     collect_active_flags(eb, flags);
                 }
             }
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
                 collect_active_flags(body, flags);
             }
             IrStmt::Match { arms, .. } => {
@@ -2354,7 +3019,7 @@ fn prune_unused_flags(stmts: &mut Vec<IrStmt>, active: &HashSet<String>) {
                     prune_unused_flags(eb, active);
                 }
             }
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
                 prune_unused_flags(body, active);
             }
             IrStmt::Match { arms, .. } => {
@@ -2395,7 +3060,7 @@ fn attach_let_and_arm_flags(
                     attach_let_and_arm_flags(eb, ctx, active);
                 }
             }
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
                 attach_let_and_arm_flags(body, ctx, active);
             }
             IrStmt::Match { arms, .. } => {
