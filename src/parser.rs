@@ -448,6 +448,7 @@ impl Parser {
             TokenKind::While => self.parse_while_stmt(),
             TokenKind::For => self.parse_for_stmt(),
             TokenKind::Match => self.parse_match_stmt(),
+            TokenKind::With => self.parse_with_stmt(),
             TokenKind::Break => {
                 let span = self.span();
                 self.advance();
@@ -591,6 +592,29 @@ impl Parser {
             mutable,
             var_name,
             iter,
+            body,
+            span,
+        })
+    }
+
+    fn parse_with_stmt(&mut self) -> Result<Stmt, String> {
+        let span = self.span();
+        self.advance(); // consume `with`
+        let init = self.parse_expr_with_struct(false)?;
+        self.expect(&TokenKind::Pipe, "'|' after `with` expression")?;
+        if self.peek().kind == TokenKind::Mut {
+            let t = self.peek();
+            return Err(format!(
+                "line {}, col {}: `with` binding does not use `mut`; write `|<name>|`",
+                t.line, t.col
+            ));
+        }
+        let (var_name, _) = self.expect_ident("binding name inside `|...|` of `with`")?;
+        self.expect(&TokenKind::Pipe, "'|' after `with` binding name")?;
+        let body = self.parse_block()?;
+        Ok(Stmt::With {
+            init,
+            var_name,
             body,
             span,
         })
@@ -1019,7 +1043,13 @@ impl Parser {
                 continue;
             }
             self.advance(); // consume '.'
-            let (member, _) = self.expect_ident("field, variant, or method name after '.'")?;
+            let member = if self.peek().kind == TokenKind::With {
+                self.advance();
+                "with".to_string()
+            } else {
+                let (name, _) = self.expect_ident("field, variant, or method name after '.'")?;
+                name
+            };
 
             let saved = self.pos;
             let method_type_args = if self.peek().kind == TokenKind::Less {

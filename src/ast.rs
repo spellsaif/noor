@@ -163,6 +163,12 @@ pub enum Stmt {
         arms: Vec<MatchArm>,
         span: Span,
     },
+    With {
+        init: Expr,
+        var_name: String,
+        body: Block,
+        span: Span,
+    },
     Break {
         span: Span,
     },
