@@ -1,9 +1,4 @@
-mod ast;
-mod codegen;
-mod ir;
-mod lexer;
-mod parser;
-mod typecheck;
+use noor::{codegen, ir, lexer, parser, typecheck};
 
 use std::env;
 use std::fs;
