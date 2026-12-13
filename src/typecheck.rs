@@ -34,6 +34,24 @@ pub struct SharedId(pub usize);
 pub struct WeakId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MutexId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RwLockId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ThreadId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ChannelId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SenderId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReceiverId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
@@ -51,6 +69,12 @@ pub enum Type {
     Pool(PoolId),
     Shared(SharedId),
     Weak(WeakId),
+    Mutex(MutexId),
+    RwLock(RwLockId),
+    Thread(ThreadId),
+    Channel(ChannelId),
+    Sender(SenderId),
+    Receiver(ReceiverId),
 }
 
 impl Type {
@@ -85,6 +109,64 @@ pub enum TypeDecl {
     Pool(PoolId),
     Shared(SharedId),
     Weak(WeakId),
+    Mutex(MutexId),
+    RwLock(RwLockId),
+    Thread(ThreadId),
+    Channel(ChannelId),
+    Sender(SenderId),
+    Receiver(ReceiverId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoMutexDef {
+    pub id: MutexId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoRwLockDef {
+    pub id: RwLockId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoThreadDef {
+    pub id: ThreadId,
+    pub c_name: String,
+    pub display_name: String,
+    pub ret_ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoChannelDef {
+    pub id: ChannelId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+    pub sender_id: SenderId,
+    pub receiver_id: ReceiverId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoSenderDef {
+    pub id: SenderId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+    pub channel_id: ChannelId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoReceiverDef {
+    pub id: ReceiverId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+    pub channel_id: ChannelId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +264,12 @@ pub struct TypedProgram {
     pub pools: Vec<MonoPoolDef>,
     pub shares: Vec<MonoSharedDef>,
     pub weaks: Vec<MonoWeakDef>,
+    pub mutexes: Vec<MonoMutexDef>,
+    pub rwlocks: Vec<MonoRwLockDef>,
+    pub threads: Vec<MonoThreadDef>,
+    pub channels: Vec<MonoChannelDef>,
+    pub senders: Vec<MonoSenderDef>,
+    pub receivers: Vec<MonoReceiverDef>,
     pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<TypedFunction>,
     pub warnings: Vec<String>,
@@ -593,6 +681,78 @@ pub enum TypedExprKind {
         h2: Box<TypedExpr>,
         callback: Box<TypedExpr>,
     },
+    MutexNew {
+        mutex_id: MutexId,
+        val: Box<TypedExpr>,
+    },
+    MutexLock {
+        mutex: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    MutexGet {
+        expr: Box<TypedExpr>,
+    },
+    RwLockNew {
+        rwlock_id: RwLockId,
+        val: Box<TypedExpr>,
+    },
+    RwLockRead {
+        rwlock: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    RwLockWrite {
+        rwlock: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    RwLockGet {
+        expr: Box<TypedExpr>,
+    },
+    SpawnThread {
+        thread_id: ThreadId,
+        captures: Vec<CaptureSpec>,
+        body: Vec<TypedStmt>,
+        return_type: Type,
+    },
+    ThreadJoin {
+        thread: Box<TypedExpr>,
+    },
+    ChannelNew {
+        channel_id: ChannelId,
+    },
+    ChannelBounded {
+        channel_id: ChannelId,
+        cap: Box<TypedExpr>,
+    },
+    ChannelSender {
+        channel: Box<TypedExpr>,
+        sender_id: SenderId,
+    },
+    ChannelReceiver {
+        channel: Box<TypedExpr>,
+        receiver_id: ReceiverId,
+    },
+    ChannelSend {
+        channel: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    ChannelRecv {
+        channel: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
+    ChannelClose {
+        channel: Box<TypedExpr>,
+    },
+    SenderSend {
+        sender: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    SenderClose {
+        sender: Box<TypedExpr>,
+    },
+    ReceiverRecv {
+        receiver: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
     Println {
         arg: Box<TypedExpr>,
     },
@@ -826,6 +986,12 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         mono_pools: Vec::new(),
         mono_shares: Vec::new(),
         mono_weaks: Vec::new(),
+        mono_mutexes: Vec::new(),
+        mono_rwlocks: Vec::new(),
+        mono_threads: Vec::new(),
+        mono_channels: Vec::new(),
+        mono_senders: Vec::new(),
+        mono_receivers: Vec::new(),
         mono_functions: Vec::new(),
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
@@ -836,6 +1002,12 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         pool_cache: HashMap::new(),
         shared_cache: HashMap::new(),
         weak_cache: HashMap::new(),
+        mutex_cache: HashMap::new(),
+        rwlock_cache: HashMap::new(),
+        thread_cache: HashMap::new(),
+        channel_cache: HashMap::new(),
+        sender_cache: HashMap::new(),
+        receiver_cache: HashMap::new(),
         func_cache: HashMap::new(),
         method_cache: HashMap::new(),
         depth: 0,
@@ -936,7 +1108,13 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
             | TypeDecl::Map(_)
             | TypeDecl::Pool(_)
             | TypeDecl::Shared(_)
-            | TypeDecl::Weak(_) => {}
+            | TypeDecl::Weak(_)
+            | TypeDecl::Mutex(_)
+            | TypeDecl::RwLock(_)
+            | TypeDecl::Thread(_)
+            | TypeDecl::Channel(_)
+            | TypeDecl::Sender(_)
+            | TypeDecl::Receiver(_) => {}
         }
     }
 
@@ -952,6 +1130,12 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         pools: mono.mono_pools,
         shares: mono.mono_shares,
         weaks: mono.mono_weaks,
+        mutexes: mono.mono_mutexes,
+        rwlocks: mono.mono_rwlocks,
+        threads: mono.mono_threads,
+        channels: mono.mono_channels,
+        senders: mono.mono_senders,
+        receivers: mono.mono_receivers,
         decl_order,
         functions: mono.mono_functions,
         warnings,
@@ -966,6 +1150,12 @@ fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -
         | Type::Pool(_)
         | Type::Shared(_)
         | Type::Weak(_)
+        | Type::Mutex(_)
+        | Type::RwLock(_)
+        | Type::Thread(_)
+        | Type::Channel(_)
+        | Type::Sender(_)
+        | Type::Receiver(_)
         | Type::Arena => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,
         Type::Enum(eid) => enums[eid.0].needs_drop,
@@ -1056,6 +1246,12 @@ fn is_reserved_type(name: &str) -> bool {
             | "Handle"
             | "Shared"
             | "Weak"
+            | "Mutex"
+            | "RwLock"
+            | "Thread"
+            | "Channel"
+            | "Sender"
+            | "Receiver"
             | "Span"
             | "Arena"
             | "ArenaRef"
@@ -1107,6 +1303,12 @@ struct MonoCtx<'a> {
     mono_pools: Vec<MonoPoolDef>,
     mono_shares: Vec<MonoSharedDef>,
     mono_weaks: Vec<MonoWeakDef>,
+    mono_mutexes: Vec<MonoMutexDef>,
+    mono_rwlocks: Vec<MonoRwLockDef>,
+    mono_threads: Vec<MonoThreadDef>,
+    mono_channels: Vec<MonoChannelDef>,
+    mono_senders: Vec<MonoSenderDef>,
+    mono_receivers: Vec<MonoReceiverDef>,
     mono_functions: Vec<TypedFunction>,
 
     struct_cache: HashMap<(String, Vec<Type>), StructId>,
@@ -1118,6 +1320,12 @@ struct MonoCtx<'a> {
     pool_cache: HashMap<Type, PoolId>,
     shared_cache: HashMap<Type, SharedId>,
     weak_cache: HashMap<Type, WeakId>,
+    mutex_cache: HashMap<Type, MutexId>,
+    rwlock_cache: HashMap<Type, RwLockId>,
+    thread_cache: HashMap<Type, ThreadId>,
+    channel_cache: HashMap<Type, ChannelId>,
+    sender_cache: HashMap<Type, SenderId>,
+    receiver_cache: HashMap<Type, ReceiverId>,
     func_cache: HashMap<(String, Vec<Type>), FuncSig>,
     method_cache: HashMap<(TargetTypeKey, String, Vec<Type>), FuncSig>,
     depth: usize,
@@ -1142,6 +1350,12 @@ impl<'a> MonoCtx<'a> {
             Type::Pool(id) => self.mono_pools[id.0].display_name.clone(),
             Type::Shared(id) => self.mono_shares[id.0].display_name.clone(),
             Type::Weak(id) => self.mono_weaks[id.0].display_name.clone(),
+            Type::Mutex(id) => self.mono_mutexes[id.0].display_name.clone(),
+            Type::RwLock(id) => self.mono_rwlocks[id.0].display_name.clone(),
+            Type::Thread(id) => self.mono_threads[id.0].display_name.clone(),
+            Type::Channel(id) => self.mono_channels[id.0].display_name.clone(),
+            Type::Sender(id) => self.mono_senders[id.0].display_name.clone(),
+            Type::Receiver(id) => self.mono_receivers[id.0].display_name.clone(),
         }
     }
 
@@ -1168,6 +1382,12 @@ impl<'a> MonoCtx<'a> {
                     Type::Pool(id) => self.mono_pools[id.0].c_name.clone(),
                     Type::Shared(id) => self.mono_shares[id.0].c_name.clone(),
                     Type::Weak(id) => self.mono_weaks[id.0].c_name.clone(),
+                    Type::Mutex(id) => self.mono_mutexes[id.0].c_name.clone(),
+                    Type::RwLock(id) => self.mono_rwlocks[id.0].c_name.clone(),
+                    Type::Thread(id) => self.mono_threads[id.0].c_name.clone(),
+                    Type::Channel(id) => self.mono_channels[id.0].c_name.clone(),
+                    Type::Sender(id) => self.mono_senders[id.0].c_name.clone(),
+                    Type::Receiver(id) => self.mono_receivers[id.0].c_name.clone(),
                 })
                 .collect::<Vec<_>>()
                 .join("_");
@@ -1322,6 +1542,119 @@ impl<'a> MonoCtx<'a> {
                 }
                 let wid = self.instantiate_weak(elem_ty);
                 Ok(Type::Weak(wid))
+            }
+            "Mutex" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Mutex' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(args[0].span, "cannot store scoped `Arena` inside `Mutex`"));
+                }
+                if elem_ty == Type::Void {
+                    return Err(err(args[0].span, "cannot store `Void` inside `Mutex`"));
+                }
+                Ok(Type::Mutex(self.instantiate_mutex(elem_ty)))
+            }
+            "RwLock" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'RwLock' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(args[0].span, "cannot store scoped `Arena` inside `RwLock`"));
+                }
+                if elem_ty == Type::Void {
+                    return Err(err(args[0].span, "cannot store `Void` inside `RwLock`"));
+                }
+                Ok(Type::RwLock(self.instantiate_rwlock(elem_ty)))
+            }
+            "Thread" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Thread' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let ret_ty = if matches!(&args[0].kind, TypeRefKind::Named { name, args: sub } if name == "Void" && sub.is_empty())
+                {
+                    Type::Void
+                } else {
+                    self.resolve_type_ref(&args[0], type_env)?
+                };
+                if !self.is_send(ret_ty) {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "cannot return non-Send type '{}' from `Thread`",
+                            self.format_type(ret_ty)
+                        ),
+                    ));
+                }
+                Ok(Type::Thread(self.instantiate_thread(ret_ty)))
+            }
+            "Channel" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Channel' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena || elem_ty == Type::Void || !self.is_send(elem_ty) {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "`Channel` element type '{}' must be `Send` and non-Void",
+                            self.format_type(elem_ty)
+                        ),
+                    ));
+                }
+                Ok(Type::Channel(self.instantiate_channel(elem_ty)))
+            }
+            "Sender" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Sender' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena || elem_ty == Type::Void || !self.is_send(elem_ty) {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "`Sender` element type '{}' must be `Send` and non-Void",
+                            self.format_type(elem_ty)
+                        ),
+                    ));
+                }
+                Ok(Type::Sender(self.instantiate_sender(elem_ty)))
+            }
+            "Receiver" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Receiver' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena || elem_ty == Type::Void || !self.is_send(elem_ty) {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "`Receiver` element type '{}' must be `Send` and non-Void",
+                            self.format_type(elem_ty)
+                        ),
+                    ));
+                }
+                Ok(Type::Receiver(self.instantiate_receiver(elem_ty)))
             }
             "Span" => {
                 if !args.is_empty() {
@@ -1569,6 +1902,204 @@ impl<'a> MonoCtx<'a> {
         self.mono_shares[sid.0].weak_id
     }
 
+    fn is_send(&self, ty: Type) -> bool {
+        fn check(ctx: &MonoCtx<'_>, ty: Type, visiting: &mut HashSet<Type>) -> bool {
+            match ty {
+                Type::Int | Type::Float | Type::Bool | Type::String | Type::Span | Type::Void => {
+                    true
+                }
+                Type::Arena | Type::ArenaRef(_) => false,
+                Type::Handle(_) => true,
+                Type::Struct(sid) => {
+                    if !visiting.insert(ty) {
+                        return true;
+                    }
+                    ctx.mono_structs[sid.0]
+                        .fields
+                        .iter()
+                        .all(|f| check(ctx, f.ty, visiting))
+                }
+                Type::Enum(eid) => {
+                    if !visiting.insert(ty) {
+                        return true;
+                    }
+                    ctx.mono_enums[eid.0]
+                        .variants
+                        .iter()
+                        .all(|v| v.fields.iter().all(|&t| check(ctx, t, visiting)))
+                }
+                Type::List(lid) => check(ctx, ctx.mono_lists[lid.0].elem_ty, visiting),
+                Type::Map(mid) => {
+                    let m = &ctx.mono_maps[mid.0];
+                    check(ctx, m.key_ty, visiting) && check(ctx, m.val_ty, visiting)
+                }
+                Type::Pool(pid) => check(ctx, ctx.mono_pools[pid.0].elem_ty, visiting),
+                Type::Shared(sc) => check(ctx, ctx.mono_shares[sc.0].elem_ty, visiting),
+                Type::Weak(wc) => check(ctx, ctx.mono_weaks[wc.0].elem_ty, visiting),
+                Type::Mutex(mc) => check(ctx, ctx.mono_mutexes[mc.0].elem_ty, visiting),
+                Type::RwLock(rc) => check(ctx, ctx.mono_rwlocks[rc.0].elem_ty, visiting),
+                Type::Thread(tc) => check(ctx, ctx.mono_threads[tc.0].ret_ty, visiting),
+                Type::Channel(cc) => check(ctx, ctx.mono_channels[cc.0].elem_ty, visiting),
+                Type::Sender(sc) => check(ctx, ctx.mono_senders[sc.0].elem_ty, visiting),
+                Type::Receiver(rc) => check(ctx, ctx.mono_receivers[rc.0].elem_ty, visiting),
+            }
+        }
+        let mut visiting = HashSet::new();
+        check(self, ty, &mut visiting)
+    }
+
+    fn non_cloneable_reason(&self, ty: Type) -> Option<&'static str> {
+        fn find(ctx: &MonoCtx<'_>, ty: Type, visiting: &mut HashSet<Type>) -> Option<&'static str> {
+            match ty {
+                Type::Void => Some("cannot clone `Void`"),
+                Type::Arena => Some("cannot clone scoped `Arena`"),
+                Type::Mutex(_) => Some("cannot clone `Mutex`; wrap it in `Shared<Mutex<T>>` instead"),
+                Type::RwLock(_) => Some("cannot clone `RwLock`; wrap it in `Shared<RwLock<T>>` instead"),
+                Type::Thread(_) => Some("cannot clone `Thread` join handle"),
+                Type::Shared(_) | Type::Weak(_) | Type::Channel(_) | Type::Sender(_) | Type::Receiver(_) => {
+                    // Cloning the smart handle increments refcount without cloning inner `T`.
+                    None
+                }
+                Type::Struct(sid) => {
+                    if !visiting.insert(ty) {
+                        return None;
+                    }
+                    for f in &ctx.mono_structs[sid.0].fields {
+                        if let Some(r) = find(ctx, f.ty, visiting) {
+                            return Some(r);
+                        }
+                    }
+                    None
+                }
+                Type::Enum(eid) => {
+                    if !visiting.insert(ty) {
+                        return None;
+                    }
+                    for v in &ctx.mono_enums[eid.0].variants {
+                        for &fty in &v.fields {
+                            if let Some(r) = find(ctx, fty, visiting) {
+                                return Some(r);
+                            }
+                        }
+                    }
+                    None
+                }
+                Type::List(lid) => find(ctx, ctx.mono_lists[lid.0].elem_ty, visiting),
+                Type::Map(mid) => {
+                    let m = &ctx.mono_maps[mid.0];
+                    find(ctx, m.key_ty, visiting).or_else(|| find(ctx, m.val_ty, visiting))
+                }
+                Type::Pool(pid) => find(ctx, ctx.mono_pools[pid.0].elem_ty, visiting),
+                _ => None,
+            }
+        }
+        let mut visiting = HashSet::new();
+        find(self, ty, &mut visiting)
+    }
+
+    fn instantiate_mutex(&mut self, elem_ty: Type) -> MutexId {
+        if let Some(&id) = self.mutex_cache.get(&elem_ty) {
+            return id;
+        }
+        let id = MutexId(self.mono_mutexes.len());
+        let c_name = format!("Mutex{}", self.mangle_suffix(&[elem_ty]));
+        let display_name = self.display_with_args("Mutex", &[elem_ty]);
+        self.mono_mutexes.push(MonoMutexDef {
+            id,
+            c_name,
+            display_name,
+            elem_ty,
+        });
+        self.mutex_cache.insert(elem_ty, id);
+        id
+    }
+
+    fn instantiate_rwlock(&mut self, elem_ty: Type) -> RwLockId {
+        if let Some(&id) = self.rwlock_cache.get(&elem_ty) {
+            return id;
+        }
+        let id = RwLockId(self.mono_rwlocks.len());
+        let c_name = format!("RwLock{}", self.mangle_suffix(&[elem_ty]));
+        let display_name = self.display_with_args("RwLock", &[elem_ty]);
+        self.mono_rwlocks.push(MonoRwLockDef {
+            id,
+            c_name,
+            display_name,
+            elem_ty,
+        });
+        self.rwlock_cache.insert(elem_ty, id);
+        id
+    }
+
+    fn instantiate_thread(&mut self, ret_ty: Type) -> ThreadId {
+        if let Some(&id) = self.thread_cache.get(&ret_ty) {
+            return id;
+        }
+        let id = ThreadId(self.mono_threads.len());
+        let c_name = format!("Thread{}", self.mangle_suffix(&[ret_ty]));
+        let display_name = self.display_with_args("Thread", &[ret_ty]);
+        self.mono_threads.push(MonoThreadDef {
+            id,
+            c_name,
+            display_name,
+            ret_ty,
+        });
+        self.thread_cache.insert(ret_ty, id);
+        id
+    }
+
+    fn instantiate_channel(&mut self, elem_ty: Type) -> ChannelId {
+        if let Some(&id) = self.channel_cache.get(&elem_ty) {
+            return id;
+        }
+        let cid = ChannelId(self.mono_channels.len());
+        let sid = SenderId(self.mono_senders.len());
+        let rid = ReceiverId(self.mono_receivers.len());
+        let suffix = self.mangle_suffix(&[elem_ty]);
+        self.mono_channels.push(MonoChannelDef {
+            id: cid,
+            c_name: format!("Channel{suffix}"),
+            display_name: self.display_with_args("Channel", &[elem_ty]),
+            elem_ty,
+            sender_id: sid,
+            receiver_id: rid,
+        });
+        self.mono_senders.push(MonoSenderDef {
+            id: sid,
+            c_name: format!("Sender{suffix}"),
+            display_name: self.display_with_args("Sender", &[elem_ty]),
+            elem_ty,
+            channel_id: cid,
+        });
+        self.mono_receivers.push(MonoReceiverDef {
+            id: rid,
+            c_name: format!("Receiver{suffix}"),
+            display_name: self.display_with_args("Receiver", &[elem_ty]),
+            elem_ty,
+            channel_id: cid,
+        });
+        self.channel_cache.insert(elem_ty, cid);
+        self.sender_cache.insert(elem_ty, sid);
+        self.receiver_cache.insert(elem_ty, rid);
+        cid
+    }
+
+    fn instantiate_sender(&mut self, elem_ty: Type) -> SenderId {
+        if let Some(&id) = self.sender_cache.get(&elem_ty) {
+            return id;
+        }
+        let cid = self.instantiate_channel(elem_ty);
+        self.mono_channels[cid.0].sender_id
+    }
+
+    fn instantiate_receiver(&mut self, elem_ty: Type) -> ReceiverId {
+        if let Some(&id) = self.receiver_cache.get(&elem_ty) {
+            return id;
+        }
+        let cid = self.instantiate_channel(elem_ty);
+        self.mono_channels[cid.0].receiver_id
+    }
+
     fn instantiate_map(&mut self, key_ty: Type, val_ty: Type, span: Span) -> Result<MapId, String> {
         if !Self::is_hashable_key(key_ty) {
             return Err(err(
@@ -1620,6 +2151,12 @@ impl<'a> MonoCtx<'a> {
             | Type::Pool(_)
             | Type::Shared(_)
             | Type::Weak(_)
+            | Type::Mutex(_)
+            | Type::RwLock(_)
+            | Type::Thread(_)
+            | Type::Channel(_)
+            | Type::Sender(_)
+            | Type::Receiver(_)
             | Type::Arena
             | Type::Void => {
                 Ok(false)
@@ -2133,6 +2670,12 @@ impl<'a> MonoCtx<'a> {
             Pool(usize),
             Shared(usize),
             Weak(usize),
+            Mutex(usize),
+            RwLock(usize),
+            Thread(usize),
+            Channel(usize),
+            Sender(usize),
+            Receiver(usize),
         }
 
         fn dfs(
@@ -2153,6 +2696,12 @@ impl<'a> MonoCtx<'a> {
                         Node::Pool(_) => "Pool",
                         Node::Shared(_) => "Shared",
                         Node::Weak(_) => "Weak",
+                        Node::Mutex(_) => "Mutex",
+                        Node::RwLock(_) => "RwLock",
+                        Node::Thread(_) => "Thread",
+                        Node::Channel(_) => "Channel",
+                        Node::Sender(_) => "Sender",
+                        Node::Receiver(_) => "Receiver",
                     };
                     return Err(format!(
                         "recursive type definition '{name}' has infinite size by value"
@@ -2173,6 +2722,12 @@ impl<'a> MonoCtx<'a> {
                             Type::Pool(pid) => dfs(Node::Pool(pid.0), structs, enums, state, order)?,
                             Type::Shared(sc) => dfs(Node::Shared(sc.0), structs, enums, state, order)?,
                             Type::Weak(wc) => dfs(Node::Weak(wc.0), structs, enums, state, order)?,
+                            Type::Mutex(mc) => dfs(Node::Mutex(mc.0), structs, enums, state, order)?,
+                            Type::RwLock(rc) => dfs(Node::RwLock(rc.0), structs, enums, state, order)?,
+                            Type::Thread(tc) => dfs(Node::Thread(tc.0), structs, enums, state, order)?,
+                            Type::Channel(cc) => dfs(Node::Channel(cc.0), structs, enums, state, order)?,
+                            Type::Sender(sc) => dfs(Node::Sender(sc.0), structs, enums, state, order)?,
+                            Type::Receiver(rc) => dfs(Node::Receiver(rc.0), structs, enums, state, order)?,
                             _ => {}
                         }
                     }
@@ -2203,6 +2758,24 @@ impl<'a> MonoCtx<'a> {
                                 }
                                 Type::Weak(wc) => {
                                     dfs(Node::Weak(wc.0), structs, enums, state, order)?
+                                }
+                                Type::Mutex(mc) => {
+                                    dfs(Node::Mutex(mc.0), structs, enums, state, order)?
+                                }
+                                Type::RwLock(rc) => {
+                                    dfs(Node::RwLock(rc.0), structs, enums, state, order)?
+                                }
+                                Type::Thread(tc) => {
+                                    dfs(Node::Thread(tc.0), structs, enums, state, order)?
+                                }
+                                Type::Channel(cc) => {
+                                    dfs(Node::Channel(cc.0), structs, enums, state, order)?
+                                }
+                                Type::Sender(sc) => {
+                                    dfs(Node::Sender(sc.0), structs, enums, state, order)?
+                                }
+                                Type::Receiver(rc) => {
+                                    dfs(Node::Receiver(rc.0), structs, enums, state, order)?
                                 }
                                 _ => {}
                             }
@@ -2236,6 +2809,30 @@ impl<'a> MonoCtx<'a> {
                     state.insert(node, Visit::Done);
                     order.push(TypeDecl::Weak(WeakId(i)));
                 }
+                Node::Mutex(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Mutex(MutexId(i)));
+                }
+                Node::RwLock(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::RwLock(RwLockId(i)));
+                }
+                Node::Thread(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Thread(ThreadId(i)));
+                }
+                Node::Channel(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Channel(ChannelId(i)));
+                }
+                Node::Sender(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Sender(SenderId(i)));
+                }
+                Node::Receiver(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Receiver(ReceiverId(i)));
+                }
             }
             Ok(())
         }
@@ -2248,7 +2845,13 @@ impl<'a> MonoCtx<'a> {
                 + self.mono_maps.len()
                 + self.mono_pools.len()
                 + self.mono_shares.len()
-                + self.mono_weaks.len(),
+                + self.mono_weaks.len()
+                + self.mono_mutexes.len()
+                + self.mono_rwlocks.len()
+                + self.mono_threads.len()
+                + self.mono_channels.len()
+                + self.mono_senders.len()
+                + self.mono_receivers.len(),
         );
         for i in 0..self.mono_lists.len() {
             dfs(
@@ -2295,6 +2898,24 @@ impl<'a> MonoCtx<'a> {
                 &mut order,
             )?;
         }
+        for i in 0..self.mono_mutexes.len() {
+            dfs(Node::Mutex(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_rwlocks.len() {
+            dfs(Node::RwLock(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_threads.len() {
+            dfs(Node::Thread(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_channels.len() {
+            dfs(Node::Channel(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_senders.len() {
+            dfs(Node::Sender(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_receivers.len() {
+            dfs(Node::Receiver(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
         for i in 0..self.mono_structs.len() {
             dfs(
                 Node::Struct(i),
@@ -2325,6 +2946,11 @@ impl<'a> MonoCtx<'a> {
             Map(usize),
             Pool(usize),
             Shared(usize),
+            Mutex(usize),
+            RwLock(usize),
+            Channel(usize),
+            Sender(usize),
+            Receiver(usize),
         }
 
         let strong_target = |ty: Type| -> Option<CycleNode> {
@@ -2335,6 +2961,11 @@ impl<'a> MonoCtx<'a> {
                 Type::Map(mid) => Some(CycleNode::Map(mid.0)),
                 Type::Pool(pid) => Some(CycleNode::Pool(pid.0)),
                 Type::Shared(sc) => Some(CycleNode::Shared(sc.0)),
+                Type::Mutex(mc) => Some(CycleNode::Mutex(mc.0)),
+                Type::RwLock(rc) => Some(CycleNode::RwLock(rc.0)),
+                Type::Channel(cc) => Some(CycleNode::Channel(cc.0)),
+                Type::Sender(sc) => Some(CycleNode::Sender(sc.0)),
+                Type::Receiver(rc) => Some(CycleNode::Receiver(rc.0)),
                 // `Weak<T>`, `Handle<T>`, and `ArenaRef<T>` are non-owning and break strong cycles.
                 _ => None,
             }
@@ -2364,6 +2995,21 @@ impl<'a> MonoCtx<'a> {
         }
         for i in 0..self.mono_shares.len() {
             push_node(CycleNode::Shared(i));
+        }
+        for i in 0..self.mono_mutexes.len() {
+            push_node(CycleNode::Mutex(i));
+        }
+        for i in 0..self.mono_rwlocks.len() {
+            push_node(CycleNode::RwLock(i));
+        }
+        for i in 0..self.mono_channels.len() {
+            push_node(CycleNode::Channel(i));
+        }
+        for i in 0..self.mono_senders.len() {
+            push_node(CycleNode::Sender(i));
+        }
+        for i in 0..self.mono_receivers.len() {
+            push_node(CycleNode::Receiver(i));
         }
 
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
@@ -2397,6 +3043,11 @@ impl<'a> MonoCtx<'a> {
                 }
                 CycleNode::Pool(i) => add_edge(self.mono_pools[i].elem_ty),
                 CycleNode::Shared(i) => add_edge(self.mono_shares[i].elem_ty),
+                CycleNode::Mutex(i) => add_edge(self.mono_mutexes[i].elem_ty),
+                CycleNode::RwLock(i) => add_edge(self.mono_rwlocks[i].elem_ty),
+                CycleNode::Channel(i) => add_edge(self.mono_channels[i].elem_ty),
+                CycleNode::Sender(i) => add_edge(self.mono_senders[i].elem_ty),
+                CycleNode::Receiver(i) => add_edge(self.mono_receivers[i].elem_ty),
             }
         }
 
@@ -2466,6 +3117,11 @@ impl<'a> MonoCtx<'a> {
                 CycleNode::Map(i) => self.mono_maps[i].display_name.clone(),
                 CycleNode::Pool(i) => self.mono_pools[i].display_name.clone(),
                 CycleNode::Shared(i) => self.mono_shares[i].display_name.clone(),
+                CycleNode::Mutex(i) => self.mono_mutexes[i].display_name.clone(),
+                CycleNode::RwLock(i) => self.mono_rwlocks[i].display_name.clone(),
+                CycleNode::Channel(i) => self.mono_channels[i].display_name.clone(),
+                CycleNode::Sender(i) => self.mono_senders[i].display_name.clone(),
+                CycleNode::Receiver(i) => self.mono_receivers[i].display_name.clone(),
             }
         };
 
@@ -2575,6 +3231,48 @@ impl<'a> MonoCtx<'a> {
                 }
                 Ok(())
             }
+            ("Mutex", Type::Mutex(mid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_mutexes[mid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("RwLock", Type::RwLock(rid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_rwlocks[rid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Thread", Type::Thread(tid)) => {
+                if pat_args.len() == 1 {
+                    let ret_ty = self.mono_threads[tid.0].ret_ty;
+                    self.unify_type_ref(&pat_args[0], ret_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Channel", Type::Channel(cid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_channels[cid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Sender", Type::Sender(sid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_senders[sid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Receiver", Type::Receiver(rid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_receivers[rid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
             (name, Type::Struct(sid)) if self.struct_defs.contains_key(name) => {
                 let (raw_name, conc_args) = self
                     .struct_cache
@@ -2609,13 +3307,19 @@ impl<'a> MonoCtx<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ReturnTarget {
+    Fixed(Type),
+    Infer(Option<Type>),
+}
+
 struct FuncChecker<'a, 'b> {
     mono: &'a mut MonoCtx<'b>,
     sig: &'a FuncSig,
     type_env: &'a HashMap<String, Type>,
     scopes: Vec<HashMap<String, BindingInfo>>,
     loop_depth: usize,
-    return_types: Vec<Type>,
+    return_targets: Vec<ReturnTarget>,
     capture_frames: Vec<CaptureFrame>,
     in_with_init: bool,
 }
@@ -2653,7 +3357,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             type_env,
             scopes: vec![root_scope],
             loop_depth: 0,
-            return_types: vec![sig.return_type],
+            return_targets: vec![ReturnTarget::Fixed(sig.return_type)],
             capture_frames: Vec::new(),
             in_with_init: false,
         };
@@ -2930,23 +3634,35 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
 
             Stmt::Return { value, span } => {
-                let current_return_type = *self
-                    .return_types
+                let target = *self
+                    .return_targets
                     .last()
-                    .unwrap_or(&self.sig.return_type);
-                match (current_return_type, value) {
-                    (Type::Void, None) => Ok((TypedStmt::Return { value: None }, true)),
-                    (Type::Void, Some(_)) => {
+                    .unwrap_or(&ReturnTarget::Fixed(self.sig.return_type));
+                match (target, value) {
+                    (ReturnTarget::Fixed(Type::Void), None)
+                    | (ReturnTarget::Infer(Some(Type::Void)), None) => {
+                        Ok((TypedStmt::Return { value: None }, true))
+                    }
+                    (ReturnTarget::Infer(None), None) => {
+                        if let Some(ReturnTarget::Infer(slot)) = self.return_targets.last_mut() {
+                            *slot = Some(Type::Void);
+                        }
+                        Ok((TypedStmt::Return { value: None }, true))
+                    }
+                    (ReturnTarget::Fixed(Type::Void), Some(_))
+                    | (ReturnTarget::Infer(Some(Type::Void)), Some(_)) => {
                         Err(err(*span, "cannot return a value from a Void function"))
                     }
-                    (expected, None) => Err(err(
+                    (ReturnTarget::Fixed(expected), None)
+                    | (ReturnTarget::Infer(Some(expected)), None) => Err(err(
                         *span,
                         &format!(
                             "expected return value of type {}",
                             self.mono.format_type(expected)
                         ),
                     )),
-                    (expected, Some(expr)) => {
+                    (ReturnTarget::Fixed(expected), Some(expr))
+                    | (ReturnTarget::Infer(Some(expected)), Some(expr)) => {
                         let typed_val = self.check_expr(expr, Some(expected))?;
                         if typed_val.ty != expected {
                             return Err(err(
@@ -2957,6 +3673,18 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                     self.mono.format_type(typed_val.ty)
                                 ),
                             ));
+                        }
+                        Ok((
+                            TypedStmt::Return {
+                                value: Some(typed_val),
+                            },
+                            true,
+                        ))
+                    }
+                    (ReturnTarget::Infer(None), Some(expr)) => {
+                        let typed_val = self.check_expr(expr, None)?;
+                        if let Some(ReturnTarget::Infer(slot)) = self.return_targets.last_mut() {
+                            *slot = Some(typed_val.ty);
                         }
                         Ok((
                             TypedStmt::Return {
@@ -4315,6 +5043,129 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
+        if callee == "spawn_thread" {
+            if type_args.len() > 1 {
+                return Err(err(span, "`spawn_thread` takes at most 1 return type argument"));
+            }
+            if args.len() != 1 {
+                return Err(err(
+                    span,
+                    &format!("`spawn_thread` expects 1 callback argument (`|| {{ ... }}`), found {}", args.len()),
+                ));
+            }
+            if args[0].mode != ArgMode::In {
+                return Err(err(
+                    args[0].span,
+                    "callback argument to `spawn_thread` does not take `mut` or `move`",
+                ));
+            }
+            let (cb_params, body) = match &args[0].expr.kind {
+                ExprKind::Callback { params, body } => (params, body),
+                _ => {
+                    return Err(err(
+                        args[0].span,
+                        "`spawn_thread` requires an inline closure literal (`|| { ... }`)",
+                    ));
+                }
+            };
+            if !cb_params.is_empty() {
+                return Err(err(
+                    args[0].span,
+                    &format!(
+                        "`spawn_thread` closure expects 0 parameters (`|| {{ ... }}`), found {}",
+                        cb_params.len()
+                    ),
+                ));
+            }
+
+            let target = if type_args.len() == 1 {
+                let explicit = if matches!(&type_args[0].kind, TypeRefKind::Named { name, args: sub } if name == "Void" && sub.is_empty())
+                {
+                    Type::Void
+                } else {
+                    self.mono.resolve_type_ref(&type_args[0], self.type_env)?
+                };
+                ReturnTarget::Fixed(explicit)
+            } else if let Some(Type::Thread(tid)) = expected {
+                ReturnTarget::Fixed(self.mono.mono_threads[tid.0].ret_ty)
+            } else {
+                ReturnTarget::Infer(None)
+            };
+
+            let boundary = self.scopes.len();
+            self.scopes.push(HashMap::new());
+            self.capture_frames.push(CaptureFrame {
+                scope_boundary: boundary,
+                vars: Vec::new(),
+                places: Vec::new(),
+            });
+            self.return_targets.push(target);
+            let saved_loop = self.loop_depth;
+            self.loop_depth = 0;
+
+            let body_res = self.check_block(body, false);
+
+            self.loop_depth = saved_loop;
+            let popped_target = self.return_targets.pop().expect("return target");
+            let frame = self.capture_frames.pop().expect("capture frame");
+            self.scopes.pop();
+
+            let (typed_body, definitely_returns) = body_res?;
+            let ret_ty = match popped_target {
+                ReturnTarget::Fixed(t) | ReturnTarget::Infer(Some(t)) => t,
+                ReturnTarget::Infer(None) => Type::Void,
+            };
+            if ret_ty != Type::Void && !definitely_returns {
+                return Err(err(
+                    args[0].span,
+                    &format!(
+                        "`spawn_thread` closure returns {} but not all control paths return a value",
+                        self.mono.format_type(ret_ty)
+                    ),
+                ));
+            }
+            if ret_ty == Type::Arena || !self.mono.is_send(ret_ty) {
+                return Err(err(
+                    args[0].span,
+                    &format!(
+                        "cannot return non-Send type '{}' from `spawn_thread`",
+                        self.mono.format_type(ret_ty)
+                    ),
+                ));
+            }
+            for cap in &frame.vars {
+                let Some(cty) = cap.ty else {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "cannot capture non-escaping callback parameter '{}' inside `spawn_thread`",
+                            cap.name
+                        ),
+                    ));
+                };
+                if !self.mono.is_send(cty) {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "cannot capture non-Send value '{}' of type '{}' in `spawn_thread`",
+                            cap.name,
+                            self.mono.format_type(cty)
+                        ),
+                    ));
+                }
+            }
+            let thread_id = self.mono.instantiate_thread(ret_ty);
+            return Ok(TypedExpr {
+                kind: TypedExprKind::SpawnThread {
+                    thread_id,
+                    captures: frame.vars,
+                    body: typed_body,
+                    return_type: ret_ty,
+                },
+                ty: Type::Thread(thread_id),
+            });
+        }
+
         // Prelude shorthand constructors: Some(x), Ok(x), Err(e) when not defined as user functions.
         if !self.mono.func_defs.contains_key(callee) {
             match callee {
@@ -4710,6 +5561,175 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Err(err(
                         span,
                         "`Weak` cannot be constructed directly; call `.downgrade()` on a `Shared<T>`",
+                    ));
+                }
+
+                if name == "Mutex" || name == "RwLock" {
+                    let is_rw = name == "RwLock";
+                    if method != "new" || !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            &format!("`{name}` only supports `{name}<T>.new(val)` or `{name}.new(val)`"),
+                        ));
+                    }
+                    if args.len() != 1 {
+                        return Err(err(
+                            span,
+                            &format!("`{name}.new` expects 1 argument, found {}", args.len()),
+                        ));
+                    }
+                    if args[0].mode == ArgMode::Mut {
+                        return Err(err(
+                            args[0].span,
+                            &format!("parameter 'val' of '{name}.new' is `move`, not `mut`"),
+                        ));
+                    }
+                    let explicit_or_expected_ty = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!("'{name}' expects 1 type argument, found {}", receiver_type_args.len()),
+                            ));
+                        }
+                        Some(self.mono.resolve_type_ref(&receiver_type_args[0], self.type_env)?)
+                    } else if !is_rw {
+                        if let Some(Type::Mutex(mid)) = expected {
+                            Some(self.mono.mono_mutexes[mid.0].elem_ty)
+                        } else {
+                            None
+                        }
+                    } else if let Some(Type::RwLock(rid)) = expected {
+                        Some(self.mono.mono_rwlocks[rid.0].elem_ty)
+                    } else {
+                        None
+                    };
+                    let typed_val = self.check_expr(&args[0].expr, explicit_or_expected_ty)?;
+                    if let Some(expected_ty) = explicit_or_expected_ty {
+                        if typed_val.ty != expected_ty {
+                            return Err(err(
+                                args[0].span,
+                                &format!(
+                                    "argument for 'val' of '{name}.new': expected {}, found {}",
+                                    self.mono.format_type(expected_ty),
+                                    self.mono.format_type(typed_val.ty)
+                                ),
+                            ));
+                        }
+                    }
+                    let elem_ty = typed_val.ty;
+                    if elem_ty == Type::Arena || elem_ty == Type::Void {
+                        return Err(err(args[0].span, &format!("cannot store `{}` inside `{name}`", self.mono.format_type(elem_ty))));
+                    }
+                    let place = extract_place(&args[0].expr);
+                    if args[0].mode == ArgMode::In && !elem_ty.is_copy() && place.is_some() {
+                        return Err(err(
+                            args[0].span,
+                            &format!("parameter 'val' of '{name}.new' is `move`; pass it as `move <place>`"),
+                        ));
+                    }
+                    if let Some(p) = &place {
+                        if !elem_ty.is_copy() {
+                            self.record_place_access(p, true, args[0].span, format_place_or_expr(&args[0].expr))?;
+                        }
+                    }
+                    if !is_rw {
+                        let mutex_id = self.mono.instantiate_mutex(elem_ty);
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::MutexNew {
+                                mutex_id,
+                                val: Box::new(typed_val),
+                            },
+                            ty: Type::Mutex(mutex_id),
+                        });
+                    } else {
+                        let rwlock_id = self.mono.instantiate_rwlock(elem_ty);
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::RwLockNew {
+                                rwlock_id,
+                                val: Box::new(typed_val),
+                            },
+                            ty: Type::RwLock(rwlock_id),
+                        });
+                    }
+                }
+
+                if name == "Channel" {
+                    if !method_type_args.is_empty() {
+                        return Err(err(span, "`Channel` constructors do not take method type arguments"));
+                    }
+                    let elem_ty = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!("'Channel' expects 1 type argument, found {}", receiver_type_args.len()),
+                            ));
+                        }
+                        self.mono.resolve_type_ref(&receiver_type_args[0], self.type_env)?
+                    } else if let Some(Type::Channel(cid)) = expected {
+                        self.mono.mono_channels[cid.0].elem_ty
+                    } else {
+                        return Err(err(
+                            span,
+                            "cannot infer element type for `Channel`; use `Channel<T>.new()` or `Channel<T>.bounded(cap)`",
+                        ));
+                    };
+                    if elem_ty == Type::Arena || elem_ty == Type::Void || !self.mono.is_send(elem_ty) {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`Channel` element type '{}' must be `Send` and non-Void",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    let cid = self.mono.instantiate_channel(elem_ty);
+                    match method {
+                        "new" => {
+                            if !args.is_empty() {
+                                return Err(err(span, "`Channel.new` expects 0 arguments"));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::ChannelNew { channel_id: cid },
+                                ty: Type::Channel(cid),
+                            });
+                        }
+                        "bounded" => {
+                            let mut typed_args = self.check_call_args(
+                                "Channel.bounded",
+                                &[FuncParamSig::Value {
+                                    mode: ParamMode::In,
+                                    name: "cap".to_string(),
+                                    ty: Type::Int,
+                                }],
+                                args,
+                                None,
+                                span,
+                            )?;
+                            let cap = match typed_args.pop().unwrap() {
+                                TypedCallArg::Value { expr, .. } => expr,
+                                TypedCallArg::Callback { .. } => unreachable!(),
+                            };
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::ChannelBounded {
+                                    channel_id: cid,
+                                    cap: Box::new(cap),
+                                },
+                                ty: Type::Channel(cid),
+                            });
+                        }
+                        _ => {
+                            return Err(err(
+                                span,
+                                "`Channel` only supports `Channel<T>.new()` and `Channel<T>.bounded(cap)`",
+                            ));
+                        }
+                    }
+                }
+
+                if name == "Sender" || name == "Receiver" || name == "Thread" {
+                    return Err(err(
+                        span,
+                        &format!("`{name}` cannot be constructed directly"),
                     ));
                 }
 
@@ -6485,6 +7505,414 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
+        // Built-in `Mutex<T>` methods.
+        if let Type::Mutex(mid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(span, &format!("`Mutex.{method}` does not take generic type arguments")));
+            }
+            let elem_ty = self.mono.mono_mutexes[mid.0].elem_ty;
+            match method {
+                "lock" => {
+                    let self_place = extract_place(receiver).map(|place| PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    });
+                    if let Some(p) = self_place.as_ref().and_then(|pa| pa.place.as_ref()) {
+                        self.record_place_access(p, true, receiver.span, format_place_or_expr(receiver))?;
+                    }
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::Mut,
+                            ty: elem_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.lock"),
+                        &[FuncParamSig::Callback {
+                            name: "cb".to_string(),
+                            sig: cb_sig,
+                        }],
+                        args,
+                        self_place,
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MutexLock {
+                            mutex: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "get" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Mutex.get` expects 0 arguments"));
+                    }
+                    if !elem_ty.is_copy() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "cannot copy non-Copy '{}' out of `Mutex`; use `.lock(|mut v| ...)`",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MutexGet {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: elem_ty,
+                    });
+                }
+                "clone" => {
+                    return Err(err(
+                        span,
+                        "cannot clone `Mutex`; wrap it in `Shared<Mutex<T>>` instead",
+                    ));
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `RwLock<T>` methods.
+        if let Type::RwLock(rid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(span, &format!("`RwLock.{method}` does not take generic type arguments")));
+            }
+            let elem_ty = self.mono.mono_rwlocks[rid.0].elem_ty;
+            match method {
+                "read" | "write" => {
+                    let is_write = method == "write";
+                    let self_place = extract_place(receiver).map(|place| PlaceArg {
+                        group: 0,
+                        is_mut: is_write,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    });
+                    if let Some(p) = self_place.as_ref().and_then(|pa| pa.place.as_ref()) {
+                        self.record_place_access(p, is_write, receiver.span, format_place_or_expr(receiver))?;
+                    }
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: if is_write { ParamMode::Mut } else { ParamMode::In },
+                            ty: elem_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.{method}"),
+                        &[FuncParamSig::Callback {
+                            name: "cb".to_string(),
+                            sig: cb_sig,
+                        }],
+                        args,
+                        self_place,
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let kind = if is_write {
+                        TypedExprKind::RwLockWrite {
+                            rwlock: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                        }
+                    } else {
+                        TypedExprKind::RwLockRead {
+                            rwlock: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                        }
+                    };
+                    return Ok(TypedExpr {
+                        kind,
+                        ty: Type::Void,
+                    });
+                }
+                "get" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`RwLock.get` expects 0 arguments"));
+                    }
+                    if !elem_ty.is_copy() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "cannot copy non-Copy '{}' out of `RwLock`; use `.read(|v| ...)`",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::RwLockGet {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: elem_ty,
+                    });
+                }
+                "clone" => {
+                    return Err(err(
+                        span,
+                        "cannot clone `RwLock`; wrap it in `Shared<RwLock<T>>` instead",
+                    ));
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Thread<T>` methods.
+        if let Type::Thread(tid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(span, &format!("`Thread.{method}` does not take generic type arguments")));
+            }
+            let ret_ty = self.mono.mono_threads[tid.0].ret_ty;
+            match method {
+                "join" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Thread.join` expects 0 arguments"));
+                    }
+                    if let Some(p) = extract_place(receiver) {
+                        self.record_place_access(&p, true, receiver.span, format_place_or_expr(receiver))?;
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ThreadJoin {
+                            thread: Box::new(typed_receiver),
+                        },
+                        ty: ret_ty,
+                    });
+                }
+                "clone" => {
+                    return Err(err(span, "cannot clone `Thread` join handle"));
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Channel<T>` methods.
+        if let Type::Channel(cid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(span, &format!("`Channel.{method}` does not take generic type arguments")));
+            }
+            let elem_ty = self.mono.mono_channels[cid.0].elem_ty;
+            let sender_id = self.mono.mono_channels[cid.0].sender_id;
+            let receiver_id = self.mono.mono_channels[cid.0].receiver_id;
+            match method {
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Channel.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "sender" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Channel.sender` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ChannelSender {
+                            channel: Box::new(typed_receiver),
+                            sender_id,
+                        },
+                        ty: Type::Sender(sender_id),
+                    });
+                }
+                "receiver" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Channel.receiver` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ChannelReceiver {
+                            channel: Box::new(typed_receiver),
+                            receiver_id,
+                        },
+                        ty: Type::Receiver(receiver_id),
+                    });
+                }
+                "send" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.send"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::Move,
+                            name: "val".to_string(),
+                            ty: elem_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ChannelSend {
+                            channel: Box::new(typed_receiver),
+                            val: Box::new(val),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "recv" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Channel.recv` expects 0 arguments"));
+                    }
+                    let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ChannelRecv {
+                            channel: Box::new(typed_receiver),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "close" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Channel.close` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ChannelClose {
+                            channel: Box::new(typed_receiver),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Sender<T>` methods.
+        if let Type::Sender(sid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(span, &format!("`Sender.{method}` does not take generic type arguments")));
+            }
+            let elem_ty = self.mono.mono_senders[sid.0].elem_ty;
+            match method {
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Sender.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "send" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.send"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::Move,
+                            name: "val".to_string(),
+                            ty: elem_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SenderSend {
+                            sender: Box::new(typed_receiver),
+                            val: Box::new(val),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "close" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Sender.close` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SenderClose {
+                            sender: Box::new(typed_receiver),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Receiver<T>` methods.
+        if let Type::Receiver(rid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(span, &format!("`Receiver.{method}` does not take generic type arguments")));
+            }
+            let elem_ty = self.mono.mono_receivers[rid.0].elem_ty;
+            match method {
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Receiver.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "recv" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Receiver.recv` expects 0 arguments"));
+                    }
+                    let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ReceiverRecv {
+                            receiver: Box::new(typed_receiver),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
         let mut resolved_m_args = Vec::with_capacity(method_type_args.len());
         for ta in method_type_args {
             resolved_m_args.push(self.mono.resolve_type_ref(ta, self.type_env)?);
@@ -6496,11 +7924,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
         // Built-in `.clone()` fallback when no custom `impl` method overrides it.
         if found.is_none() && method == "clone" && method_type_args.is_empty() && args.is_empty() {
-            if target_ty == Type::Void {
-                return Err(err(span, "cannot clone Void"));
-            }
-            if target_ty == Type::Arena {
-                return Err(err(span, "cannot clone scoped `Arena`"));
+            if let Some(reason) = self.mono.non_cloneable_reason(target_ty) {
+                return Err(err(span, reason));
             }
             return Ok(TypedExpr {
                 kind: TypedExprKind::Clone {
@@ -7012,14 +8437,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 vars: Vec::new(),
                                 places: Vec::new(),
                             });
-                            self.return_types.push(expected_cb.return_type);
+                            self.return_targets.push(ReturnTarget::Fixed(expected_cb.return_type));
                             let saved_loop = self.loop_depth;
                             self.loop_depth = 0;
 
                             let body_res = self.check_block(body, false);
 
                             self.loop_depth = saved_loop;
-                            self.return_types.pop();
+                            self.return_targets.pop();
                             let frame = self.capture_frames.pop().expect("capture frame");
                             self.scopes.pop();
 
