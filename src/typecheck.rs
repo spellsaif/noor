@@ -1646,7 +1646,7 @@ impl<'a> MonoCtx<'a> {
             TypeRefKind::Callback { .. } => {
                 return Err(err(
                     ty_ref.span,
-                    "callback types (`|...|`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
+                    "callback types (`fun(...)`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
                 ));
             }
         };
@@ -2835,7 +2835,7 @@ impl<'a> MonoCtx<'a> {
                         if p.mode != ParamMode::In {
                             return Err(err(
                                 p.span,
-                                "callback parameters cannot use `mut` or `move`; mark parameter mutability inside `|...|` instead",
+                                "callback parameters cannot use `mut` or `move`; mark parameter mutability inside `fun(...)` instead",
                             ));
                         }
                         let mut cb_params = Vec::with_capacity(cb_params_spec.len());
@@ -3787,7 +3787,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if var_ty == Type::Arena {
                     return Err(err(
                         *span,
-                        "scoped `Arena` cannot be bound with `let`; use `with Arena.new() |arena| { ... }`",
+                        "scoped `Arena` cannot be bound with `let`; use `with arena = Arena.new() { ... }`",
                     ));
                 }
                 self.insert_var(
@@ -3825,7 +3825,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Err(err(
                         *span,
                         &format!(
-                            "cannot assign to immutable binding '{}' (declare with `let mut` or `mut` parameter)",
+                            "cannot assign to immutable binding '{}' (declare with `mut`)",
                             place.root
                         ),
                     ));
@@ -4953,7 +4953,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             ),
             ExprKind::Callback { .. } => Err(err(
                 expr.span,
-                "scoped callback literal (`|...| { ... }`) cannot escape; pass it directly as a callback argument",
+                "scoped callback literal (`fun(...) { ... }`) cannot escape; pass it directly as a callback argument",
             )),
             ExprKind::Try { expr: inner } => self.check_try_expr(inner, expr.span),
         }
@@ -5564,7 +5564,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             if args.len() != 1 {
                 return Err(err(
                     span,
-                    &format!("`spawn_thread` expects 1 callback argument (`|| {{ ... }}`), found {}", args.len()),
+                    &format!("`spawn_thread` expects 1 callback argument (`fun() {{ ... }}`), found {}", args.len()),
                 ));
             }
             if args[0].mode != ArgMode::In {
@@ -5578,7 +5578,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 _ => {
                     return Err(err(
                         args[0].span,
-                        "`spawn_thread` requires an inline closure literal (`|| { ... }`)",
+                        "`spawn_thread` requires an inline closure literal (`fun() { ... }`)",
                     ));
                 }
             };
@@ -5586,7 +5586,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 return Err(err(
                     args[0].span,
                     &format!(
-                        "`spawn_thread` closure expects 0 parameters (`|| {{ ... }}`), found {}",
+                        "`spawn_thread` closure expects 0 parameters (`fun() {{ ... }}`), found {}",
                         cb_params.len()
                     ),
                 ));
@@ -5923,7 +5923,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     if !self.in_with_init {
                         return Err(err(
                             span,
-                            "`Arena.new()` can only be used inside `with Arena.new() |arena| { ... }`",
+                            "`Arena.new()` can only be used inside `with arena = Arena.new() { ... }`",
                         ));
                     }
                     return Ok(TypedExpr {
@@ -9456,7 +9456,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                     return Err(err(
                                         arg.span,
                                         &format!(
-                                            "argument for callback parameter '{param_name}' of '{callee_label}' must be a scoped callback literal (`|...| {{ ... }}`) or callback parameter"
+                                            "argument for callback parameter '{param_name}' of '{callee_label}' must be a scoped callback literal (`fun(...) {{ ... }}`) or callback parameter"
                                         ),
                                     ));
                                 }
@@ -9492,7 +9492,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             return Err(err(
                                 arg.span,
                                 &format!(
-                                    "argument for callback parameter '{param_name}' of '{callee_label}' must be a scoped callback literal (`|...| {{ ... }}`) or callback parameter"
+                                    "argument for callback parameter '{param_name}' of '{callee_label}' must be a scoped callback literal (`fun(...) {{ ... }}`) or callback parameter"
                                 ),
                             ));
                         }
@@ -9574,7 +9574,7 @@ fn reject_non_field_type_ref(ty_ref: &TypeRef) -> Result<(), String> {
     match &ty_ref.kind {
         TypeRefKind::Callback { .. } => Err(err(
             ty_ref.span,
-            "callback types (`|...|`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
+            "callback types (`fun(...)`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
         )),
         TypeRefKind::Named { name, args } => {
             if name == "Arena" {
@@ -9673,8 +9673,8 @@ mod tests {
         let ok_src = r#"
             fun unwrap_or(opt: Option<Int>, fallback: Int) Int {
                 match opt {
-                    Option.Some(v) => return v,
-                    None => return fallback,
+                    case Option.Some(v) { return v; }
+                    case None { return fallback; }
                 }
             }
 
@@ -9691,7 +9691,7 @@ mod tests {
             fun main() {
                 let a = Some(10);
                 match a {
-                    Some(v) => println(v),
+                    case Some(v) { println(v); }
                 }
             }
         "#;
@@ -9713,7 +9713,7 @@ mod tests {
             }
 
             fun main() {
-                let mut user = User {
+                mut user = User {
                     profile: Profile { age: 20, score: 9.5 },
                     settings: Settings { level: 1 },
                 };
@@ -9735,7 +9735,7 @@ mod tests {
             }
 
             fun main() {
-                let mut user = User { profile: Profile { age: 20 } };
+                mut user = User { profile: Profile { age: 20 } };
                 inspect(mut user, user.profile);
             }
         "#;
@@ -9781,7 +9781,7 @@ mod tests {
         let bad = r#"
             fun swap_ints(mut a: Int, mut b: Int) {}
             fun main() {
-                let mut data = [1, 2, 3];
+                mut data = [1, 2, 3];
                 swap_ints(mut data[0], mut data[1]);
             }
         "#;
@@ -9792,7 +9792,7 @@ mod tests {
             struct Holder { a: List<Int>, b: List<Int>, }
             fun swap_ints(mut a: Int, mut b: Int) {}
             fun main() {
-                let mut h = Holder { a: [1, 2], b: [3, 4] };
+                mut h = Holder { a: [1, 2], b: [3, 4] };
                 swap_ints(mut h.a[0], mut h.b[0]);
             }
         "#;
@@ -9803,32 +9803,32 @@ mod tests {
     fn rejects_escaping_callback_types_and_literals() {
         let let_cb = r#"
             fun main() {
-                let f = |x| { println(x); };
+                let f = fun(x) { println(x); };
             }
         "#;
         assert!(check_src(let_cb).is_err());
 
         let struct_cb = r#"
-            struct Bad { cb: |Int|, }
+            struct Bad { cb: fun(Int), }
             fun main() {}
         "#;
         assert!(check_src(struct_cb).is_err());
 
         let list_cb = r#"
             fun main() {
-                let xs = List<|Int|>.new();
+                let xs = List<fun(Int)>.new();
             }
         "#;
         assert!(check_src(list_cb).is_err());
 
         let return_cb_ty = r#"
-            fun bad() |Int| {}
+            fun bad() fun(Int) {}
             fun main() {}
         "#;
         assert!(check_src(return_cb_ty).is_err());
 
         let return_cb_param = r#"
-            fun bad(cb: |Int|) Int {
+            fun bad(cb: fun(Int)) Int {
                 let x = cb;
                 return 0;
             }
@@ -9841,8 +9841,8 @@ mod tests {
     fn checks_callback_captures_aliasing_and_field_disjointness() {
         let bad_with_pair = r#"
             fun main() {
-                let mut xs = [1, 2, 3];
-                xs.with_pair_mut(0, 1, |mut a, mut b| {
+                mut xs = [1, 2, 3];
+                xs.with_pair_mut(0, 1, fun(mut a, mut b) {
                     xs.push(4);
                 });
             }
@@ -9851,10 +9851,10 @@ mod tests {
         assert!(err1.contains("aliasing violation"));
 
         let bad_sibling_mut = r#"
-            fun apply(mut x: Int, cb: |mut Int|) { cb(mut x); }
+            fun apply(mut x: Int, cb: fun(mut Int)) { cb(mut x); }
             fun main() {
-                let mut v = 5;
-                apply(mut v, |mut a| {
+                mut v = 5;
+                apply(mut v, fun(mut a) {
                     v += 1;
                     a += 1;
                 });
@@ -9864,10 +9864,10 @@ mod tests {
         assert!(err2.contains("aliasing violation"));
 
         let bad_two_cbs = r#"
-            fun both(a: ||, b: ||) { a(); b(); }
+            fun both(a: fun(), b: fun()) { a(); b(); }
             fun main() {
-                let mut v = 0;
-                both(|| { v += 1; }, || { println(v); });
+                mut v = 0;
+                both(fun() { v += 1; }, fun() { println(v); });
             }
         "#;
         let err3 = check_src(bad_two_cbs).unwrap_err();
@@ -9875,10 +9875,10 @@ mod tests {
 
         let ok_disjoint_fields = r#"
             struct Pair { x: Int, y: Int, }
-            fun apply(mut a: Int, cb: |mut Int|) { cb(mut a); }
+            fun apply(mut a: Int, cb: fun(mut Int)) { cb(mut a); }
             fun main() {
-                let mut p = Pair { x: 10, y: 20 };
-                apply(mut p.x, |mut a| {
+                mut p = Pair { x: 10, y: 20 };
+                apply(mut p.x, fun(mut a) {
                     a += p.y;
                 });
             }

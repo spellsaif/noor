@@ -390,47 +390,44 @@ impl Parser {
 
     fn parse_type_ref(&mut self) -> Result<TypeRef, String> {
         let span = self.span();
-        if matches!(self.peek().kind, TokenKind::Pipe | TokenKind::OrOr) {
+        if self.peek().kind == TokenKind::Fun {
+            self.advance(); // consume 'fun'
+            self.expect(&TokenKind::LParen, "'(' after 'fun' in callback type")?;
             let mut params = Vec::new();
-            if self.peek().kind == TokenKind::OrOr {
-                self.advance();
-            } else {
-                self.advance(); // '|'
-                while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
-                    let p_span = self.span();
-                    let mode = match self.peek().kind {
-                        TokenKind::In => {
-                            self.advance();
-                            ParamMode::In
-                        }
-                        TokenKind::Mut => {
-                            self.advance();
-                            ParamMode::Mut
-                        }
-                        TokenKind::Move => {
-                            self.advance();
-                            ParamMode::Move
-                        }
-                        _ => ParamMode::In,
-                    };
-                    let ty = self.parse_type_ref()?;
-                    params.push(CallbackParamSpec {
-                        mode,
-                        ty,
-                        span: p_span,
-                    });
-                    if self.peek().kind == TokenKind::Comma {
+            while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                let p_span = self.span();
+                let mode = match self.peek().kind {
+                    TokenKind::In => {
                         self.advance();
-                    } else {
+                        ParamMode::In
+                    }
+                    TokenKind::Mut => {
+                        self.advance();
+                        ParamMode::Mut
+                    }
+                    TokenKind::Move => {
+                        self.advance();
+                        ParamMode::Move
+                    }
+                    _ => ParamMode::In,
+                };
+                let ty = self.parse_type_ref()?;
+                params.push(CallbackParamSpec {
+                    mode,
+                    ty,
+                    span: p_span,
+                });
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    if self.peek().kind == TokenKind::RParen {
                         break;
                     }
+                } else {
+                    break;
                 }
-                self.expect(&TokenKind::Pipe, "'|'")?;
             }
-            let return_type = if matches!(
-                self.peek().kind,
-                TokenKind::Ident(_) | TokenKind::Pipe | TokenKind::OrOr
-            ) {
+            self.expect(&TokenKind::RParen, "')'")?;
+            let return_type = if matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::Fun) {
                 Some(Box::new(self.parse_type_ref()?))
             } else {
                 None
@@ -509,7 +506,8 @@ impl Parser {
 
     fn parse_stmt(&mut self) -> Result<Stmt, String> {
         match self.peek().kind {
-            TokenKind::Let => self.parse_let_stmt(),
+            TokenKind::Let => self.parse_binding_stmt(false),
+            TokenKind::Mut => self.parse_binding_stmt(true),
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
@@ -567,18 +565,20 @@ impl Parser {
         }
     }
 
-    fn parse_let_stmt(&mut self) -> Result<Stmt, String> {
+    fn parse_binding_stmt(&mut self, mutable: bool) -> Result<Stmt, String> {
         let span = self.span();
-        self.advance(); // consume `let`
+        self.advance(); // consume `let` or `mut`
 
-        let mutable = if self.peek().kind == TokenKind::Mut {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        if !mutable && self.peek().kind == TokenKind::Mut {
+            let t = self.peek();
+            return Err(format!(
+                "line {}, col {}: use `mut name = ...;` instead of `let mut`",
+                t.line, t.col
+            ));
+        }
 
-        let (name, _) = self.expect_ident("variable name after 'let'")?;
+        let kw = if mutable { "'mut'" } else { "'let'" };
+        let (name, _) = self.expect_ident(&format!("variable name after {kw}"))?;
 
         let ty = if self.peek().kind == TokenKind::Colon {
             self.advance();
@@ -673,17 +673,16 @@ impl Parser {
     fn parse_with_stmt(&mut self) -> Result<Stmt, String> {
         let span = self.span();
         self.advance(); // consume `with`
-        let init = self.parse_expr_with_struct(false)?;
-        self.expect(&TokenKind::Pipe, "'|' after `with` expression")?;
         if self.peek().kind == TokenKind::Mut {
             let t = self.peek();
             return Err(format!(
-                "line {}, col {}: `with` binding does not use `mut`; write `|<name>|`",
+                "line {}, col {}: `with` binding does not use `mut`; write `with <name> = ...`",
                 t.line, t.col
             ));
         }
-        let (var_name, _) = self.expect_ident("binding name inside `|...|` of `with`")?;
-        self.expect(&TokenKind::Pipe, "'|' after `with` binding name")?;
+        let (var_name, _) = self.expect_ident("binding name after 'with'")?;
+        self.expect(&TokenKind::Equal, "'=' after `with` binding name")?;
+        let init = self.parse_expr_with_struct(false)?;
         let body = self.parse_block()?;
         Ok(Stmt::With {
             init,
@@ -701,83 +700,19 @@ impl Parser {
 
         let mut arms = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            self.expect(&TokenKind::Case, "'case' in match arm")?;
             let arm_span = self.span();
             let pattern = self.parse_pattern()?;
-            self.expect(&TokenKind::FatArrow, "'=>'")?;
-
-            let body = if self.peek().kind == TokenKind::LBrace {
-                self.parse_block()?
-            } else {
-                let stmt = self.parse_match_arm_stmt()?;
-                Block {
-                    statements: vec![stmt],
-                }
-            };
-
+            let body = self.parse_block()?;
             arms.push(MatchArm {
                 pattern,
                 body,
                 span: arm_span,
             });
-
-            if self.peek().kind == TokenKind::Comma {
-                self.advance();
-            } else if self.peek().kind != TokenKind::RBrace {
-                let tok = self.peek();
-                return Err(format!(
-                    "line {}, col {}: expected ',' or '}}' after match arm, found {:?}",
-                    tok.line, tok.col, tok.kind
-                ));
-            }
         }
 
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(Stmt::Match { expr, arms, span })
-    }
-
-    fn parse_match_arm_stmt(&mut self) -> Result<Stmt, String> {
-        let span = self.span();
-        let stmt = match self.peek().kind {
-            TokenKind::Return => {
-                self.advance();
-                let value = if matches!(
-                    self.peek().kind,
-                    TokenKind::Comma | TokenKind::RBrace | TokenKind::Semicolon
-                ) {
-                    None
-                } else {
-                    Some(self.parse_expr()?)
-                };
-                Stmt::Return { value, span }
-            }
-            TokenKind::Break => {
-                self.advance();
-                Stmt::Break { span }
-            }
-            TokenKind::Continue => {
-                self.advance();
-                Stmt::Continue { span }
-            }
-            _ => {
-                let expr = self.parse_expr()?;
-                if let Some(op) = self.current_assign_op() {
-                    self.advance();
-                    let value = self.parse_expr()?;
-                    Stmt::Assign {
-                        target: expr,
-                        op,
-                        value,
-                        span,
-                    }
-                } else {
-                    Stmt::Expr { expr, span }
-                }
-            }
-        };
-        if self.peek().kind == TokenKind::Semicolon {
-            self.advance();
-        }
-        Ok(stmt)
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
@@ -1258,43 +1193,43 @@ impl Parser {
                     Vec::new(),
                 ))
             }
-            TokenKind::Pipe | TokenKind::OrOr => {
+            TokenKind::Fun => {
+                self.advance(); // consume 'fun'
+                self.expect(&TokenKind::LParen, "'(' after 'fun' in callback expression")?;
                 let mut params = Vec::new();
-                if self.peek().kind == TokenKind::OrOr {
-                    self.advance();
-                } else {
-                    self.advance(); // '|'
-                    while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
-                        let p_span = self.span();
-                        let mode = match self.peek().kind {
-                            TokenKind::In => {
-                                self.advance();
-                                ParamMode::In
-                            }
-                            TokenKind::Mut => {
-                                self.advance();
-                                ParamMode::Mut
-                            }
-                            TokenKind::Move => {
-                                self.advance();
-                                ParamMode::Move
-                            }
-                            _ => ParamMode::In,
-                        };
-                        let (p_name, _) = self.expect_ident("callback parameter name")?;
-                        params.push(CallbackParam {
-                            mode,
-                            name: p_name,
-                            span: p_span,
-                        });
-                        if self.peek().kind == TokenKind::Comma {
+                while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+                    let p_span = self.span();
+                    let mode = match self.peek().kind {
+                        TokenKind::In => {
                             self.advance();
-                        } else {
+                            ParamMode::In
+                        }
+                        TokenKind::Mut => {
+                            self.advance();
+                            ParamMode::Mut
+                        }
+                        TokenKind::Move => {
+                            self.advance();
+                            ParamMode::Move
+                        }
+                        _ => ParamMode::In,
+                    };
+                    let (p_name, _) = self.expect_ident("callback parameter name")?;
+                    params.push(CallbackParam {
+                        mode,
+                        name: p_name,
+                        span: p_span,
+                    });
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        if self.peek().kind == TokenKind::RParen {
                             break;
                         }
+                    } else {
+                        break;
                     }
-                    self.expect(&TokenKind::Pipe, "'|'")?;
                 }
+                self.expect(&TokenKind::RParen, "')'")?;
                 let body = self.parse_block()?;
                 Ok((
                     Expr {
@@ -1496,10 +1431,10 @@ mod tests {
                 let b = Box<Int>.new(42);
                 let s = Status.Code(200);
                 match s {
-                    Status.Active => println(1),
-                    Status.Code(c) => {
+                    case Status.Active { println(1); }
+                    case Status.Code(c) {
                         println(c);
-                    },
+                    }
                 }
             }
             "#,
@@ -1546,14 +1481,14 @@ mod tests {
     fn parses_scoped_callback_types_and_literals() {
         let program = parse_str(
             r#"
-            fun apply(mut x: Int, cb: |mut Int|) {
+            fun apply(mut x: Int, cb: fun(mut Int)) {
                 cb(mut x);
             }
             fun main() {
-                let mut v = 10;
-                apply(mut v, |mut n| { n += 1; });
-                let mut xs = [1, 2];
-                xs.with_pair_mut(0, 1, |mut a, mut b| { let t = a; a = b; b = t; });
+                mut v = 10;
+                apply(mut v, fun(mut n) { n += 1; });
+                mut xs = [1, 2];
+                xs.with_pair_mut(0, 1, fun(mut a, mut b) { let t = a; a = b; b = t; });
             }
             "#,
         );
@@ -1569,5 +1504,9 @@ mod tests {
         let tokens = tokenize("fun main() { let x = 1 }").unwrap();
         let err = parse(tokens).unwrap_err();
         assert!(err.contains("expected ';'"));
+
+        let mut_tokens = tokenize("fun main() { let mut x = 1; }").unwrap();
+        let mut_err = parse(mut_tokens).unwrap_err();
+        assert!(mut_err.contains("use `mut name = ...;` instead of `let mut`"));
     }
 }

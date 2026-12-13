@@ -6315,7 +6315,7 @@ mod tests {
             }
 
             fun main() {
-                let mut total = 10;
+                mut total = 10;
                 let res = sum(5, mut total);
                 println(res);
             }
@@ -6350,8 +6350,8 @@ mod tests {
             fun main() {
                 let b = Box<Int>.new(42);
                 match safe_div(b.value, 2) {
-                    Ok(v) => println(v),
-                    Err(code) => println(code),
+                    case Ok(v) { println(v); }
+                    case Err(code) { println(code); }
                 }
             }
         "#,
@@ -6406,7 +6406,7 @@ mod tests {
             fun main() {
                 let s = "hello";
                 println(s);
-                let mut nums = [1, 2, 3];
+                mut nums = [1, 2, 3];
                 for mut x in nums {
                     x *= 2;
                 }
@@ -6432,14 +6432,14 @@ mod tests {
             }
             fun bump_safe(mut x: Int) { x += 1; }
             fun touch_shared(mut h: Holder) {
-                h.s.with(|v| { println(v); });
+                h.s.with(fun(v) { println(v); });
             }
             fun main() {
-                let mut pool = Pool<Node>.new();
+                mut pool = Pool<Node>.new();
                 let a = pool.insert(Node { val: 1, next: None });
-                let mut n = 0;
+                mut n = 0;
                 bump_safe(mut n);
-                let mut h = Holder { s: Shared.new(7) };
+                mut h = Holder { s: Shared.new(7) };
                 touch_shared(mut h);
                 let _ = a;
             }

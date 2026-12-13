@@ -4173,7 +4173,7 @@ mod tests {
             struct Pair { a: Item, b: Item, }
             fun consume(move x: Item) {}
             fun main() {
-                let mut p = Pair { a: Item { id: 1 }, b: Item { id: 2 } };
+                mut p = Pair { a: Item { id: 1 }, b: Item { id: 2 } };
                 consume(move p.a);
                 println(p.b.id);
                 p.a = Item { id: 10 };
@@ -4205,7 +4205,7 @@ mod tests {
             fun consume(move x: Item) {}
             fun main() {
                 let x = Item { id: 1 };
-                let mut i = 0;
+                mut i = 0;
                 while i < 2 {
                     consume(move x);
                     i += 1;
@@ -4219,7 +4219,7 @@ mod tests {
             fun consume(move x: Item) {}
             fun main() {
                 let x = Item { id: 1 };
-                let mut i = 0;
+                mut i = 0;
                 while i < 2 {
                     if i == 1 {
                         consume(move x);
@@ -4260,7 +4260,7 @@ mod tests {
 
         let bad_for_push = r#"
             fun main() {
-                let mut nums = [1, 2, 3];
+                mut nums = [1, 2, 3];
                 for x in nums {
                     nums.push(x);
                 }
@@ -4273,12 +4273,12 @@ mod tests {
     #[test]
     fn rejects_moving_captured_outer_variable_inside_callback() {
         let bad_move_cap = r#"
-            fun apply(mut x: Int, cb: |mut Int|) { cb(mut x); }
+            fun apply(mut x: Int, cb: fun(mut Int)) { cb(mut x); }
             fun consume(move s: String) {}
             fun main() {
-                let mut n = 1;
+                mut n = 1;
                 let s = "hello-heap-string-over-twenty-three".clone();
-                apply(mut n, |mut v| {
+                apply(mut n, fun(mut v) {
                     v += 1;
                     consume(move s);
                 });
@@ -4288,11 +4288,11 @@ mod tests {
         assert!(err.contains("cannot move out of borrowed parameter or captured variable"));
 
         let bad_for_capture_mut = r#"
-            fun run_twice(cb: ||) { cb(); cb(); }
+            fun run_twice(cb: fun()) { cb(); cb(); }
             fun main() {
-                let mut xs = [1, 2, 3];
+                mut xs = [1, 2, 3];
                 for x in xs {
-                    run_twice(|| {
+                    run_twice(fun() {
                         xs.push(x);
                     });
                 }
