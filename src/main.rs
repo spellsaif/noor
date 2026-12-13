@@ -1,5 +1,7 @@
+mod ast;
 mod codegen;
 mod lexer;
+mod parser;
 
 use std::env;
 use std::fs;
@@ -9,62 +11,62 @@ use std::process::{Command, ExitCode};
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(msg) => {
-            eprintln!("noorc error: {msg}");
+        Err(message) => {
+            eprintln!("noorc error: {message}");
             ExitCode::FAILURE
         }
     }
 }
 
-
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
 
-    if args.len() == 3 && args[1] == "--tokens" {
-        let input_path = &args[2];
-        let source = fs::read_to_string(input_path)
-            .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
+    // Parse CLI flags: [--tokens | --ast] <file.noor>
+    let (mode, input_path) = match args.as_slice() {
+        [_, flag, path] if flag == "--tokens" => ("tokens", path.as_str()),
+        [_, flag, path] if flag == "--ast" => ("ast", path.as_str()),
+        [_, path] => ("compile", path.as_str()),
+        _ => {
+            return Err(format!("Usage: {} [--tokens | --ast] <file.noor>", args[0]));
+        }
+    };
 
-        let tokens = lexer::tokenize(&source)?;
+    // Stage 0: Read source file
+    let source = fs::read_to_string(input_path)
+        .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
 
+    // Stage 1: Lexer (text -> tokens)
+    let tokens = lexer::tokenize(&source)?;
+    if mode == "tokens" {
         for token in &tokens {
             println!("{:>3}:{:<3} {:?}", token.line, token.col, token.kind);
         }
-
         return Ok(());
     }
 
-    if args.len() != 2 {
-        return Err(format!("Usage: {} [--tokens] <file.noor>", args[0]));
+    // Stage 2: Parser (tokens -> AST)
+    let program = parser::parse(tokens)?;
+    if mode == "ast" {
+        println!("{program:#?}");
+        return Ok(());
     }
 
-    let input_path = &args[1];
-
-    let source = fs::read_to_string(input_path)
-        .map_err(|e| format!("Could not read '{input_path}: {e}'"))?;
-
-    let value = source.trim().parse::<i64>()
-        .map_err(|_| format!("Expected a 64 bit integer in {input_path}, found '{}'", source.trim()))?;
-
-    let c_code = codegen::emit_int_program(value);
+    // Stage 3: Codegen (AST -> C)
+    let c_code = codegen::emit_program(&program);
 
     fs::create_dir_all("build")
-        .map_err(|e| format!("Could not create 'build' director: {e}"))?;
-
+        .map_err(|e| format!("Could not create 'build' directory: {e}"))?;
     let c_path = "build/out.c";
-
     fs::write(c_path, c_code)
         .map_err(|e| format!("Could not write '{c_path}': {e}"))?;
 
+    // Stage 4: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
-
     compile_c(c_path, &bin_path)?;
 
     println!("Compiled '{input_path}' -> '{bin_path}'");
-
     Ok(())
 }
-
 
 fn compile_c(c_path: &str, bin_path: &str) -> Result<(), String> {
     let compilers = ["clang", "gcc"];
@@ -78,7 +80,7 @@ fn compile_c(c_path: &str, bin_path: &str) -> Result<(), String> {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("Failed to launch {compiler}: {e}")),
-        } 
+        }
     }
 
     Err("No C compiler found. Install 'clang' or 'gcc' and make sure it is on your PATH.".to_string())
