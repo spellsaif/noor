@@ -873,6 +873,16 @@ fn emit_string_runtime(out: &mut String) {
 
     writeln!(
         out,
+        "NOOR_UNUSED static inline _Bool noor_str_eq_lit(noor_String a, const char *lit, unsigned long long len) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if ((unsigned long long)noor_str_len(&a) != len) return 0;").unwrap();
+    writeln!(out, "    if (len == 0ULL) return 1;").unwrap();
+    writeln!(out, "    return memcmp(noor_str_ptr(&a), lit, (noor_usize)len) == 0;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
         "NOOR_UNUSED static inline long long noor_str_byte_at(const noor_String *s, long long idx) {{"
     )
     .unwrap();
@@ -925,6 +935,27 @@ fn emit_string_runtime(out: &mut String) {
     writeln!(out, "        __cb(__env, (void *)heap_buf);").unwrap();
     writeln!(out, "        free(heap_buf);").unwrap();
     writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_int_to_string(long long v) {{"
+    )
+    .unwrap();
+    writeln!(out, "    char buf[32];").unwrap();
+    writeln!(out, "    int pos = 32;").unwrap();
+    writeln!(
+        out,
+        "    unsigned long long u = (v < 0LL) ? (unsigned long long)(-(v + 1LL)) + 1ULL : (unsigned long long)v;"
+    )
+    .unwrap();
+    writeln!(out, "    do {{ buf[--pos] = (char)('0' + (int)(u % 10ULL)); u /= 10ULL; }} while (u != 0ULL);").unwrap();
+    writeln!(out, "    if (v < 0LL) buf[--pos] = '-';").unwrap();
+    writeln!(
+        out,
+        "    return noor_str_from_bytes(buf + pos, (unsigned long long)(32 - pos));"
+    )
+    .unwrap();
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 }
@@ -1022,6 +1053,29 @@ fn emit_ptr_runtime(out: &mut String) {
     writeln!(out, "    unsigned long long n = 0ULL; while (s[n] != '\\0') n++;").unwrap();
     writeln!(out, "    return noor_str_from_bytes(s, n);").unwrap();
     writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_ptr_to_string_len(const void *p, long long len) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(len < 0LL)) noor_panic(\"negative length passed to Ptr.to_string_len\");"
+    )
+    .unwrap();
+    writeln!(out, "    if (len == 0LL) return noor_str_from_bytes(\"\", 0ULL);").unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p)) noor_panic(\"null pointer passed to Ptr.to_string_len\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return noor_str_from_bytes((const char *)p, (unsigned long long)len);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 }
 
@@ -1043,6 +1097,7 @@ fn any_ir_expr_matches(expr: &IrExpr, pred: &dyn Fn(&IrExpr) -> bool) -> bool {
         | IrExprKind::PtrReadByte { ptr: base }
         | IrExprKind::PtrReadInt { ptr: base }
         | IrExprKind::PtrToString { ptr: base }
+        | IrExprKind::IntToString { expr: base }
         | IrExprKind::FileReadAll { file: base }
         | IrExprKind::FileReadLine { file: base, .. }
         | IrExprKind::FileFlush { file: base }
@@ -1080,6 +1135,7 @@ fn any_ir_expr_matches(expr: &IrExpr, pred: &dyn Fn(&IrExpr) -> bool) -> bool {
         | IrExprKind::PtrOffset { ptr: left, bytes: right }
         | IrExprKind::PtrWriteByte { ptr: left, byte: right }
         | IrExprKind::PtrWriteInt { ptr: left, val: right }
+        | IrExprKind::PtrToStringLen { ptr: left, len: right }
         | IrExprKind::FileOpen { path: left, mode: right, .. }
         | IrExprKind::FileWriteStr { file: left, s: right, .. }
         | IrExprKind::WriteFile { path: left, contents: right, .. }
@@ -1211,6 +1267,7 @@ fn uses_ptr_ops(program: &IrProgram) -> bool {
                 | IrExprKind::PtrReadInt { .. }
                 | IrExprKind::PtrWriteInt { .. }
                 | IrExprKind::PtrToString { .. }
+                | IrExprKind::PtrToStringLen { .. }
         )
     })
 }
@@ -5222,6 +5279,11 @@ fn collect_pattern_checks(
             let b_val = if *b { 1 } else { 0 };
             conds.push(format!("{access} == {b_val}"));
         }
+        IrPattern::String(s) => {
+            let escaped = emit_c_string_literal(s);
+            let len = s.len();
+            conds.push(format!("noor_str_eq_lit({access}, {escaped}, {len}ULL)"));
+        }
         IrPattern::Variant {
             enum_id,
             variant_idx,
@@ -6117,6 +6179,15 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
         IrExprKind::PtrToString { ptr } => {
             let p_c = emit_expr(ptr, program);
             format!("noor_ptr_to_string({p_c})")
+        }
+        IrExprKind::PtrToStringLen { ptr, len } => {
+            let p_c = emit_expr(ptr, program);
+            let len_c = emit_expr(len, program);
+            format!("noor_ptr_to_string_len({p_c}, {len_c})")
+        }
+        IrExprKind::IntToString { expr } => {
+            let e_c = emit_expr(expr, program);
+            format!("noor_int_to_string({e_c})")
         }
         IrExprKind::ExternCall {
             name,

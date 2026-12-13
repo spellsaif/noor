@@ -15,8 +15,16 @@ pub struct Program {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportBinding {
+    Default,
+    Alias(String),
+    Items(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportDecl {
     pub path: String,
+    pub binding: ImportBinding,
     pub span: Span,
 }
 
@@ -233,6 +241,7 @@ pub enum PatternKind {
     },
     Int(i64),
     Bool(bool),
+    String(String),
     Variant {
         enum_name: Option<String>,
         type_args: Vec<TypeRef>,

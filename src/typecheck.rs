@@ -426,6 +426,7 @@ pub enum TypedPattern {
     },
     Int(i64),
     Bool(bool),
+    String(String),
     Variant {
         enum_id: EnumId,
         variant_idx: usize,
@@ -817,6 +818,13 @@ pub enum TypedExprKind {
     },
     PtrToString {
         ptr: Box<TypedExpr>,
+    },
+    PtrToStringLen {
+        ptr: Box<TypedExpr>,
+        len: Box<TypedExpr>,
+    },
+    IntToString {
+        expr: Box<TypedExpr>,
     },
     ExternCall {
         name: String,
@@ -4321,6 +4329,18 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
                 Ok(TypedPattern::Bool(*b))
             }
+            PatternKind::String(s) => {
+                if expected != Type::String {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "string pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                Ok(TypedPattern::String(s.clone()))
+            }
             PatternKind::Binding { mutable, name } => {
                 // Allow shorthand unit enum variants like `None` or `Active` when matching an enum.
                 if !*mutable {
@@ -6386,6 +6406,26 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         let target_ty = typed_receiver.ty;
         let target_name = self.mono.format_type(target_ty);
 
+        // Built-in `Int` methods.
+        if target_ty == Type::Int && method_type_args.is_empty() {
+            match method {
+                "to_string" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Int.to_string` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::IntToString {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'Int' has no method '{method}'")));
+                }
+            }
+        }
+
         // Built-in `String` methods.
         if target_ty == Type::String && method_type_args.is_empty() {
             match method {
@@ -6638,6 +6678,33 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PtrToString {
                             ptr: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                "to_string_len" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.to_string_len` requires an `unsafe { ... }` block"));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Ptr.to_string_len",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "len".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let len = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrToStringLen {
+                            ptr: Box::new(typed_receiver),
+                            len: Box::new(len),
                         },
                         ty: Type::String,
                     });

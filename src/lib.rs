@@ -1,11 +1,10 @@
-use std::collections::HashSet;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub mod ast;
 pub mod codegen;
 pub mod ir;
 pub mod lexer;
+pub mod module;
 pub mod parser;
 pub mod typecheck;
 
@@ -46,64 +45,12 @@ pub fn compile_file_to_c(path: &Path) -> Result<String, String> {
 }
 
 pub fn load_program_from_file(entry_path: &Path) -> Result<ast::Program, String> {
-    let mut visited = HashSet::new();
-    let mut stack = Vec::new();
-    let mut merged = ast::Program {
-        imports: Vec::new(),
-        externs: Vec::new(),
-        structs: Vec::new(),
-        enums: Vec::new(),
-        impls: Vec::new(),
-        functions: Vec::new(),
-    };
-    load_module_recursive(entry_path, &mut visited, &mut stack, &mut merged)?;
-    Ok(merged)
+    module::load_program_from_file_with_options(entry_path, &module::LoadOptions::default())
 }
 
-fn load_module_recursive(
-    path: &Path,
-    visited: &mut HashSet<PathBuf>,
-    stack: &mut Vec<PathBuf>,
-    out: &mut ast::Program,
-) -> Result<(), String> {
-    let canonical = fs::canonicalize(path)
-        .map_err(|e| format!("Could not resolve module '{}': {e}", path.display()))?;
-    if stack.contains(&canonical) {
-        return Err(format!("import cycle detected involving '{}'", canonical.display()));
-    }
-    if visited.contains(&canonical) {
-        return Ok(());
-    }
-    stack.push(canonical.clone());
-
-    let source = fs::read_to_string(&canonical)
-        .map_err(|e| format!("Could not read '{}': {e}", canonical.display()))?;
-    let tokens = lexer::tokenize(&source)
-        .map_err(|e| format!("{}: {e}", canonical.display()))?;
-    let prog = parser::parse(tokens)
-        .map_err(|e| format!("{}: {e}", canonical.display()))?;
-
-    let base_dir = canonical.parent().unwrap_or_else(|| Path::new("."));
-    for imp in &prog.imports {
-        let dep_path = base_dir.join(&imp.path);
-        load_module_recursive(&dep_path, visited, stack, out).map_err(|e| {
-            format!(
-                "{}:{}:{}: failed to import '{}': {e}",
-                canonical.display(),
-                imp.span.line,
-                imp.span.col,
-                imp.path
-            )
-        })?;
-    }
-
-    stack.pop();
-    visited.insert(canonical);
-
-    out.externs.extend(prog.externs);
-    out.structs.extend(prog.structs);
-    out.enums.extend(prog.enums);
-    out.impls.extend(prog.impls);
-    out.functions.extend(prog.functions);
-    Ok(())
+pub fn load_program_from_file_with_options(
+    entry_path: &Path,
+    opts: &module::LoadOptions,
+) -> Result<ast::Program, String> {
+    module::load_program_from_file_with_options(entry_path, opts)
 }

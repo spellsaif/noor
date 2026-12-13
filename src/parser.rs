@@ -1,9 +1,9 @@
 use crate::{
     ast::{
         ArgMode, AssignOp, BinaryOp, Block, CallArg, CallbackParam, CallbackParamSpec, EnumDef,
-        Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam, ImplBlock, ImportDecl,
-        MatchArm, Param, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef,
-        StructFieldInit, TypeRef, TypeRefKind, UnaryOp, VariantDef,
+        Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam, ImplBlock, ImportBinding,
+        ImportDecl, MatchArm, Param, ParamMode, Pattern, PatternKind, Program, Span, Stmt,
+        StructDef, StructFieldInit, TypeRef, TypeRefKind, UnaryOp, VariantDef,
     },
     lexer::{Token, TokenKind},
 };
@@ -132,8 +132,42 @@ impl Parser {
                 ));
             }
         };
-        self.expect(&TokenKind::Semicolon, "';' after import path")?;
-        Ok(ImportDecl { path, span })
+        let binding = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "as") {
+            self.advance();
+            let (alias, _) = self.expect_ident("module alias after 'as'")?;
+            ImportBinding::Alias(alias)
+        } else if self.peek().kind == TokenKind::LBrace {
+            self.advance();
+            let mut items = Vec::new();
+            while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                let (item, _) = self.expect_ident("imported symbol name")?;
+                items.push(item);
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    if self.peek().kind == TokenKind::RBrace {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "'}' after import list")?;
+            if items.is_empty() {
+                return Err(format!(
+                    "line {}, col {}: empty import list '{{}}'",
+                    span.line, span.col
+                ));
+            }
+            ImportBinding::Items(items)
+        } else {
+            ImportBinding::Default
+        };
+        self.expect(&TokenKind::Semicolon, "';' after import")?;
+        Ok(ImportDecl {
+            path,
+            binding,
+            span,
+        })
     }
 
     fn parse_extern_func(&mut self) -> Result<ExternFunc, String> {
@@ -441,7 +475,12 @@ impl Parser {
             });
         }
 
-        let (name, span) = self.expect_ident("type name")?;
+        let (mut name, span) = self.expect_ident("type name")?;
+        if self.peek().kind == TokenKind::Dot {
+            self.advance();
+            let (member, _) = self.expect_ident("type name after '.'")?;
+            name = format!("{name}.{member}");
+        }
         let mut args = Vec::new();
         if self.peek().kind == TokenKind::Less {
             self.advance();
@@ -743,6 +782,13 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::String(s) => {
+                self.advance();
+                Ok(Pattern {
+                    kind: PatternKind::String(s),
+                    span,
+                })
+            }
             TokenKind::Minus => {
                 self.advance();
                 match self.peek().kind {
@@ -781,7 +827,7 @@ impl Parser {
                     });
                 }
 
-                let type_args = if self.peek().kind == TokenKind::Less {
+                let mut type_args = if self.peek().kind == TokenKind::Less {
                     self.try_parse_type_args().unwrap_or_default()
                 } else {
                     Vec::new()
@@ -789,13 +835,35 @@ impl Parser {
 
                 if self.peek().kind == TokenKind::Dot {
                     self.advance();
-                    let (variant, _) = self.expect_ident("variant name after '.'")?;
+                    let (member1, _) = self.expect_ident("variant or enum name after '.'")?;
+                    if type_args.is_empty() {
+                        let member_type_args = if self.peek().kind == TokenKind::Less {
+                            self.try_parse_type_args().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        if self.peek().kind == TokenKind::Dot {
+                            self.advance();
+                            let (variant, _) = self.expect_ident("variant name after '.'")?;
+                            let bindings = self.parse_pattern_bindings()?;
+                            return Ok(Pattern {
+                                kind: PatternKind::Variant {
+                                    enum_name: Some(format!("{name}.{member1}")),
+                                    type_args: member_type_args,
+                                    variant,
+                                    bindings,
+                                },
+                                span,
+                            });
+                        }
+                        type_args = member_type_args;
+                    }
                     let bindings = self.parse_pattern_bindings()?;
                     Ok(Pattern {
                         kind: PatternKind::Variant {
                             enum_name: Some(name),
                             type_args,
-                            variant,
+                            variant: member1,
                             bindings,
                         },
                         span,
@@ -1074,9 +1142,14 @@ impl Parser {
             };
 
             let saved = self.pos;
-            let method_type_args = if self.peek().kind == TokenKind::Less {
+            let member_type_args = if self.peek().kind == TokenKind::Less {
                 if let Some(args) = self.try_parse_type_args() {
-                    if self.peek().kind == TokenKind::LParen {
+                    if self.peek().kind == TokenKind::LParen
+                        || self.peek().kind == TokenKind::Dot
+                        || (allow_struct_lit
+                            && matches!(expr.kind, ExprKind::Var(_))
+                            && self.peek().kind == TokenKind::LBrace)
+                    {
                         args
                     } else {
                         self.pos = saved;
@@ -1096,8 +1169,26 @@ impl Parser {
                         receiver: Box::new(expr),
                         receiver_type_args: std::mem::take(&mut pending_recv_type_args),
                         method: member,
-                        type_args: method_type_args,
+                        type_args: member_type_args,
                         args,
+                    },
+                    span,
+                };
+            } else if allow_struct_lit
+                && matches!(expr.kind, ExprKind::Var(_))
+                && pending_recv_type_args.is_empty()
+                && self.peek().kind == TokenKind::LBrace
+            {
+                let ExprKind::Var(mod_name) = expr.kind else {
+                    unreachable!();
+                };
+                expr = self.parse_struct_lit(format!("{mod_name}.{member}"), member_type_args, span)?;
+            } else if !member_type_args.is_empty() && self.peek().kind == TokenKind::Dot {
+                pending_recv_type_args = member_type_args;
+                expr = Expr {
+                    kind: ExprKind::FieldAccess {
+                        base: Box::new(expr),
+                        field: member,
                     },
                     span,
                 };

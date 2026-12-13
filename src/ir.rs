@@ -198,6 +198,7 @@ pub enum IrPattern {
     },
     Int(i64),
     Bool(bool),
+    String(String),
     Variant {
         enum_id: EnumId,
         variant_idx: usize,
@@ -579,6 +580,13 @@ pub enum IrExprKind {
     },
     PtrToString {
         ptr: Box<IrExpr>,
+    },
+    PtrToStringLen {
+        ptr: Box<IrExpr>,
+        len: Box<IrExpr>,
+    },
+    IntToString {
+        expr: Box<IrExpr>,
     },
     ExternCall {
         name: String,
@@ -1085,7 +1093,8 @@ impl<'a> LowerCtx<'a> {
                 let place = self.extract_place(target).expect("typechecked place");
 
                 if *op == AssignOp::Assign {
-                    // Evaluate RHS before dropping/overwriting target (handles `x = Box.new(x.val)`).
+                    // Evaluate RHS into a staging temporary BEFORE dropping/overwriting target
+                    // (handles self-referential reassignments like `out = out + suffix` across SSO->heap).
                     let ir_val = self.lower_expr(
                         value,
                         !target.ty.is_copy(),
@@ -1095,6 +1104,44 @@ impl<'a> LowerCtx<'a> {
                     )?;
                     out.extend(pre);
                     out.extend(post_writes);
+
+                    let rhs_expr = if !target.ty.is_copy() {
+                        let tmp_name = self.next_temp_name("__assign");
+                        let tmp_id = LocalId(self.locals.len());
+                        let base_c = format!("noor_{tmp_name}");
+                        let tmp_c = if self.used_c_names.insert(base_c.clone()) {
+                            base_c
+                        } else {
+                            let unique = format!("noor_{tmp_name}_{}", tmp_id.0);
+                            self.used_c_names.insert(unique.clone());
+                            unique
+                        };
+                        self.locals.push(LocalMeta {
+                            name: tmp_name,
+                            c_name: tmp_c.clone(),
+                            ty: target.ty,
+                            is_borrowed_param: false,
+                            is_mut_param: false,
+                            needs_drop: false,
+                        });
+                        out.push(IrStmt::Let {
+                            local: tmp_id,
+                            c_name: tmp_c.clone(),
+                            ty: target.ty,
+                            value: ir_val,
+                            drop_flags: Vec::new(),
+                        });
+                        out.extend(temp_drops.drain(..));
+                        IrExpr {
+                            kind: IrExprKind::Var {
+                                c_name: tmp_c,
+                                is_mut_param: false,
+                            },
+                            ty: target.ty,
+                        }
+                    } else {
+                        ir_val
+                    };
 
                     if !target.ty.is_copy() {
                         // Drop any currently live value at the target place before overwriting.
@@ -1130,7 +1177,7 @@ impl<'a> LowerCtx<'a> {
                     out.push(IrStmt::Assign {
                         target: ir_target,
                         op: *op,
-                        value: ir_val,
+                        value: rhs_expr,
                         drop_old,
                     });
                     out.extend(temp_drops);
@@ -1753,6 +1800,7 @@ impl<'a> LowerCtx<'a> {
             }
             TypedPattern::Int(n) => IrPattern::Int(*n),
             TypedPattern::Bool(b) => IrPattern::Bool(*b),
+            TypedPattern::String(s) => IrPattern::String(s.clone()),
             TypedPattern::Binding { name, ty } => {
                 let is_borrowed = !moves_scrutinee || ty.is_copy();
                 let id = self.alloc_local(name.clone(), *ty, is_borrowed, false);
@@ -2941,6 +2989,24 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::PtrToString { ptr: Box::new(ir_p) }
             }
 
+            TypedExprKind::PtrToStringLen { ptr, len } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                let ir_len = self.lower_expr(len, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::PtrToStringLen {
+                    ptr: Box::new(ir_p),
+                    len: Box::new(ir_len),
+                }
+            }
+
+            TypedExprKind::IntToString { expr } => {
+                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::IntToString {
+                    expr: Box::new(ir_e),
+                }
+            }
+
             TypedExprKind::ExternCall {
                 name,
                 args,
@@ -3977,6 +4043,7 @@ fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::PtrReadByte { ptr: e }
         | TypedExprKind::PtrReadInt { ptr: e }
         | TypedExprKind::PtrToString { ptr: e }
+        | TypedExprKind::IntToString { expr: e }
         | TypedExprKind::FileReadAll { file: e }
         | TypedExprKind::FileReadLine { file: e, .. }
         | TypedExprKind::FileFlush { file: e }
@@ -3988,6 +4055,7 @@ fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::PtrOffset { ptr: a, bytes: b }
         | TypedExprKind::PtrWriteByte { ptr: a, byte: b }
         | TypedExprKind::PtrWriteInt { ptr: a, val: b }
+        | TypedExprKind::PtrToStringLen { ptr: a, len: b }
         | TypedExprKind::FileOpen { path: a, mode: b, .. }
         | TypedExprKind::WriteFile { path: a, contents: b, .. }
         | TypedExprKind::SpanNew { start: a, len: b }

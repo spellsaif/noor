@@ -1,0 +1,1163 @@
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::ast::{
+    Block, CallArg, EnumDef, Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam,
+    ImplBlock, ImportBinding, MatchArm, Param, Pattern, PatternKind, Program, Span, Stmt, StructDef,
+    StructFieldInit, TypeRef, TypeRefKind, VariantDef,
+};
+use crate::{lexer, parser};
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadOptions {
+    pub stdlib_dir: Option<PathBuf>,
+}
+
+const EMBEDDED_STD: &[(&str, &str)] = &[
+    ("net", include_str!("../std/net.noor")),
+    ("http", include_str!("../std/http.noor")),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ModuleId {
+    Disk(PathBuf),
+    Std(String),
+}
+
+struct ParsedModule {
+    label: String,
+    program: Program,
+    dep_indices: Vec<usize>,
+}
+
+struct ModuleExports {
+    structs: HashMap<String, String>,
+    enums: HashMap<String, String>,
+    funcs: HashMap<String, String>,
+    externs: HashMap<String, String>,
+}
+
+struct ModuleScope<'a> {
+    exports: &'a [ModuleExports],
+    namespaces: HashMap<String, usize>,
+    direct_types: HashMap<String, String>,
+    direct_funcs: HashMap<String, String>,
+    direct_externs: HashMap<String, String>,
+}
+
+pub fn load_program_from_file_with_options(
+    entry_path: &Path,
+    opts: &LoadOptions,
+) -> Result<Program, String> {
+    let mut modules: Vec<ParsedModule> = Vec::new();
+    let mut index_by_id: HashMap<ModuleId, usize> = HashMap::new();
+    let mut stack: Vec<ModuleId> = Vec::new();
+
+    load_disk_module(
+        entry_path,
+        opts,
+        &mut stack,
+        &mut index_by_id,
+        &mut modules,
+    )?;
+
+    link_modules(modules)
+}
+
+fn load_disk_module(
+    path: &Path,
+    opts: &LoadOptions,
+    stack: &mut Vec<ModuleId>,
+    index_by_id: &mut HashMap<ModuleId, usize>,
+    modules: &mut Vec<ParsedModule>,
+) -> Result<usize, String> {
+    let canonical = fs::canonicalize(path)
+        .map_err(|e| format!("Could not resolve module '{}': {e}", path.display()))?;
+    let id = ModuleId::Disk(canonical.clone());
+    if stack.contains(&id) {
+        return Err(format!(
+            "import cycle detected involving '{}'",
+            canonical.display()
+        ));
+    }
+    if let Some(&existing) = index_by_id.get(&id) {
+        return Ok(existing);
+    }
+
+    let source = fs::read_to_string(&canonical)
+        .map_err(|e| format!("Could not read '{}': {e}", canonical.display()))?;
+    let label = canonical.display().to_string();
+    let base_dir = canonical.parent().map(|p| p.to_path_buf());
+    parse_and_recurse(id, label, base_dir, &source, opts, stack, index_by_id, modules)
+}
+
+fn load_std_module(
+    std_name: &str,
+    opts: &LoadOptions,
+    stack: &mut Vec<ModuleId>,
+    index_by_id: &mut HashMap<ModuleId, usize>,
+    modules: &mut Vec<ParsedModule>,
+) -> Result<usize, String> {
+    let rel = normalize_std_name(std_name)?;
+
+    if let Some(dir) = &opts.stdlib_dir {
+        let p = resolve_std_file_in_dir(dir, &rel, "--stdlib")?;
+        return load_disk_module(&p, opts, stack, index_by_id, modules);
+    }
+
+    if let Some(env_dir) = env::var_os("NOOR_STDLIB").filter(|v| !v.is_empty()) {
+        let p = resolve_std_file_in_dir(Path::new(&env_dir), &rel, "NOOR_STDLIB")?;
+        return load_disk_module(&p, opts, stack, index_by_id, modules);
+    }
+
+    if let Some(exe_path) = disk_std_candidate(&rel) {
+        return load_disk_module(&exe_path, opts, stack, index_by_id, modules);
+    }
+
+    let Some(&(_, embedded_src)) = EMBEDDED_STD.iter().find(|(name, _)| *name == rel) else {
+        return Err(format!("unknown standard library module 'std/{rel}'"));
+    };
+
+    let id = ModuleId::Std(rel.clone());
+    if stack.contains(&id) {
+        return Err(format!("import cycle detected involving 'std/{rel}'"));
+    }
+    if let Some(&existing) = index_by_id.get(&id) {
+        return Ok(existing);
+    }
+
+    let label = format!("std/{rel}");
+    parse_and_recurse(
+        id,
+        label,
+        None,
+        embedded_src,
+        opts,
+        stack,
+        index_by_id,
+        modules,
+    )
+}
+
+fn normalize_std_name(raw: &str) -> Result<String, String> {
+    let trimmed = raw.strip_suffix(".noor").unwrap_or(raw);
+    if trimmed.is_empty()
+        || trimmed.starts_with('/')
+        || trimmed.contains('\\')
+        || trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("invalid standard library module path 'std/{raw}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn resolve_std_file_in_dir(dir: &Path, rel: &str, source_name: &str) -> Result<PathBuf, String> {
+    let candidate = dir.join(format!("{rel}.noor"));
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(format!(
+            "standard library module 'std/{rel}' not found at '{}' ({source_name})",
+            candidate.display()
+        ))
+    }
+}
+
+fn disk_std_candidate(rel: &str) -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    let candidates = [
+        exe_dir.join("std").join(format!("{rel}.noor")),
+        exe_dir
+            .join("..")
+            .join("share")
+            .join("noor")
+            .join("std")
+            .join(format!("{rel}.noor")),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn parse_and_recurse(
+    id: ModuleId,
+    label: String,
+    base_dir: Option<PathBuf>,
+    source: &str,
+    opts: &LoadOptions,
+    stack: &mut Vec<ModuleId>,
+    index_by_id: &mut HashMap<ModuleId, usize>,
+    modules: &mut Vec<ParsedModule>,
+) -> Result<usize, String> {
+    stack.push(id.clone());
+
+    let tokens = lexer::tokenize(source).map_err(|e| format!("{label}: {e}"))?;
+    let prog = parser::parse(tokens).map_err(|e| format!("{label}: {e}"))?;
+
+    let mut dep_indices = Vec::with_capacity(prog.imports.len());
+    for imp in &prog.imports {
+        let dep_idx = if let Some(std_name) = imp.path.strip_prefix("std/") {
+            load_std_module(std_name, opts, stack, index_by_id, modules)
+        } else if let Some(base) = &base_dir {
+            let dep_path = base.join(&imp.path);
+            load_disk_module(&dep_path, opts, stack, index_by_id, modules)
+        } else {
+            Err(format!(
+                "standard library module '{label}' cannot perform non-std relative import '{}'",
+                imp.path
+            ))
+        }
+        .map_err(|e| {
+            format!(
+                "{label}:{}:{}: failed to import '{}': {e}",
+                imp.span.line, imp.span.col, imp.path
+            )
+        })?;
+        dep_indices.push(dep_idx);
+    }
+
+    stack.pop();
+
+    let idx = modules.len();
+    index_by_id.insert(id.clone(), idx);
+    modules.push(ParsedModule {
+        label,
+        program: prog,
+        dep_indices,
+    });
+    Ok(idx)
+}
+
+fn derive_default_namespace(path: &str, span: Span, module_label: &str) -> Result<String, String> {
+    let trimmed = path.strip_suffix(".noor").unwrap_or(path);
+    let last_seg = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
+    if is_valid_ident(last_seg) {
+        Ok(last_seg.to_string())
+    } else {
+        Err(format!(
+            "{module_label}:{}:{}: cannot derive namespace identifier from import path '{path}'; add `as <alias>`",
+            span.line, span.col
+        ))
+    }
+}
+
+fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn internal_symbol_name(mod_idx: usize, name: &str) -> String {
+    if mod_idx == 0 {
+        name.to_string()
+    } else {
+        format!("__noor_m{mod_idx}_{name}")
+    }
+}
+
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int"
+            | "CInt"
+            | "CUsize"
+            | "Float"
+            | "Bool"
+            | "String"
+            | "Void"
+            | "Span"
+            | "Arena"
+            | "Ptr"
+            | "CStr"
+            | "File"
+            | "List"
+            | "Map"
+            | "Pool"
+            | "Handle"
+            | "Shared"
+            | "Weak"
+            | "Mutex"
+            | "RwLock"
+            | "Thread"
+            | "Channel"
+            | "Sender"
+            | "Receiver"
+            | "Option"
+            | "Result"
+    )
+}
+
+fn is_builtin_func_name(name: &str) -> bool {
+    matches!(
+        name,
+        "println" | "spawn_thread" | "read_file" | "write_file" | "read_line" | "args"
+    )
+}
+
+fn build_exports(modules: &[ParsedModule]) -> Vec<ModuleExports> {
+    modules
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let mut structs = HashMap::new();
+            for s in &m.program.structs {
+                structs.insert(s.name.clone(), internal_symbol_name(idx, &s.name));
+            }
+            let mut enums = HashMap::new();
+            for e in &m.program.enums {
+                enums.insert(e.name.clone(), internal_symbol_name(idx, &e.name));
+            }
+            let mut funcs = HashMap::new();
+            for f in &m.program.functions {
+                funcs.insert(f.name.clone(), internal_symbol_name(idx, &f.name));
+            }
+            let mut externs = HashMap::new();
+            for ext in &m.program.externs {
+                externs.insert(ext.name.clone(), ext.name.clone());
+            }
+            ModuleExports {
+                structs,
+                enums,
+                funcs,
+                externs,
+            }
+        })
+        .collect()
+}
+
+fn build_module_scope<'a>(
+    mod_idx: usize,
+    m: &ParsedModule,
+    exports: &'a [ModuleExports],
+) -> Result<ModuleScope<'a>, String> {
+    let mut namespaces: HashMap<String, usize> = HashMap::new();
+    let mut direct_types: HashMap<String, String> = HashMap::new();
+    let mut direct_funcs: HashMap<String, String> = HashMap::new();
+    let mut direct_externs: HashMap<String, String> = HashMap::new();
+
+    // Own module definitions take priority in the module's local scope.
+    let own = &exports[mod_idx];
+    for (k, v) in &own.structs {
+        direct_types.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &own.enums {
+        direct_types.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &own.funcs {
+        direct_funcs.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &own.externs {
+        direct_externs.insert(k.clone(), v.clone());
+    }
+
+    for (imp, &dep_idx) in m.program.imports.iter().zip(m.dep_indices.iter()) {
+        let dep = &exports[dep_idx];
+        match &imp.binding {
+            ImportBinding::Default => {
+                let ns = derive_default_namespace(&imp.path, imp.span, &m.label)?;
+                if let Some(&prev) = namespaces.get(&ns) {
+                    if prev != dep_idx {
+                        return Err(format!(
+                            "{}:{}:{}: duplicate import namespace '{ns}'; use `as <alias>` to disambiguate",
+                            m.label, imp.span.line, imp.span.col
+                        ));
+                    }
+                } else {
+                    namespaces.insert(ns, dep_idx);
+                }
+            }
+            ImportBinding::Alias(alias) => {
+                if let Some(&prev) = namespaces.get(alias) {
+                    if prev != dep_idx {
+                        return Err(format!(
+                            "{}:{}:{}: duplicate import namespace '{alias}'",
+                            m.label, imp.span.line, imp.span.col
+                        ));
+                    }
+                } else {
+                    namespaces.insert(alias.clone(), dep_idx);
+                }
+            }
+            ImportBinding::Items(items) => {
+                for sym in items {
+                    if let Some(internal) = dep.structs.get(sym).or_else(|| dep.enums.get(sym)) {
+                        if let Some(existing) = direct_types.get(sym) {
+                            if existing != internal {
+                                return Err(format!(
+                                    "{}:{}:{}: imported type '{sym}' conflicts with another definition in this module",
+                                    m.label, imp.span.line, imp.span.col
+                                ));
+                            }
+                        } else {
+                            direct_types.insert(sym.clone(), internal.clone());
+                        }
+                    } else if let Some(internal) = dep.funcs.get(sym) {
+                        if let Some(existing) = direct_funcs.get(sym) {
+                            if existing != internal {
+                                return Err(format!(
+                                    "{}:{}:{}: imported function '{sym}' conflicts with another definition in this module",
+                                    m.label, imp.span.line, imp.span.col
+                                ));
+                            }
+                        } else {
+                            direct_funcs.insert(sym.clone(), internal.clone());
+                        }
+                    } else if let Some(internal) = dep.externs.get(sym) {
+                        if let Some(existing) = direct_externs.get(sym) {
+                            if existing != internal {
+                                return Err(format!(
+                                    "{}:{}:{}: imported extern '{sym}' conflicts with another definition in this module",
+                                    m.label, imp.span.line, imp.span.col
+                                ));
+                            }
+                        } else {
+                            direct_externs.insert(sym.clone(), internal.clone());
+                        }
+                    } else {
+                        return Err(format!(
+                            "{}:{}:{}: module '{}' has no symbol '{sym}'",
+                            m.label, imp.span.line, imp.span.col, imp.path
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ModuleScope {
+        exports,
+        namespaces,
+        direct_types,
+        direct_funcs,
+        direct_externs,
+    })
+}
+
+fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
+    let exports = build_exports(&modules);
+
+    // Note: modules[0] is the entry module because post-order pushes entry last?
+    // Wait: in `parse_and_recurse`, dependencies push first, entry pushes LAST (`modules.len() - 1`)!
+    // Check index! Entry is the LAST element in `modules`, unless we want entry at `idx == len - 1`.
+    // Wait: let's make entry unmangled! Look up `entry_idx = modules.len() - 1`.
+    // Let's re-index or handle `entry_idx` explicitly! Actually rebuilding exports knowing `entry_idx` or normalizing so `entry_idx` is kept unmangled is cleaner:
+    // Let's swap or compute `internal_symbol_name_for`: if `idx == entry_idx` return `name` else `__noor_m{idx}_{name}`!
+    let _ = exports;
+    let entry_idx = modules
+        .len()
+        .checked_sub(1)
+        .expect("at least entry module loaded");
+    let exports: Vec<ModuleExports> = modules
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            let mangle = |name: &str| {
+                if idx == entry_idx {
+                    name.to_string()
+                } else {
+                    format!("__noor_m{idx}_{name}")
+                }
+            };
+            let mut structs = HashMap::new();
+            for s in &m.program.structs {
+                structs.insert(s.name.clone(), mangle(&s.name));
+            }
+            let mut enums = HashMap::new();
+            for e in &m.program.enums {
+                enums.insert(e.name.clone(), mangle(&e.name));
+            }
+            let mut funcs = HashMap::new();
+            for f in &m.program.functions {
+                funcs.insert(f.name.clone(), mangle(&f.name));
+            }
+            let mut externs = HashMap::new();
+            for ext in &m.program.externs {
+                externs.insert(ext.name.clone(), ext.name.clone());
+            }
+            ModuleExports {
+                structs,
+                enums,
+                funcs,
+                externs,
+            }
+        })
+        .collect();
+
+    let mut out = Program {
+        imports: Vec::new(),
+        externs: Vec::new(),
+        structs: Vec::new(),
+        enums: Vec::new(),
+        impls: Vec::new(),
+        functions: Vec::new(),
+    };
+    let mut seen_externs: HashMap<String, ExternFunc> = HashMap::new();
+
+    for (idx, m) in modules.iter().enumerate() {
+        let scope = build_module_scope(idx, m, &exports)?;
+        let mangle = |name: &str| -> String {
+            if idx == entry_idx {
+                name.to_string()
+            } else {
+                format!("__noor_m{idx}_{name}")
+            }
+        };
+
+        for ext in &m.program.externs {
+            if let Some(prev) = seen_externs.get(&ext.name) {
+                if !extern_signatures_match(prev, ext) {
+                    return Err(format!(
+                        "{}:{}:{}: extern function '{}' redeclared with conflicting ABI signature",
+                        m.label, ext.span.line, ext.span.col, ext.name
+                    ));
+                }
+            } else {
+                seen_externs.insert(ext.name.clone(), ext.clone());
+                out.externs.push(ext.clone());
+            }
+        }
+
+        for s in &m.program.structs {
+            let generics = generic_set(&s.generic_params);
+            let fields = s
+                .fields
+                .iter()
+                .map(|f| {
+                    Ok(FieldDef {
+                        name: f.name.clone(),
+                        ty: scope.rewrite_type_ref(&f.ty, &generics, &m.label)?,
+                        span: f.span,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            out.structs.push(StructDef {
+                name: mangle(&s.name),
+                generic_params: s.generic_params.clone(),
+                fields,
+                span: s.span,
+            });
+        }
+
+        for e in &m.program.enums {
+            let generics = generic_set(&e.generic_params);
+            let variants = e
+                .variants
+                .iter()
+                .map(|v| {
+                    let fields = v
+                        .fields
+                        .iter()
+                        .map(|t| scope.rewrite_type_ref(t, &generics, &m.label))
+                        .collect::<Result<Vec<_>, String>>()?;
+                    Ok(VariantDef {
+                        name: v.name.clone(),
+                        fields,
+                        span: v.span,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            out.enums.push(EnumDef {
+                name: mangle(&e.name),
+                generic_params: e.generic_params.clone(),
+                variants,
+                span: e.span,
+            });
+        }
+
+        for imp in &m.program.impls {
+            let generics = generic_set(&imp.generic_params);
+            let target = scope.rewrite_type_ref(&imp.target, &generics, &m.label)?;
+            let methods = imp
+                .methods
+                .iter()
+                .map(|meth| scope.rewrite_function(meth, &generics, &meth.name, &m.label))
+                .collect::<Result<Vec<_>, String>>()?;
+            out.impls.push(ImplBlock {
+                generic_params: imp.generic_params.clone(),
+                target,
+                methods,
+                span: imp.span,
+            });
+        }
+
+        for f in &m.program.functions {
+            let empty = HashSet::new();
+            let new_name = mangle(&f.name);
+            out.functions
+                .push(scope.rewrite_function(f, &empty, &new_name, &m.label)?);
+        }
+    }
+
+    Ok(out)
+}
+
+fn extern_signatures_match(a: &ExternFunc, b: &ExternFunc) -> bool {
+    a.params.len() == b.params.len()
+        && a.params
+            .iter()
+            .zip(b.params.iter())
+            .all(|(pa, pb)| pa.mode == pb.mode && pa.ty == pb.ty)
+        && a.return_type == b.return_type
+}
+
+fn generic_set(params: &[GenericParam]) -> HashSet<String> {
+    params.iter().map(|g| g.name.clone()).collect()
+}
+
+impl<'a> ModuleScope<'a> {
+    fn resolve_type_name(
+        &self,
+        raw: &str,
+        generics: &HashSet<String>,
+        span: Span,
+        label: &str,
+    ) -> Result<String, String> {
+        if let Some((ns, sym)) = raw.split_once('.') {
+            let Some(&dep_idx) = self.namespaces.get(ns) else {
+                return Err(format!(
+                    "{label}:{}:{}: unknown module namespace '{ns}' in type '{raw}'",
+                    span.line, span.col
+                ));
+            };
+            let dep = &self.exports[dep_idx];
+            if let Some(internal) = dep.structs.get(sym).or_else(|| dep.enums.get(sym)) {
+                Ok(internal.clone())
+            } else {
+                Err(format!(
+                    "{label}:{}:{}: module '{ns}' has no type '{sym}'",
+                    span.line, span.col
+                ))
+            }
+        } else if generics.contains(raw) || is_builtin_type_name(raw) {
+            Ok(raw.to_string())
+        } else if let Some(internal) = self.direct_types.get(raw) {
+            Ok(internal.clone())
+        } else {
+            Ok(raw.to_string())
+        }
+    }
+
+    fn rewrite_type_ref(
+        &self,
+        ty_ref: &TypeRef,
+        generics: &HashSet<String>,
+        label: &str,
+    ) -> Result<TypeRef, String> {
+        let kind = match &ty_ref.kind {
+            TypeRefKind::Named { name, args } => TypeRefKind::Named {
+                name: self.resolve_type_name(name, generics, ty_ref.span, label)?,
+                args: args
+                    .iter()
+                    .map(|a| self.rewrite_type_ref(a, generics, label))
+                    .collect::<Result<Vec<_>, String>>()?,
+            },
+            TypeRefKind::Callback {
+                params,
+                return_type,
+            } => TypeRefKind::Callback {
+                params: params
+                    .iter()
+                    .map(|p| {
+                        Ok(crate::ast::CallbackParamSpec {
+                            mode: p.mode,
+                            ty: self.rewrite_type_ref(&p.ty, generics, label)?,
+                            span: p.span,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+                return_type: match return_type {
+                    Some(rt) => Some(Box::new(self.rewrite_type_ref(rt, generics, label)?)),
+                    None => None,
+                },
+            },
+        };
+        Ok(TypeRef {
+            kind,
+            span: ty_ref.span,
+        })
+    }
+
+    fn rewrite_function(
+        &self,
+        func: &Function,
+        outer_generics: &HashSet<String>,
+        out_name: &str,
+        label: &str,
+    ) -> Result<Function, String> {
+        let mut generics = outer_generics.clone();
+        for g in &func.generic_params {
+            generics.insert(g.name.clone());
+        }
+
+        let mut locals: HashSet<String> = HashSet::new();
+        let params = func
+            .params
+            .iter()
+            .map(|p| {
+                locals.insert(p.name.clone());
+                let ty = match &p.ty {
+                    Some(t) => Some(self.rewrite_type_ref(t, &generics, label)?),
+                    None => None,
+                };
+                Ok(Param {
+                    mode: p.mode,
+                    name: p.name.clone(),
+                    is_self: p.is_self,
+                    ty,
+                    span: p.span,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        let return_type = match &func.return_type {
+            Some(rt) => Some(self.rewrite_type_ref(rt, &generics, label)?),
+            None => None,
+        };
+
+        let body = self.rewrite_block(&func.body, &generics, &locals, label)?;
+        Ok(Function {
+            name: out_name.to_string(),
+            generic_params: func.generic_params.clone(),
+            params,
+            return_type,
+            body,
+            span: func.span,
+        })
+    }
+
+    fn rewrite_block(
+        &self,
+        block: &Block,
+        generics: &HashSet<String>,
+        outer_locals: &HashSet<String>,
+        label: &str,
+    ) -> Result<Block, String> {
+        let mut locals = outer_locals.clone();
+        let mut statements = Vec::with_capacity(block.statements.len());
+        for stmt in &block.statements {
+            statements.push(self.rewrite_stmt(stmt, generics, &mut locals, label)?);
+        }
+        Ok(Block { statements })
+    }
+
+    fn rewrite_stmt(
+        &self,
+        stmt: &Stmt,
+        generics: &HashSet<String>,
+        locals: &mut HashSet<String>,
+        label: &str,
+    ) -> Result<Stmt, String> {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let new_ty = match ty {
+                    Some(t) => Some(self.rewrite_type_ref(t, generics, label)?),
+                    None => None,
+                };
+                let new_val = self.rewrite_expr(value, generics, locals, label)?;
+                locals.insert(name.clone());
+                Ok(Stmt::Let {
+                    mutable: *mutable,
+                    name: name.clone(),
+                    ty: new_ty,
+                    value: new_val,
+                    span: *span,
+                })
+            }
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => Ok(Stmt::Assign {
+                target: self.rewrite_expr(target, generics, locals, label)?,
+                op: *op,
+                value: self.rewrite_expr(value, generics, locals, label)?,
+                span: *span,
+            }),
+            Stmt::Return { value, span } => Ok(Stmt::Return {
+                value: match value {
+                    Some(e) => Some(self.rewrite_expr(e, generics, locals, label)?),
+                    None => None,
+                },
+                span: *span,
+            }),
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                span,
+            } => Ok(Stmt::If {
+                cond: self.rewrite_expr(cond, generics, locals, label)?,
+                then_block: self.rewrite_block(then_block, generics, locals, label)?,
+                else_block: match else_block {
+                    Some(b) => Some(self.rewrite_block(b, generics, locals, label)?),
+                    None => None,
+                },
+                span: *span,
+            }),
+            Stmt::While { cond, body, span } => Ok(Stmt::While {
+                cond: self.rewrite_expr(cond, generics, locals, label)?,
+                body: self.rewrite_block(body, generics, locals, label)?,
+                span: *span,
+            }),
+            Stmt::For {
+                mutable,
+                var_name,
+                iter,
+                body,
+                span,
+            } => {
+                let new_iter = self.rewrite_expr(iter, generics, locals, label)?;
+                let mut body_locals = locals.clone();
+                body_locals.insert(var_name.clone());
+                let new_body = self.rewrite_block(body, generics, &body_locals, label)?;
+                Ok(Stmt::For {
+                    mutable: *mutable,
+                    var_name: var_name.clone(),
+                    iter: new_iter,
+                    body: new_body,
+                    span: *span,
+                })
+            }
+            Stmt::Match { expr, arms, span } => {
+                let new_expr = self.rewrite_expr(expr, generics, locals, label)?;
+                let mut new_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_locals = locals.clone();
+                    let new_pat =
+                        self.rewrite_pattern(&arm.pattern, generics, &mut arm_locals, label)?;
+                    let new_body = self.rewrite_block(&arm.body, generics, &arm_locals, label)?;
+                    new_arms.push(MatchArm {
+                        pattern: new_pat,
+                        body: new_body,
+                        span: arm.span,
+                    });
+                }
+                Ok(Stmt::Match {
+                    expr: new_expr,
+                    arms: new_arms,
+                    span: *span,
+                })
+            }
+            Stmt::With {
+                init,
+                var_name,
+                body,
+                span,
+            } => {
+                let new_init = self.rewrite_expr(init, generics, locals, label)?;
+                let mut body_locals = locals.clone();
+                body_locals.insert(var_name.clone());
+                let new_body = self.rewrite_block(body, generics, &body_locals, label)?;
+                Ok(Stmt::With {
+                    init: new_init,
+                    var_name: var_name.clone(),
+                    body: new_body,
+                    span: *span,
+                })
+            }
+            Stmt::Unsafe { body, span } => Ok(Stmt::Unsafe {
+                body: self.rewrite_block(body, generics, locals, label)?,
+                span: *span,
+            }),
+            Stmt::Break { span } => Ok(Stmt::Break { span: *span }),
+            Stmt::Continue { span } => Ok(Stmt::Continue { span: *span }),
+            Stmt::Expr { expr, span } => Ok(Stmt::Expr {
+                expr: self.rewrite_expr(expr, generics, locals, label)?,
+                span: *span,
+            }),
+        }
+    }
+
+    fn rewrite_pattern(
+        &self,
+        pat: &Pattern,
+        generics: &HashSet<String>,
+        arm_locals: &mut HashSet<String>,
+        label: &str,
+    ) -> Result<Pattern, String> {
+        let kind = match &pat.kind {
+            PatternKind::Wildcard => PatternKind::Wildcard,
+            PatternKind::Binding { mutable, name } => {
+                arm_locals.insert(name.clone());
+                PatternKind::Binding {
+                    mutable: *mutable,
+                    name: name.clone(),
+                }
+            }
+            PatternKind::Int(n) => PatternKind::Int(*n),
+            PatternKind::Bool(b) => PatternKind::Bool(*b),
+            PatternKind::String(s) => PatternKind::String(s.clone()),
+            PatternKind::Variant {
+                enum_name,
+                type_args,
+                variant,
+                bindings,
+            } => {
+                let new_enum_name = match enum_name {
+                    Some(en) => Some(self.resolve_type_name(en, generics, pat.span, label)?),
+                    None => None,
+                };
+                let new_type_args = type_args
+                    .iter()
+                    .map(|t| self.rewrite_type_ref(t, generics, label))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let new_bindings = bindings
+                    .iter()
+                    .map(|b| self.rewrite_pattern(b, generics, arm_locals, label))
+                    .collect::<Result<Vec<_>, String>>()?;
+                PatternKind::Variant {
+                    enum_name: new_enum_name,
+                    type_args: new_type_args,
+                    variant: variant.clone(),
+                    bindings: new_bindings,
+                }
+            }
+        };
+        Ok(Pattern {
+            kind,
+            span: pat.span,
+        })
+    }
+
+    fn rewrite_call_args(
+        &self,
+        args: &[CallArg],
+        generics: &HashSet<String>,
+        locals: &HashSet<String>,
+        label: &str,
+    ) -> Result<Vec<CallArg>, String> {
+        args.iter()
+            .map(|a| {
+                Ok(CallArg {
+                    mode: a.mode,
+                    expr: self.rewrite_expr(&a.expr, generics, locals, label)?,
+                    span: a.span,
+                })
+            })
+            .collect()
+    }
+
+    fn rewrite_expr(
+        &self,
+        expr: &Expr,
+        generics: &HashSet<String>,
+        locals: &HashSet<String>,
+        label: &str,
+    ) -> Result<Expr, String> {
+        let span = expr.span;
+        let kind = match &expr.kind {
+            ExprKind::Int(n) => ExprKind::Int(*n),
+            ExprKind::Float(f) => ExprKind::Float(*f),
+            ExprKind::Bool(b) => ExprKind::Bool(*b),
+            ExprKind::String(s) => ExprKind::String(s.clone()),
+            ExprKind::Var(v) => {
+                if !locals.contains(v) && self.namespaces.contains_key(v) {
+                    return Err(format!(
+                        "{label}:{}:{}: module namespace '{v}' cannot be used as a value",
+                        span.line, span.col
+                    ));
+                }
+                ExprKind::Var(v.clone())
+            }
+            ExprKind::ListLit { items } => ExprKind::ListLit {
+                items: items
+                    .iter()
+                    .map(|i| self.rewrite_expr(i, generics, locals, label))
+                    .collect::<Result<Vec<_>, String>>()?,
+            },
+            ExprKind::Index { base, index } => ExprKind::Index {
+                base: Box::new(self.rewrite_expr(base, generics, locals, label)?),
+                index: Box::new(self.rewrite_expr(index, generics, locals, label)?),
+            },
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+            } => ExprKind::StructLit {
+                name: self.resolve_type_name(name, generics, span, label)?,
+                type_args: type_args
+                    .iter()
+                    .map(|t| self.rewrite_type_ref(t, generics, label))
+                    .collect::<Result<Vec<_>, String>>()?,
+                fields: fields
+                    .iter()
+                    .map(|f| {
+                        Ok(StructFieldInit {
+                            name: f.name.clone(),
+                            value: self.rewrite_expr(&f.value, generics, locals, label)?,
+                            span: f.span,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            },
+            ExprKind::Unary { op, expr: inner } => ExprKind::Unary {
+                op: *op,
+                expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
+            },
+            ExprKind::Move { expr: inner } => ExprKind::Move {
+                expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
+            },
+            ExprKind::Binary { left, op, right } => ExprKind::Binary {
+                left: Box::new(self.rewrite_expr(left, generics, locals, label)?),
+                op: *op,
+                right: Box::new(self.rewrite_expr(right, generics, locals, label)?),
+            },
+            ExprKind::Try { expr: inner } => ExprKind::Try {
+                expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
+            },
+            ExprKind::Callback { params, body } => {
+                let mut cb_locals = locals.clone();
+                for p in params {
+                    cb_locals.insert(p.name.clone());
+                }
+                ExprKind::Callback {
+                    params: params.clone(),
+                    body: self.rewrite_block(body, generics, &cb_locals, label)?,
+                }
+            }
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => {
+                let new_callee = if locals.contains(callee) || is_builtin_func_name(callee) {
+                    callee.clone()
+                } else if let Some(internal) = self
+                    .direct_funcs
+                    .get(callee)
+                    .or_else(|| self.direct_externs.get(callee))
+                {
+                    internal.clone()
+                } else {
+                    callee.clone()
+                };
+                ExprKind::Call {
+                    callee: new_callee,
+                    type_args: type_args
+                        .iter()
+                        .map(|t| self.rewrite_type_ref(t, generics, label))
+                        .collect::<Result<Vec<_>, String>>()?,
+                    args: self.rewrite_call_args(args, generics, locals, label)?,
+                }
+            }
+            ExprKind::FieldAccess { base, field } => {
+                // `mod.Type` -> `ExprKind::Var(internal_type_name)`
+                if let ExprKind::Var(ns) = &base.kind {
+                    if !locals.contains(ns) {
+                        if let Some(&dep_idx) = self.namespaces.get(ns) {
+                            let dep = &self.exports[dep_idx];
+                            if let Some(internal) =
+                                dep.structs.get(field).or_else(|| dep.enums.get(field))
+                            {
+                                return Ok(Expr {
+                                    kind: ExprKind::Var(internal.clone()),
+                                    span,
+                                });
+                            }
+                            return Err(format!(
+                                "{label}:{}:{}: module '{ns}' has no type '{field}'",
+                                span.line, span.col
+                            ));
+                        } else if let Some(internal) = self.direct_types.get(ns) {
+                            return Ok(Expr {
+                                kind: ExprKind::FieldAccess {
+                                    base: Box::new(Expr {
+                                        kind: ExprKind::Var(internal.clone()),
+                                        span: base.span,
+                                    }),
+                                    field: field.clone(),
+                                },
+                                span,
+                            });
+                        }
+                    }
+                }
+                ExprKind::FieldAccess {
+                    base: Box::new(self.rewrite_expr(base, generics, locals, label)?),
+                    field: field.clone(),
+                }
+            }
+            ExprKind::MethodCall {
+                receiver,
+                receiver_type_args,
+                method,
+                type_args,
+                args,
+            } => {
+                let new_recv_type_args = receiver_type_args
+                    .iter()
+                    .map(|t| self.rewrite_type_ref(t, generics, label))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let new_type_args = type_args
+                    .iter()
+                    .map(|t| self.rewrite_type_ref(t, generics, label))
+                    .collect::<Result<Vec<_>, String>>()?;
+                let new_args = self.rewrite_call_args(args, generics, locals, label)?;
+
+                if let ExprKind::Var(ns) = &receiver.kind {
+                    if !locals.contains(ns) {
+                        if let Some(&dep_idx) = self.namespaces.get(ns) {
+                            if !new_recv_type_args.is_empty() {
+                                return Err(format!(
+                                    "{label}:{}:{}: module namespace '{ns}' cannot take type arguments",
+                                    span.line, span.col
+                                ));
+                            }
+                            let dep = &self.exports[dep_idx];
+                            if let Some(internal) =
+                                dep.funcs.get(method).or_else(|| dep.externs.get(method))
+                            {
+                                return Ok(Expr {
+                                    kind: ExprKind::Call {
+                                        callee: internal.clone(),
+                                        type_args: new_type_args,
+                                        args: new_args,
+                                    },
+                                    span,
+                                });
+                            }
+                            return Err(format!(
+                                "{label}:{}:{}: module '{ns}' has no function '{method}'",
+                                span.line, span.col
+                            ));
+                        } else if let Some(internal) = self.direct_types.get(ns) {
+                            return Ok(Expr {
+                                kind: ExprKind::MethodCall {
+                                    receiver: Box::new(Expr {
+                                        kind: ExprKind::Var(internal.clone()),
+                                        span: receiver.span,
+                                    }),
+                                    receiver_type_args: new_recv_type_args,
+                                    method: method.clone(),
+                                    type_args: new_type_args,
+                                    args: new_args,
+                                },
+                                span,
+                            });
+                        }
+                    }
+                }
+
+                ExprKind::MethodCall {
+                    receiver: Box::new(self.rewrite_expr(receiver, generics, locals, label)?),
+                    receiver_type_args: new_recv_type_args,
+                    method: method.clone(),
+                    type_args: new_type_args,
+                    args: new_args,
+                }
+            }
+        };
+        Ok(Expr { kind, span })
+    }
+}

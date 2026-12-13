@@ -1,9 +1,11 @@
-use noor::{codegen, ir, lexer, load_program_from_file, typecheck};
+use noor::{
+    codegen, ir, lexer, load_program_from_file_with_options, module::LoadOptions, typecheck,
+};
 
 use std::env;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,10 +46,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
+fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor> [-- <args>...]\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
+            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>\n  {0} [--tokens | --ast] [--stdlib <dir>] <file.noor>",
             args[0]
         )
     };
@@ -68,6 +70,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let mut no_restrict = false;
     let mut allocator = Allocator::System;
     let mut cc: Option<String> = None;
+    let mut stdlib_dir: Option<PathBuf> = None;
     let mut links: Vec<String> = Vec::new();
     let mut prog_args: Vec<String> = Vec::new();
     let mut input_path: Option<String> = None;
@@ -105,6 +108,13 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
                     return Err("expected compiler name after '--cc'".to_string());
                 }
                 cc = Some(args[idx].clone());
+            }
+            "--stdlib" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected directory path after '--stdlib'".to_string());
+                }
+                stdlib_dir = Some(PathBuf::from(&args[idx]));
             }
             "--link" => {
                 idx += 1;
@@ -147,12 +157,12 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
         },
     };
 
-    Ok((mode, path))
+    Ok((mode, stdlib_dir, path))
 }
 
 fn run_cli() -> Result<u8, String> {
     let args: Vec<String> = env::args().collect();
-    let (mode, input_path) = parse_cli(&args)?;
+    let (mode, stdlib_dir, input_path) = parse_cli(&args)?;
 
     // Stage 1: Token inspection if requested
     if matches!(mode, Mode::Tokens) {
@@ -166,7 +176,10 @@ fn run_cli() -> Result<u8, String> {
     }
 
     // Stage 2: Load & parse entry module plus recursive `import` dependencies
-    let program = load_program_from_file(Path::new(&input_path))?;
+    let program = load_program_from_file_with_options(
+        Path::new(&input_path),
+        &LoadOptions { stdlib_dir },
+    )?;
     if matches!(mode, Mode::Ast) {
         println!("{program:#?}");
         return Ok(0);
