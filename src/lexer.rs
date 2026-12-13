@@ -2,6 +2,7 @@
 pub enum TokenKind {
     Int(i64),
     Float(f64),
+    String(String),
     Ident(String),
 
     Fun,
@@ -17,6 +18,7 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    For,
     Match,
     Break,
     Continue,
@@ -50,6 +52,8 @@ pub enum TokenKind {
     RParen,
     LBrace,
     RBrace,
+    LBracket,
+    RBracket,
     Dot,
     Comma,
     Colon,
@@ -135,6 +139,9 @@ impl Lexer {
                 ')' => TokenKind::RParen,
                 '{' => TokenKind::LBrace,
                 '}' => TokenKind::RBrace,
+                '[' => TokenKind::LBracket,
+                ']' => TokenKind::RBracket,
+                '"' => self.scan_string(start_line, start_col)?,
 
                 '+' => {
                     if self.match_char('=') {
@@ -257,6 +264,43 @@ impl Lexer {
         Ok(tokens)
     }
 
+    fn scan_string(&mut self, line: usize, col: usize) -> Result<TokenKind, String> {
+        let mut text = String::new();
+        while let Some(c) = self.peek() {
+            if c == '"' {
+                self.advance();
+                return Ok(TokenKind::String(text));
+            }
+            if c == '\n' {
+                return Err(format!(
+                    "line {line}, col {col}: unterminated string literal"
+                ));
+            }
+            self.advance();
+            if c == '\\' {
+                let esc = self.advance().ok_or_else(|| {
+                    format!("line {line}, col {col}: unterminated escape sequence in string")
+                })?;
+                match esc {
+                    'n' => text.push('\n'),
+                    't' => text.push('\t'),
+                    'r' => text.push('\r'),
+                    '\\' => text.push('\\'),
+                    '"' => text.push('"'),
+                    '0' => text.push('\0'),
+                    other => {
+                        return Err(format!(
+                            "line {line}, col {col}: unknown escape '\\{other}' in string"
+                        ));
+                    }
+                }
+            } else {
+                text.push(c);
+            }
+        }
+        Err(format!("line {line}, col {col}: unterminated string literal"))
+    }
+
     fn scan_number(&mut self, first: char, line: usize, col: usize) -> Result<TokenKind, String> {
         let mut text = String::new();
         text.push(first);
@@ -317,6 +361,7 @@ impl Lexer {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
+            "for" => TokenKind::For,
             "match" => TokenKind::Match,
             "break" => TokenKind::Break,
             "continue" => TokenKind::Continue,
