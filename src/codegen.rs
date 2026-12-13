@@ -2,8 +2,13 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
-use crate::ir::{IrExpr, IrExprKind, IrFunction, IrPattern, IrProgram, IrStmt};
-use crate::typecheck::{EnumId, MonoEnumDef, MonoListDef, MonoStructDef, Type, TypeDecl};
+use crate::ir::{
+    IrCallArg, IrCaptureKind, IrExpr, IrExprKind, IrFunction, IrLiftedCallback, IrParam,
+    IrPattern, IrProgram, IrStmt,
+};
+use crate::typecheck::{
+    CallbackSig, EnumId, MonoEnumDef, MonoListDef, MonoStructDef, Type, TypeDecl,
+};
 
 /// Generates minimal-header C code (forward declarations only) from lowered ownership IR.
 pub fn emit_program(program: &IrProgram) -> String {
@@ -18,10 +23,11 @@ pub fn emit_program(program: &IrProgram) -> String {
         writeln!(out, "extern void free(void *ptr);").unwrap();
         writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
         writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
+        writeln!(out, "extern int fflush(void *stream);").unwrap();
         writeln!(out, "extern void abort(void);").unwrap();
         writeln!(out).unwrap();
         emit_panic_macro_and_fn(&mut out);
-    } else if !program.decl_order.is_empty() {
+    } else if !program.decl_order.is_empty() || !program.callbacks.is_empty() {
         writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
         writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
         writeln!(out, "#else").unwrap();
@@ -82,9 +88,35 @@ pub fn emit_program(program: &IrProgram) -> String {
         }
     }
 
+    // Callback capture environment structs.
+    for cb in &program.callbacks {
+        if !cb.captures.is_empty() {
+            writeln!(out, "typedef struct {{").unwrap();
+            for cap in &cb.captures {
+                match &cap.kind {
+                    IrCaptureKind::Value { ty, .. } => {
+                        let ct = c_type(*ty, program);
+                        writeln!(out, "    {ct} *{};", cap.field_name).unwrap();
+                    }
+                    IrCaptureKind::Callback { sig } => {
+                        writeln!(out, "    void *{}__env;", cap.field_name).unwrap();
+                        let fn_decl =
+                            emit_cb_fn_ptr_decl(&format!("{}__fn", cap.field_name), sig, program);
+                        writeln!(out, "    {fn_decl};").unwrap();
+                    }
+                }
+            }
+            writeln!(out, "}} {};", cb.env_c_type).unwrap();
+            writeln!(out).unwrap();
+        }
+    }
+
     // Forward declarations for all user functions and methods.
     for func in &program.functions {
         writeln!(out, "{};", emit_signature(func, program)).unwrap();
+    }
+    for cb in &program.callbacks {
+        writeln!(out, "{};", emit_callback_signature(cb, program)).unwrap();
     }
     writeln!(out).unwrap();
 
@@ -149,9 +181,15 @@ pub fn emit_program(program: &IrProgram) -> String {
         }
     }
 
-    // List runtime helpers (`new`, `push`, `pop`, `swap`, `at`).
+    // List runtime helpers (`new`, `push`, `pop`, `swap`, `with_pair_mut`, `at`).
     for l in &program.lists {
         emit_list_runtime_helpers(&mut out, l, program);
+    }
+
+    // Lifted non-escaping scoped callback helpers.
+    for cb in &program.callbacks {
+        emit_callback_def(&mut out, cb, program);
+        writeln!(out).unwrap();
     }
 
     // Function and method definitions.
@@ -191,6 +229,7 @@ fn emit_panic_macro_and_fn(out: &mut String) {
     writeln!(out, "#endif").unwrap();
     writeln!(out, "NOOR_UNUSED static inline void noor_panic(const char *msg) {{").unwrap();
     writeln!(out, "    printf(\"noor panic: %s\\n\", msg);").unwrap();
+    writeln!(out, "    fflush(0);").unwrap();
     writeln!(out, "    abort();").unwrap();
     writeln!(out, "}}").unwrap();
 }
@@ -380,12 +419,22 @@ fn uses_string(program: &IrProgram) -> bool {
             IrExprKind::EnumLit { fields, .. } => fields.iter().any(expr_has_str),
             IrExprKind::Binary { left, right, .. }
             | IrExprKind::StringConcat { left, right } => expr_has_str(left) || expr_has_str(right),
-            IrExprKind::Call { args, .. } => args.iter().any(|a| expr_has_str(&a.expr)),
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => args.iter().any(|a| match a {
+                IrCallArg::Value { expr, .. } => expr_has_str(expr),
+                IrCallArg::CallbackLiteral { .. } | IrCallArg::CallbackParam { .. } => false,
+            }),
             IrExprKind::ListPush { list, item } => expr_has_str(list) || expr_has_str(item),
             IrExprKind::ListPop { list, .. } => expr_has_str(list),
             IrExprKind::ListSwap { list, i, j } => {
                 expr_has_str(list) || expr_has_str(i) || expr_has_str(j)
             }
+            IrExprKind::ListWithPairMut {
+                list,
+                i,
+                j,
+                elem_ty,
+                ..
+            } => ty_has_str(*elem_ty) || expr_has_str(list) || expr_has_str(i) || expr_has_str(j),
             _ => false,
         }
     }
@@ -429,6 +478,15 @@ fn uses_string(program: &IrProgram) -> bool {
         })
     }
 
+    fn param_has_str(p: &IrParam) -> bool {
+        match p {
+            IrParam::Value { ty, .. } => ty_has_str(*ty),
+            IrParam::Callback { sig, .. } => {
+                ty_has_str(sig.return_type) || sig.params.iter().any(|cp| ty_has_str(cp.ty))
+            }
+        }
+    }
+
     program
         .structs
         .iter()
@@ -440,8 +498,13 @@ fn uses_string(program: &IrProgram) -> bool {
         || program.lists.iter().any(|l| l.elem_ty == Type::String)
         || program.functions.iter().any(|f| {
             ty_has_str(f.return_type)
-                || f.params.iter().any(|p| ty_has_str(p.ty))
+                || f.params.iter().any(param_has_str)
                 || stmts_have_str(&f.body)
+        })
+        || program.callbacks.iter().any(|cb| {
+            ty_has_str(cb.return_type)
+                || cb.params.iter().any(param_has_str)
+                || stmts_have_str(&cb.body)
         })
 }
 
@@ -509,9 +572,11 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 scan_expr(left, program, set);
                 scan_expr(right, program, set);
             }
-            IrExprKind::Call { args, .. } => {
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
                 for a in args {
-                    scan_expr(&a.expr, program, set);
+                    if let IrCallArg::Value { expr, .. } = a {
+                        scan_expr(expr, program, set);
+                    }
                 }
             }
             IrExprKind::ListPush { list, item } => {
@@ -519,7 +584,7 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 scan_expr(item, program, set);
             }
             IrExprKind::ListPop { list, .. } => scan_expr(list, program, set),
-            IrExprKind::ListSwap { list, i, j } => {
+            IrExprKind::ListSwap { list, i, j } | IrExprKind::ListWithPairMut { list, i, j, .. } => {
                 scan_expr(list, program, set);
                 scan_expr(i, program, set);
                 scan_expr(j, program, set);
@@ -572,6 +637,9 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     }
 
     let mut set = HashSet::new();
+    for cb in &program.callbacks {
+        scan_stmts(&cb.body, program, &mut set);
+    }
     for f in &program.functions {
         scan_stmts(&f.body, program, &mut set);
     }
@@ -890,6 +958,24 @@ fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, program: &IrProg
     writeln!(out, "    l->data[j] = tmp;").unwrap();
     writeln!(out, "}}").unwrap();
 
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_list_with_pair_mut_{lc}(noor_{lc} *l, long long i, long long j, void *__env, void (*__cb)(void *, {elem_c} *, {elem_c} *)) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY((unsigned long long)i >= (unsigned long long)l->len || (unsigned long long)j >= (unsigned long long)l->len)) noor_panic(\"list index out of bounds\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(i == j)) noor_panic(\"with_pair_mut indices must be distinct\");"
+    )
+    .unwrap();
+    writeln!(out, "    __cb(__env, &l->data[i], &l->data[j]);").unwrap();
+    writeln!(out, "}}").unwrap();
+
     // Emit pop helper if Option<Elem> was instantiated.
     let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
     if let Some(opt_eid) = pop_opt {
@@ -945,13 +1031,18 @@ fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &IrProgram) ->
             | IrExprKind::StringConcat { left, right } => {
                 in_expr(left, list_id).or_else(|| in_expr(right, list_id))
             }
-            IrExprKind::Call { args, .. } => args.iter().find_map(|a| in_expr(&a.expr, list_id)),
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => args.iter().find_map(|a| match a {
+                IrCallArg::Value { expr, .. } => in_expr(expr, list_id),
+                IrCallArg::CallbackLiteral { .. } | IrCallArg::CallbackParam { .. } => None,
+            }),
             IrExprKind::ListPush { list, item } => {
                 in_expr(list, list_id).or_else(|| in_expr(item, list_id))
             }
-            IrExprKind::ListSwap { list, i, j } => in_expr(list, list_id)
-                .or_else(|| in_expr(i, list_id))
-                .or_else(|| in_expr(j, list_id)),
+            IrExprKind::ListSwap { list, i, j } | IrExprKind::ListWithPairMut { list, i, j, .. } => {
+                in_expr(list, list_id)
+                    .or_else(|| in_expr(i, list_id))
+                    .or_else(|| in_expr(j, list_id))
+            }
             _ => None,
         }
     }
@@ -990,9 +1081,10 @@ fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &IrProgram) ->
         None
     }
     program
-        .functions
+        .callbacks
         .iter()
-        .find_map(|f| in_stmts(&f.body, list_id))
+        .find_map(|cb| in_stmts(&cb.body, list_id))
+        .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, list_id)))
 }
 
 fn c_type(ty: Type, program: &IrProgram) -> String {
@@ -1008,6 +1100,58 @@ fn c_type(ty: Type, program: &IrProgram) -> String {
     }
 }
 
+fn emit_cb_fn_ptr_decl(var_name: &str, sig: &CallbackSig, program: &IrProgram) -> String {
+    let ret = c_type(sig.return_type, program);
+    let mut param_types = vec!["void *".to_string()];
+    for p in &sig.params {
+        let base = c_type(p.ty, program);
+        match p.mode {
+            ParamMode::In | ParamMode::Move => param_types.push(base),
+            ParamMode::Mut => param_types.push(format!("{base} *")),
+        }
+    }
+    format!("{ret} (*{var_name})({})", param_types.join(", "))
+}
+
+fn emit_callback_signature(cb: &IrLiftedCallback, program: &IrProgram) -> String {
+    let ret = c_type(cb.return_type, program);
+    let mut params = vec!["void *__raw_env".to_string()];
+    for p in &cb.params {
+        if let IrParam::Value { c_name, mode, ty, .. } = p {
+            let base = c_type(*ty, program);
+            match mode {
+                ParamMode::In | ParamMode::Move => params.push(format!("{base} {c_name}")),
+                ParamMode::Mut => params.push(format!("{base} *{c_name}")),
+            }
+        }
+    }
+    format!(
+        "NOOR_UNUSED static inline {ret} {}({})",
+        cb.fn_c_name,
+        params.join(", ")
+    )
+}
+
+fn emit_callback_def(out: &mut String, cb: &IrLiftedCallback, program: &IrProgram) {
+    let mut temp_counter = 0usize;
+    writeln!(out, "{} {{", emit_callback_signature(cb, program)).unwrap();
+    if cb.captures.is_empty() {
+        writeln!(out, "    (void)__raw_env;").unwrap();
+    } else {
+        writeln!(
+            out,
+            "    {0} *__env = ({0} *)__raw_env;",
+            cb.env_c_type
+        )
+        .unwrap();
+    }
+    for (_, fname) in &cb.param_drop_flags {
+        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+    }
+    emit_block(out, &cb.body, 1, program, &mut temp_counter);
+    writeln!(out, "}}").unwrap();
+}
+
 fn emit_signature(func: &IrFunction, program: &IrProgram) -> String {
     let ret = c_type(func.return_type, program);
     let params = if func.params.is_empty() {
@@ -1015,11 +1159,19 @@ fn emit_signature(func: &IrFunction, program: &IrProgram) -> String {
     } else {
         func.params
             .iter()
-            .map(|p| {
-                let base = c_type(p.ty, program);
-                match p.mode {
-                    ParamMode::In | ParamMode::Move => format!("{base} {}", p.c_name),
-                    ParamMode::Mut => format!("{base} *{}", p.c_name),
+            .map(|p| match p {
+                IrParam::Value {
+                    c_name, mode, ty, ..
+                } => {
+                    let base = c_type(*ty, program);
+                    match mode {
+                        ParamMode::In | ParamMode::Move => format!("{base} {c_name}"),
+                        ParamMode::Mut => format!("{base} *{c_name}"),
+                    }
+                }
+                IrParam::Callback { c_name, sig, .. } => {
+                    let fn_decl = emit_cb_fn_ptr_decl(&format!("{c_name}__fn"), sig, program);
+                    format!("void *{c_name}__env, {fn_decl}")
                 }
             })
             .collect::<Vec<_>>()
@@ -1546,6 +1698,23 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             let j_c = emit_expr(j, program);
             format!("noor_list_swap_{lc}({ptr}, {i_c}, {j_c})")
         }
+        IrExprKind::ListWithPairMut {
+            list,
+            i,
+            j,
+            callback,
+            ..
+        } => {
+            let Type::List(lid) = list.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr = emit_place_addr(list, program);
+            let i_c = emit_expr(i, program);
+            let j_c = emit_expr(j, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_list_with_pair_mut_{lc}({ptr}, {i_c}, {j_c}, {cb_c})")
+        }
         IrExprKind::StructLit { struct_id, fields } => {
             let s = &program.structs[struct_id.0];
             if fields.is_empty() {
@@ -1624,16 +1793,18 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
         IrExprKind::Call { c_callee, args } => {
             let args_c = args
                 .iter()
-                .map(|arg| {
-                    if arg.mode == ParamMode::Mut {
-                        emit_place_addr(&arg.expr, program)
-                    } else {
-                        emit_expr(&arg.expr, program)
-                    }
-                })
+                .map(|arg| emit_call_arg_c(arg, program))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{c_callee}({args_c})")
+        }
+        IrExprKind::CallbackCall { callee_c, args } => {
+            let mut all_args = Vec::with_capacity(1 + args.len());
+            all_args.push(format!("{callee_c}__env"));
+            for arg in args {
+                all_args.push(emit_call_arg_c(arg, program));
+            }
+            format!("{callee_c}__fn({})", all_args.join(", "))
         }
         IrExprKind::Clone { expr: inner } => {
             let inner_c = emit_expr(inner, program);
@@ -1659,6 +1830,53 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                     unreachable!("typecheck rejects unsupported types in println")
                 }
             }
+        }
+    }
+}
+
+fn emit_call_arg_c(arg: &IrCallArg, program: &IrProgram) -> String {
+    match arg {
+        IrCallArg::Value { mode, expr } => {
+            if *mode == ParamMode::Mut {
+                emit_place_addr(expr, program)
+            } else {
+                emit_expr(expr, program)
+            }
+        }
+        IrCallArg::CallbackLiteral { cb_id, captures } => {
+            let fn_name = &program.callbacks[*cb_id].fn_c_name;
+            if captures.is_empty() {
+                format!("0, {fn_name}")
+            } else {
+                let env_ty = &program.callbacks[*cb_id].env_c_type;
+                let mut inits = Vec::with_capacity(captures.len() * 2);
+                for cap in captures {
+                    match &cap.kind {
+                        IrCaptureKind::Value { .. } => {
+                            let ptr = if cap.outer_is_mut_param {
+                                cap.outer_c_name.clone()
+                            } else {
+                                format!("&{}", cap.outer_c_name)
+                            };
+                            inits.push(format!(".{} = {ptr}", cap.field_name));
+                        }
+                        IrCaptureKind::Callback { .. } => {
+                            inits.push(format!(
+                                ".{0}__env = {1}__env",
+                                cap.field_name, cap.outer_c_name
+                            ));
+                            inits.push(format!(
+                                ".{0}__fn = {1}__fn",
+                                cap.field_name, cap.outer_c_name
+                            ));
+                        }
+                    }
+                }
+                format!("(&(({env_ty}){{ {} }})), {fn_name}", inits.join(", "))
+            }
+        }
+        IrCallArg::CallbackParam { c_name } => {
+            format!("{c_name}__env, {c_name}__fn")
         }
     }
 }
