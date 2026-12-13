@@ -3,18 +3,22 @@ use std::fmt::Write;
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
 use crate::ir::{
-    IrCallArg, IrCaptureKind, IrExpr, IrExprKind, IrFunction, IrLiftedCallback, IrParam,
-    IrPattern, IrProgram, IrStmt,
+    IrCallArg, IrCaptureKind, IrExpr, IrExprKind, IrFunction, IrLiftedCallback, IrLiftedThread,
+    IrParam, IrPattern, IrProgram, IrStmt,
 };
 use crate::typecheck::{
-    CallbackSig, EnumId, MapId, MonoEnumDef, MonoListDef, MonoMapDef, MonoPoolDef,
-    MonoSharedDef, MonoStructDef, MonoWeakDef, PoolId, Type, TypeDecl, WeakId,
+    CallbackSig, ChannelId, EnumId, MapId, MonoChannelDef, MonoEnumDef, MonoListDef, MonoMapDef,
+    MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoSharedDef,
+    MonoStructDef, MonoThreadDef, MonoWeakDef, PoolId, Type, TypeDecl, WeakId,
 };
 
 /// Generates minimal-header C code (forward declarations only) from lowered ownership IR.
 pub fn emit_program(program: &IrProgram) -> String {
     let mut out = String::new();
 
+    if uses_pthread(program) {
+        writeln!(out, "#include <pthread.h>").unwrap();
+    }
     writeln!(out, "extern int printf(const char *fmt, ...);").unwrap();
     let uses_alloc = uses_string_or_list(program);
     if uses_alloc {
@@ -92,6 +96,26 @@ pub fn emit_program(program: &IrProgram) -> String {
         writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Ctrl *ctrl; }} noor_{0};", s.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0} {{ noor_{1}_Ctrl *ctrl; }} noor_{0};", w.c_name, s.c_name).unwrap();
     }
+    for m in &program.mutexes {
+        writeln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", m.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", m.c_name).unwrap();
+    }
+    for r in &program.rwlocks {
+        writeln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", r.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", r.c_name).unwrap();
+    }
+    for t in &program.threads {
+        writeln!(out, "typedef struct noor_{0}_State noor_{0}_State;", t.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", t.c_name).unwrap();
+    }
+    for c in &program.channels {
+        let s = &program.senders[c.sender_id.0];
+        let r = &program.receivers[c.receiver_id.0];
+        writeln!(out, "typedef struct noor_{0}_State noor_{0}_State;", c.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", c.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", s.c_name, c.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", r.c_name, c.c_name).unwrap();
+    }
     if !program.structs.is_empty()
         || !program.enums.is_empty()
         || !program.lists.is_empty()
@@ -100,6 +124,10 @@ pub fn emit_program(program: &IrProgram) -> String {
         || !program.handles.is_empty()
         || !program.pools.is_empty()
         || !program.shares.is_empty()
+        || !program.mutexes.is_empty()
+        || !program.rwlocks.is_empty()
+        || !program.threads.is_empty()
+        || !program.channels.is_empty()
     {
         writeln!(out).unwrap();
     }
@@ -171,11 +199,18 @@ pub fn emit_program(program: &IrProgram) -> String {
                 writeln!(out, "}};").unwrap();
                 writeln!(out).unwrap();
             }
-            TypeDecl::Shared(_) | TypeDecl::Weak(_) => {}
+            TypeDecl::Shared(_)
+            | TypeDecl::Weak(_)
+            | TypeDecl::Mutex(_)
+            | TypeDecl::RwLock(_)
+            | TypeDecl::Thread(_)
+            | TypeDecl::Channel(_)
+            | TypeDecl::Sender(_)
+            | TypeDecl::Receiver(_) => {}
         }
     }
 
-    // Complete Shared<T> control blocks after all value types have been defined.
+    // Complete Shared<T>, Mutex<T>, RwLock<T>, Thread<T>, Channel<T> state structs after value types exist.
     for s in &program.shares {
         let elem_c = c_type(s.elem_ty, program);
         writeln!(out, "struct noor_{}_Ctrl {{", s.c_name).unwrap();
@@ -183,6 +218,62 @@ pub fn emit_program(program: &IrProgram) -> String {
         writeln!(out, "    long long weak;").unwrap();
         writeln!(out, "    {elem_c} val;").unwrap();
         writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+    }
+    for m in &program.mutexes {
+        let elem_c = c_type(m.elem_ty, program);
+        writeln!(out, "struct noor_{}_Inner {{", m.c_name).unwrap();
+        writeln!(out, "    pthread_mutex_t mtx;").unwrap();
+        writeln!(out, "    {elem_c} val;").unwrap();
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+    }
+    for r in &program.rwlocks {
+        let elem_c = c_type(r.elem_ty, program);
+        writeln!(out, "struct noor_{}_Inner {{", r.c_name).unwrap();
+        writeln!(out, "    pthread_rwlock_t rw;").unwrap();
+        writeln!(out, "    {elem_c} val;").unwrap();
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+    }
+    for t in &program.threads {
+        writeln!(out, "struct noor_{}_State {{", t.c_name).unwrap();
+        writeln!(out, "    pthread_t tid;").unwrap();
+        writeln!(out, "    _Bool joined;").unwrap();
+        if t.ret_ty != Type::Void {
+            let ret_c = c_type(t.ret_ty, program);
+            writeln!(out, "    _Bool has_ret;").unwrap();
+            writeln!(out, "    {ret_c} ret;").unwrap();
+        }
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+    }
+    for c in &program.channels {
+        let elem_c = c_type(c.elem_ty, program);
+        writeln!(out, "struct noor_{}_State {{", c.c_name).unwrap();
+        writeln!(out, "    pthread_mutex_t mtx;").unwrap();
+        writeln!(out, "    pthread_cond_t not_empty;").unwrap();
+        writeln!(out, "    pthread_cond_t not_full;").unwrap();
+        writeln!(out, "    {elem_c} *buf;").unwrap();
+        writeln!(out, "    long long cap;").unwrap();
+        writeln!(out, "    long long head;").unwrap();
+        writeln!(out, "    long long len;").unwrap();
+        writeln!(out, "    long long cap_limit;").unwrap();
+        writeln!(out, "    long long refs;").unwrap();
+        writeln!(out, "    long long sender_count;").unwrap();
+        writeln!(out, "    _Bool closed;").unwrap();
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+    }
+    for th in &program.lifted_threads {
+        let st_c = &program.threads[th.thread_id.0].c_name;
+        writeln!(out, "typedef struct {{").unwrap();
+        writeln!(out, "    noor_{st_c}_State *state;").unwrap();
+        for (_, field_name, ty) in &th.captures {
+            let ct = c_type(*ty, program);
+            writeln!(out, "    {ct} {field_name};").unwrap();
+        }
+        writeln!(out, "}} {};", th.env_c_type).unwrap();
         writeln!(out).unwrap();
     }
 
@@ -209,12 +300,15 @@ pub fn emit_program(program: &IrProgram) -> String {
         }
     }
 
-    // Forward declarations for all user functions and methods.
+    // Forward declarations for all user functions, callbacks, and thread entrypoints.
     for func in &program.functions {
         writeln!(out, "{};", emit_signature(func, program)).unwrap();
     }
     for cb in &program.callbacks {
         writeln!(out, "{};", emit_callback_signature(cb, program)).unwrap();
+    }
+    for th in &program.lifted_threads {
+        writeln!(out, "static void *{}(void *__raw);", th.fn_c_name).unwrap();
     }
     writeln!(out).unwrap();
 
@@ -241,6 +335,24 @@ pub fn emit_program(program: &IrProgram) -> String {
             }
             TypeDecl::Weak(wid) => {
                 writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.weaks[wid.0].c_name).unwrap();
+            }
+            TypeDecl::Mutex(mid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.mutexes[mid.0].c_name).unwrap();
+            }
+            TypeDecl::RwLock(rid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.rwlocks[rid.0].c_name).unwrap();
+            }
+            TypeDecl::Thread(tid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.threads[tid.0].c_name).unwrap();
+            }
+            TypeDecl::Channel(cid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.channels[cid.0].c_name).unwrap();
+            }
+            TypeDecl::Sender(sid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.senders[sid.0].c_name).unwrap();
+            }
+            TypeDecl::Receiver(rid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.receivers[rid.0].c_name).unwrap();
             }
             _ => {}
         }
@@ -284,6 +396,30 @@ pub fn emit_program(program: &IrProgram) -> String {
                 let w = &program.weaks[wid.0];
                 emit_weak_drop_helper(&mut out, w, program);
             }
+            TypeDecl::Mutex(mid) => {
+                let m = &program.mutexes[mid.0];
+                emit_mutex_drop_helper(&mut out, m, program);
+            }
+            TypeDecl::RwLock(rid) => {
+                let r = &program.rwlocks[rid.0];
+                emit_rwlock_drop_helper(&mut out, r, program);
+            }
+            TypeDecl::Thread(tid) => {
+                let t = &program.threads[tid.0];
+                emit_thread_drop_helper(&mut out, t, program);
+            }
+            TypeDecl::Channel(cid) => {
+                let c = &program.channels[cid.0];
+                emit_channel_free_and_drop_helper(&mut out, c, program);
+            }
+            TypeDecl::Sender(sid) => {
+                let s = &program.senders[sid.0];
+                emit_sender_drop_helper(&mut out, s, program);
+            }
+            TypeDecl::Receiver(rid) => {
+                let r = &program.receivers[rid.0];
+                emit_receiver_drop_helper(&mut out, r, program);
+            }
         }
     }
 
@@ -311,6 +447,15 @@ pub fn emit_program(program: &IrProgram) -> String {
             }
             TypeDecl::Weak(wid) if used_clones.contains(&Type::Weak(*wid)) => {
                 writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.weaks[wid.0].c_name).unwrap();
+            }
+            TypeDecl::Channel(cid) if used_clones.contains(&Type::Channel(*cid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.channels[cid.0].c_name).unwrap();
+            }
+            TypeDecl::Sender(sid) if used_clones.contains(&Type::Sender(*sid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.senders[sid.0].c_name).unwrap();
+            }
+            TypeDecl::Receiver(rid) if used_clones.contains(&Type::Receiver(*rid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.receivers[rid.0].c_name).unwrap();
             }
             _ => {}
         }
@@ -345,6 +490,18 @@ pub fn emit_program(program: &IrProgram) -> String {
                 let w = &program.weaks[wid.0];
                 emit_weak_clone_helper(&mut out, w, program);
             }
+            TypeDecl::Channel(cid) if used_clones.contains(&Type::Channel(*cid)) => {
+                let c = &program.channels[cid.0];
+                emit_channel_clone_helper(&mut out, c);
+            }
+            TypeDecl::Sender(sid) if used_clones.contains(&Type::Sender(*sid)) => {
+                let s = &program.senders[sid.0];
+                emit_sender_clone_helper(&mut out, s);
+            }
+            TypeDecl::Receiver(rid) if used_clones.contains(&Type::Receiver(*rid)) => {
+                let r = &program.receivers[rid.0];
+                emit_receiver_clone_helper(&mut out, r);
+            }
             _ => {}
         }
     }
@@ -372,14 +529,35 @@ pub fn emit_program(program: &IrProgram) -> String {
         emit_weak_runtime_helpers(&mut out, w, program);
     }
 
+    // Mutex<T>, RwLock<T>, Thread<T>, Channel/Sender/Receiver runtime helpers.
+    for m in &program.mutexes {
+        emit_mutex_runtime_helpers(&mut out, m, program);
+    }
+    for r in &program.rwlocks {
+        emit_rwlock_runtime_helpers(&mut out, r, program);
+    }
+    for t in &program.threads {
+        emit_thread_join_helper(&mut out, t, program);
+    }
+    for c in &program.channels {
+        emit_channel_runtime_helpers(&mut out, c, program);
+    }
+    for th in &program.lifted_threads {
+        emit_thread_spawn_helper(&mut out, th, program);
+    }
+
     // ArenaRef<T> typed runtime helpers.
     for ar in &program.arena_refs {
         emit_arena_ref_helpers(&mut out, ar, program);
     }
 
-    // Lifted non-escaping scoped callback helpers.
+    // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.
     for cb in &program.callbacks {
         emit_callback_def(&mut out, cb, program);
+        writeln!(out).unwrap();
+    }
+    for th in &program.lifted_threads {
+        emit_lifted_thread_def(&mut out, th, program);
         writeln!(out).unwrap();
     }
 
@@ -585,6 +763,14 @@ fn emit_string_runtime(out: &mut String) {
     writeln!(out).unwrap();
 }
 
+fn uses_pthread(program: &IrProgram) -> bool {
+    !program.mutexes.is_empty()
+        || !program.rwlocks.is_empty()
+        || !program.threads.is_empty()
+        || !program.channels.is_empty()
+        || !program.lifted_threads.is_empty()
+}
+
 fn uses_string_or_list(program: &IrProgram) -> bool {
     !program.lists.is_empty()
         || !program.maps.is_empty()
@@ -592,6 +778,10 @@ fn uses_string_or_list(program: &IrProgram) -> bool {
         || !program.handles.is_empty()
         || !program.shares.is_empty()
         || !program.weaks.is_empty()
+        || !program.mutexes.is_empty()
+        || !program.rwlocks.is_empty()
+        || !program.threads.is_empty()
+        || !program.channels.is_empty()
         || !program.arena_refs.is_empty()
         || uses_span(program)
         || uses_arena(program)
@@ -1008,6 +1198,34 @@ fn uses_string(program: &IrProgram) -> bool {
             IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => {
                 expr_has_str(pool) || expr_has_str(h1) || expr_has_str(h2)
             }
+            IrExprKind::MutexNew { val, .. }
+            | IrExprKind::RwLockNew { val, .. } => expr_has_str(val),
+            IrExprKind::ChannelSend { channel: a, val: b }
+            | IrExprKind::SenderSend { sender: a, val: b } => expr_has_str(a) || expr_has_str(b),
+            IrExprKind::MutexLock { mutex: e, .. }
+            | IrExprKind::MutexGet { expr: e }
+            | IrExprKind::RwLockRead { rwlock: e, .. }
+            | IrExprKind::RwLockWrite { rwlock: e, .. }
+            | IrExprKind::RwLockGet { expr: e }
+            | IrExprKind::ThreadJoin { thread: e }
+            | IrExprKind::ChannelSender { channel: e, .. }
+            | IrExprKind::ChannelReceiver { channel: e, .. }
+            | IrExprKind::ChannelRecv { channel: e, .. }
+            | IrExprKind::ChannelClose { channel: e }
+            | IrExprKind::SenderClose { sender: e }
+            | IrExprKind::ReceiverRecv { receiver: e, .. }
+            | IrExprKind::SharedGet { expr: e }
+            | IrExprKind::SharedDowngrade { expr: e, .. }
+            | IrExprKind::SharedStrongCount { expr: e }
+            | IrExprKind::SharedWeakCount { expr: e }
+            | IrExprKind::WeakUpgrade { weak: e, .. }
+            | IrExprKind::WeakStrongCount { expr: e }
+            | IrExprKind::WeakWeakCount { expr: e } => expr_has_str(e),
+            IrExprKind::SharedNew { val, .. } => expr_has_str(val),
+            IrExprKind::SharedWith { shared, .. } => expr_has_str(shared),
+            IrExprKind::SpawnThread { captures, .. } => {
+                captures.iter().any(|c| ty_has_str(c.ty) || expr_has_str(&c.value))
+            }
             _ => false,
         }
     }
@@ -1078,6 +1296,10 @@ fn uses_string(program: &IrProgram) -> bool {
         || program.handles.iter().any(|h| h.elem_ty == Type::String)
         || program.shares.iter().any(|s| s.elem_ty == Type::String)
         || program.weaks.iter().any(|w| w.elem_ty == Type::String)
+        || program.mutexes.iter().any(|m| m.elem_ty == Type::String)
+        || program.rwlocks.iter().any(|r| r.elem_ty == Type::String)
+        || program.threads.iter().any(|t| t.ret_ty == Type::String)
+        || program.channels.iter().any(|c| c.elem_ty == Type::String)
         || program.functions.iter().any(|f| {
             ty_has_str(f.return_type)
                 || f.params.iter().any(param_has_str)
@@ -1087,6 +1309,11 @@ fn uses_string(program: &IrProgram) -> bool {
             ty_has_str(cb.return_type)
                 || cb.params.iter().any(param_has_str)
                 || stmts_have_str(&cb.body)
+        })
+        || program.lifted_threads.iter().any(|th| {
+            ty_has_str(th.return_type)
+                || th.captures.iter().any(|(_, _, t)| ty_has_str(*t))
+                || stmts_have_str(&th.body)
         })
 }
 
@@ -1102,6 +1329,9 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 | Type::Pool(_)
                 | Type::Shared(_)
                 | Type::Weak(_)
+                | Type::Channel(_)
+                | Type::Sender(_)
+                | Type::Receiver(_)
         ) || !set.insert(ty)
         {
             return;
@@ -1265,6 +1495,31 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
             | IrExprKind::WeakStrongCount { expr }
             | IrExprKind::WeakWeakCount { expr } => scan_expr(expr, program, set),
             IrExprKind::WeakUpgrade { weak, .. } => scan_expr(weak, program, set),
+            IrExprKind::MutexNew { val, .. } | IrExprKind::RwLockNew { val, .. } => {
+                scan_expr(val, program, set)
+            }
+            IrExprKind::MutexLock { mutex: e, .. }
+            | IrExprKind::MutexGet { expr: e }
+            | IrExprKind::RwLockRead { rwlock: e, .. }
+            | IrExprKind::RwLockWrite { rwlock: e, .. }
+            | IrExprKind::RwLockGet { expr: e }
+            | IrExprKind::ThreadJoin { thread: e }
+            | IrExprKind::ChannelSender { channel: e, .. }
+            | IrExprKind::ChannelReceiver { channel: e, .. }
+            | IrExprKind::ChannelRecv { channel: e, .. }
+            | IrExprKind::ChannelClose { channel: e }
+            | IrExprKind::SenderClose { sender: e }
+            | IrExprKind::ReceiverRecv { receiver: e, .. } => scan_expr(e, program, set),
+            IrExprKind::ChannelSend { channel: a, val: b }
+            | IrExprKind::SenderSend { sender: a, val: b } => {
+                scan_expr(a, program, set);
+                scan_expr(b, program, set);
+            }
+            IrExprKind::SpawnThread { captures, .. } => {
+                for c in captures {
+                    scan_expr(&c.value, program, set);
+                }
+            }
             _ => {}
         }
     }
@@ -1319,6 +1574,9 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     for cb in &program.callbacks {
         scan_stmts(&cb.body, program, &mut set);
     }
+    for th in &program.lifted_threads {
+        scan_stmts(&th.body, program, &mut set);
+    }
     for f in &program.functions {
         scan_stmts(&f.body, program, &mut set);
     }
@@ -1367,7 +1625,13 @@ fn drop_fn_name(ty: Type, program: &IrProgram) -> String {
         Type::Pool(pid) => format!("noor_drop_{}", program.pools[pid.0].c_name),
         Type::Shared(sid) => format!("noor_drop_{}", program.shares[sid.0].c_name),
         Type::Weak(wid) => format!("noor_drop_{}", program.weaks[wid.0].c_name),
-        _ => unreachable!("only String/Arena/Struct/Enum/List/Map/Pool/Shared/Weak have drop helpers"),
+        Type::Mutex(mid) => format!("noor_drop_{}", program.mutexes[mid.0].c_name),
+        Type::RwLock(rid) => format!("noor_drop_{}", program.rwlocks[rid.0].c_name),
+        Type::Thread(tid) => format!("noor_drop_{}", program.threads[tid.0].c_name),
+        Type::Channel(cid) => format!("noor_drop_{}", program.channels[cid.0].c_name),
+        Type::Sender(sid) => format!("noor_drop_{}", program.senders[sid.0].c_name),
+        Type::Receiver(rid) => format!("noor_drop_{}", program.receivers[rid.0].c_name),
+        _ => unreachable!("type does not have a drop helper"),
     }
 }
 
@@ -1381,7 +1645,10 @@ fn clone_fn_name(ty: Type, program: &IrProgram) -> String {
         Type::Pool(pid) => format!("noor_clone_{}", program.pools[pid.0].c_name),
         Type::Shared(sid) => format!("noor_clone_{}", program.shares[sid.0].c_name),
         Type::Weak(wid) => format!("noor_clone_{}", program.weaks[wid.0].c_name),
-        _ => unreachable!("only String/Struct/Enum/List/Map/Pool/Shared/Weak have clone helpers"),
+        Type::Channel(cid) => format!("noor_clone_{}", program.channels[cid.0].c_name),
+        Type::Sender(sid) => format!("noor_clone_{}", program.senders[sid.0].c_name),
+        Type::Receiver(rid) => format!("noor_clone_{}", program.receivers[rid.0].c_name),
+        _ => unreachable!("type does not have a clone helper"),
     }
 }
 
@@ -1393,6 +1660,12 @@ fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
         | Type::Pool(_)
         | Type::Shared(_)
         | Type::Weak(_)
+        | Type::Mutex(_)
+        | Type::RwLock(_)
+        | Type::Thread(_)
+        | Type::Channel(_)
+        | Type::Sender(_)
+        | Type::Receiver(_)
         | Type::Arena => true,
         Type::Struct(sid) => program.structs[sid.0].needs_drop,
         Type::Enum(eid) => program.enums[eid.0].needs_drop,
@@ -1411,6 +1684,9 @@ fn type_needs_clone_helper(ty: Type) -> bool {
             | Type::Pool(_)
             | Type::Shared(_)
             | Type::Weak(_)
+            | Type::Channel(_)
+            | Type::Sender(_)
+            | Type::Receiver(_)
     )
 }
 
@@ -1843,6 +2119,164 @@ fn emit_weak_clone_helper(out: &mut String, w: &MonoWeakDef, _program: &IrProgra
         "    if (v.ctrl) __atomic_fetch_add(&v.ctrl->weak, 1LL, __ATOMIC_RELAXED);"
     )
     .unwrap();
+    writeln!(out, "    return v;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_mutex_drop_helper(out: &mut String, m: &MonoMutexDef, program: &IrProgram) {
+    let mc = &m.c_name;
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{mc}(noor_{mc} *v) {{").unwrap();
+    writeln!(out, "    if (!v || !v->inner) return;").unwrap();
+    writeln!(out, "    noor_{mc}_Inner *in = v->inner;").unwrap();
+    writeln!(out, "    v->inner = 0;").unwrap();
+    writeln!(out, "    pthread_mutex_destroy(&in->mtx);").unwrap();
+    if type_needs_drop(m.elem_ty, program) {
+        let h = drop_fn_name(m.elem_ty, program);
+        writeln!(out, "    {h}(&in->val);").unwrap();
+    }
+    writeln!(out, "    free(in);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_rwlock_drop_helper(out: &mut String, r: &MonoRwLockDef, program: &IrProgram) {
+    let rc = &r.c_name;
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{rc}(noor_{rc} *v) {{").unwrap();
+    writeln!(out, "    if (!v || !v->inner) return;").unwrap();
+    writeln!(out, "    noor_{rc}_Inner *in = v->inner;").unwrap();
+    writeln!(out, "    v->inner = 0;").unwrap();
+    writeln!(out, "    pthread_rwlock_destroy(&in->rw);").unwrap();
+    if type_needs_drop(r.elem_ty, program) {
+        let h = drop_fn_name(r.elem_ty, program);
+        writeln!(out, "    {h}(&in->val);").unwrap();
+    }
+    writeln!(out, "    free(in);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_thread_drop_helper(out: &mut String, t: &MonoThreadDef, program: &IrProgram) {
+    let tc = &t.c_name;
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{tc}(noor_{tc} *v) {{").unwrap();
+    writeln!(out, "    if (!v || !v->state) return;").unwrap();
+    writeln!(out, "    noor_{tc}_State *st = v->state;").unwrap();
+    writeln!(out, "    v->state = 0;").unwrap();
+    writeln!(out, "    if (!st->joined) {{").unwrap();
+    writeln!(out, "        st->joined = 1;").unwrap();
+    writeln!(out, "        pthread_join(st->tid, 0);").unwrap();
+    if t.ret_ty != Type::Void && type_needs_drop(t.ret_ty, program) {
+        let h = drop_fn_name(t.ret_ty, program);
+        writeln!(out, "        if (st->has_ret) {h}(&st->ret);").unwrap();
+    }
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    free(st);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_channel_free_and_drop_helper(out: &mut String, c: &MonoChannelDef, program: &IrProgram) {
+    let cc = &c.c_name;
+    writeln!(out, "NOOR_UNUSED static inline void noor_chan_free_{cc}(noor_{cc}_State *st) {{").unwrap();
+    if type_needs_drop(c.elem_ty, program) {
+        let h = drop_fn_name(c.elem_ty, program);
+        writeln!(out, "    for (long long i = 0LL; i < st->len; i++) {{").unwrap();
+        writeln!(out, "        long long idx = (st->head + i) % st->cap;").unwrap();
+        writeln!(out, "        {h}(&st->buf[idx]);").unwrap();
+        writeln!(out, "    }}").unwrap();
+    }
+    writeln!(out, "    free(st->buf);").unwrap();
+    writeln!(out, "    pthread_cond_destroy(&st->not_empty);").unwrap();
+    writeln!(out, "    pthread_cond_destroy(&st->not_full);").unwrap();
+    writeln!(out, "    pthread_mutex_destroy(&st->mtx);").unwrap();
+    writeln!(out, "    free(st);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{cc}(noor_{cc} *v) {{").unwrap();
+    writeln!(out, "    if (!v || !v->state) return;").unwrap();
+    writeln!(out, "    noor_{cc}_State *st = v->state;").unwrap();
+    writeln!(out, "    v->state = 0;").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "    st->refs -= 1LL;").unwrap();
+    writeln!(out, "    long long rem = st->refs;").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "    if (rem == 0LL) noor_chan_free_{cc}(st);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_sender_drop_helper(out: &mut String, s: &MonoSenderDef, program: &IrProgram) {
+    let sc = &s.c_name;
+    let cc = &program.channels[s.channel_id.0].c_name;
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{sc}(noor_{sc} *v) {{").unwrap();
+    writeln!(out, "    if (!v || !v->state) return;").unwrap();
+    writeln!(out, "    noor_{cc}_State *st = v->state;").unwrap();
+    writeln!(out, "    v->state = 0;").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "    st->sender_count -= 1LL;").unwrap();
+    writeln!(out, "    if (st->sender_count <= 0LL) {{").unwrap();
+    writeln!(out, "        st->closed = 1;").unwrap();
+    writeln!(out, "        pthread_cond_broadcast(&st->not_empty);").unwrap();
+    writeln!(out, "        pthread_cond_broadcast(&st->not_full);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    st->refs -= 1LL;").unwrap();
+    writeln!(out, "    long long rem = st->refs;").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "    if (rem == 0LL) noor_chan_free_{cc}(st);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_receiver_drop_helper(out: &mut String, r: &MonoReceiverDef, program: &IrProgram) {
+    let rc = &r.c_name;
+    let cc = &program.channels[r.channel_id.0].c_name;
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{rc}(noor_{rc} *v) {{").unwrap();
+    writeln!(out, "    if (!v || !v->state) return;").unwrap();
+    writeln!(out, "    noor_{cc}_State *st = v->state;").unwrap();
+    writeln!(out, "    v->state = 0;").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "    st->refs -= 1LL;").unwrap();
+    writeln!(out, "    long long rem = st->refs;").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "    if (rem == 0LL) noor_chan_free_{cc}(st);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_channel_clone_helper(out: &mut String, c: &MonoChannelDef) {
+    let cc = &c.c_name;
+    writeln!(out, "NOOR_UNUSED static inline noor_{cc} noor_clone_{cc}(noor_{cc} v) {{").unwrap();
+    writeln!(out, "    if (v.state) {{").unwrap();
+    writeln!(out, "        pthread_mutex_lock(&v.state->mtx);").unwrap();
+    writeln!(out, "        v.state->refs += 1LL;").unwrap();
+    writeln!(out, "        pthread_mutex_unlock(&v.state->mtx);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return v;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_sender_clone_helper(out: &mut String, s: &MonoSenderDef) {
+    let sc = &s.c_name;
+    writeln!(out, "NOOR_UNUSED static inline noor_{sc} noor_clone_{sc}(noor_{sc} v) {{").unwrap();
+    writeln!(out, "    if (v.state) {{").unwrap();
+    writeln!(out, "        pthread_mutex_lock(&v.state->mtx);").unwrap();
+    writeln!(out, "        v.state->refs += 1LL;").unwrap();
+    writeln!(out, "        v.state->sender_count += 1LL;").unwrap();
+    writeln!(out, "        pthread_mutex_unlock(&v.state->mtx);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return v;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_receiver_clone_helper(out: &mut String, r: &MonoReceiverDef) {
+    let rc = &r.c_name;
+    writeln!(out, "NOOR_UNUSED static inline noor_{rc} noor_clone_{rc}(noor_{rc} v) {{").unwrap();
+    writeln!(out, "    if (v.state) {{").unwrap();
+    writeln!(out, "        pthread_mutex_lock(&v.state->mtx);").unwrap();
+    writeln!(out, "        v.state->refs += 1LL;").unwrap();
+    writeln!(out, "        pthread_mutex_unlock(&v.state->mtx);").unwrap();
+    writeln!(out, "    }}").unwrap();
     writeln!(out, "    return v;").unwrap();
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
@@ -2888,6 +3322,291 @@ fn emit_weak_runtime_helpers(out: &mut String, w: &MonoWeakDef, program: &IrProg
     writeln!(out).unwrap();
 }
 
+fn emit_mutex_runtime_helpers(out: &mut String, m: &MonoMutexDef, program: &IrProgram) {
+    let mc = &m.c_name;
+    let elem_c = c_type(m.elem_ty, program);
+    writeln!(out, "NOOR_UNUSED static inline noor_{mc} noor_mutex_new_{mc}({elem_c} val) {{").unwrap();
+    writeln!(out, "    noor_{mc}_Inner *in = (noor_{mc}_Inner *)malloc(sizeof(noor_{mc}_Inner));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!in)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    pthread_mutex_init(&in->mtx, 0);").unwrap();
+    writeln!(out, "    in->val = val;").unwrap();
+    writeln!(out, "    return (noor_{mc}){{ in }};").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline void noor_mutex_lock_{mc}(noor_{mc} m, void *__env, void (*__cb)(void *, {elem_c} *)) {{").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&m.inner->mtx);").unwrap();
+    writeln!(out, "    __cb(__env, &m.inner->val);").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&m.inner->mtx);").unwrap();
+    writeln!(out, "}}").unwrap();
+    if m.elem_ty.is_copy() {
+        writeln!(out, "NOOR_UNUSED static inline {elem_c} noor_mutex_get_{mc}(noor_{mc} m) {{").unwrap();
+        writeln!(out, "    pthread_mutex_lock(&m.inner->mtx);").unwrap();
+        writeln!(out, "    {elem_c} out = m.inner->val;").unwrap();
+        writeln!(out, "    pthread_mutex_unlock(&m.inner->mtx);").unwrap();
+        writeln!(out, "    return out;").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn emit_rwlock_runtime_helpers(out: &mut String, r: &MonoRwLockDef, program: &IrProgram) {
+    let rc = &r.c_name;
+    let elem_c = c_type(r.elem_ty, program);
+    writeln!(out, "NOOR_UNUSED static inline noor_{rc} noor_rwlock_new_{rc}({elem_c} val) {{").unwrap();
+    writeln!(out, "    noor_{rc}_Inner *in = (noor_{rc}_Inner *)malloc(sizeof(noor_{rc}_Inner));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!in)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    pthread_rwlock_init(&in->rw, 0);").unwrap();
+    writeln!(out, "    in->val = val;").unwrap();
+    writeln!(out, "    return (noor_{rc}){{ in }};").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline void noor_rwlock_read_{rc}(noor_{rc} rw, void *__env, void (*__cb)(void *, {elem_c})) {{").unwrap();
+    writeln!(out, "    pthread_rwlock_rdlock(&rw.inner->rw);").unwrap();
+    writeln!(out, "    __cb(__env, rw.inner->val);").unwrap();
+    writeln!(out, "    pthread_rwlock_unlock(&rw.inner->rw);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline void noor_rwlock_write_{rc}(noor_{rc} rw, void *__env, void (*__cb)(void *, {elem_c} *)) {{").unwrap();
+    writeln!(out, "    pthread_rwlock_wrlock(&rw.inner->rw);").unwrap();
+    writeln!(out, "    __cb(__env, &rw.inner->val);").unwrap();
+    writeln!(out, "    pthread_rwlock_unlock(&rw.inner->rw);").unwrap();
+    writeln!(out, "}}").unwrap();
+    if r.elem_ty.is_copy() {
+        writeln!(out, "NOOR_UNUSED static inline {elem_c} noor_rwlock_get_{rc}(noor_{rc} rw) {{").unwrap();
+        writeln!(out, "    pthread_rwlock_rdlock(&rw.inner->rw);").unwrap();
+        writeln!(out, "    {elem_c} out = rw.inner->val;").unwrap();
+        writeln!(out, "    pthread_rwlock_unlock(&rw.inner->rw);").unwrap();
+        writeln!(out, "    return out;").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn emit_thread_join_helper(out: &mut String, t: &MonoThreadDef, program: &IrProgram) {
+    let tc = &t.c_name;
+    let ret_c = c_type(t.ret_ty, program);
+    writeln!(out, "NOOR_UNUSED static inline {ret_c} noor_thread_join_{tc}(noor_{tc} t) {{").unwrap();
+    writeln!(out, "    noor_{tc}_State *st = t.state;").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!st || st->joined)) noor_panic(\"thread already joined\");").unwrap();
+    writeln!(out, "    st->joined = 1;").unwrap();
+    writeln!(out, "    pthread_join(st->tid, 0);").unwrap();
+    if t.ret_ty == Type::Void {
+        writeln!(out, "    free(st);").unwrap();
+    } else {
+        writeln!(out, "    {ret_c} out = st->ret;").unwrap();
+        writeln!(out, "    free(st);").unwrap();
+        writeln!(out, "    return out;").unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_thread_spawn_helper(out: &mut String, th: &IrLiftedThread, program: &IrProgram) {
+    let t = &program.threads[th.thread_id.0];
+    let tc = &t.c_name;
+    let params = if th.captures.is_empty() {
+        "void".to_string()
+    } else {
+        th.captures
+            .iter()
+            .map(|(_, field_name, ty)| format!("{} {field_name}", c_type(*ty, program)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    writeln!(out, "NOOR_UNUSED static inline noor_{tc} noor_spawn_helper_{}({params}) {{", th.id).unwrap();
+    writeln!(out, "    noor_{tc}_State *st = (noor_{tc}_State *)malloc(sizeof(noor_{tc}_State));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!st)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    st->joined = 0;").unwrap();
+    if t.ret_ty != Type::Void {
+        writeln!(out, "    st->has_ret = 0;").unwrap();
+    }
+    writeln!(out, "    {0} *env = ({0} *)malloc(sizeof({0}));", th.env_c_type).unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!env)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    env->state = st;").unwrap();
+    for (_, field_name, _) in &th.captures {
+        writeln!(out, "    env->{field_name} = {field_name};").unwrap();
+    }
+    writeln!(out, "    if (NOOR_UNLIKELY(pthread_create(&st->tid, 0, {}, env) != 0)) noor_panic(\"pthread_create failed\");", th.fn_c_name).unwrap();
+    writeln!(out, "    return (noor_{tc}){{ st }};").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &IrProgram) {
+    let cc = &c.c_name;
+    let sc = &program.senders[c.sender_id.0].c_name;
+    let rc = &program.receivers[c.receiver_id.0].c_name;
+    let elem_c = c_type(c.elem_ty, program);
+
+    writeln!(out, "NOOR_UNUSED static inline noor_{cc} noor_chan_new_{cc}(long long cap_limit) {{").unwrap();
+    writeln!(out, "    if (cap_limit < 0LL) noor_panic(\"channel capacity must be positive\");").unwrap();
+    writeln!(out, "    noor_{cc}_State *st = (noor_{cc}_State *)malloc(sizeof(noor_{cc}_State));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!st)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    pthread_mutex_init(&st->mtx, 0);").unwrap();
+    writeln!(out, "    pthread_cond_init(&st->not_empty, 0);").unwrap();
+    writeln!(out, "    pthread_cond_init(&st->not_full, 0);").unwrap();
+    writeln!(out, "    long long init_cap = (cap_limit > 0LL) ? cap_limit : 16LL;").unwrap();
+    writeln!(out, "    st->buf = ({elem_c} *)malloc((noor_usize)init_cap * sizeof({elem_c}));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!st->buf)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    st->cap = init_cap; st->head = 0LL; st->len = 0LL; st->cap_limit = cap_limit;").unwrap();
+    writeln!(out, "    st->refs = 1LL; st->sender_count = 0LL; st->closed = 0;").unwrap();
+    writeln!(out, "    return (noor_{cc}){{ st }};").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(out, "NOOR_UNUSED static inline noor_{sc} noor_chan_sender_{cc}(noor_{cc} ch) {{").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&ch.state->mtx);").unwrap();
+    writeln!(out, "    ch.state->refs += 1LL; ch.state->sender_count += 1LL;").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&ch.state->mtx);").unwrap();
+    writeln!(out, "    return (noor_{sc}){{ ch.state }};").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(out, "NOOR_UNUSED static inline noor_{rc} noor_chan_receiver_{cc}(noor_{cc} ch) {{").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&ch.state->mtx);").unwrap();
+    writeln!(out, "    ch.state->refs += 1LL;").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&ch.state->mtx);").unwrap();
+    writeln!(out, "    return (noor_{rc}){{ ch.state }};").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(out, "NOOR_UNUSED static inline void noor_chan_close_{cc}(noor_{cc}_State *st) {{").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "    st->closed = 1;").unwrap();
+    writeln!(out, "    pthread_cond_broadcast(&st->not_empty);").unwrap();
+    writeln!(out, "    pthread_cond_broadcast(&st->not_full);").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(out, "NOOR_UNUSED static inline void noor_chan_send_{cc}(noor_{cc}_State *st, {elem_c} val) {{").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "    while (st->cap_limit > 0LL && st->len == st->cap_limit && !st->closed) {{").unwrap();
+    writeln!(out, "        pthread_cond_wait(&st->not_full, &st->mtx);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (st->closed) {{").unwrap();
+    writeln!(out, "        pthread_mutex_unlock(&st->mtx);").unwrap();
+    if type_needs_drop(c.elem_ty, program) {
+        let h = drop_fn_name(c.elem_ty, program);
+        writeln!(out, "        {h}(&val);").unwrap();
+    }
+    writeln!(out, "        return;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (st->len == st->cap) {{").unwrap();
+    writeln!(out, "        long long nc = (st->cap == 0LL) ? 16LL : (st->cap * 2LL);").unwrap();
+    writeln!(out, "        {elem_c} *nb = ({elem_c} *)malloc((noor_usize)nc * sizeof({elem_c}));").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!nb)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        for (long long i = 0LL; i < st->len; i++) {{").unwrap();
+    writeln!(out, "            nb[i] = st->buf[(st->head + i) % st->cap];").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        free(st->buf); st->buf = nb; st->head = 0LL; st->cap = nc;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    long long tail = (st->head + st->len) % st->cap;").unwrap();
+    writeln!(out, "    st->buf[tail] = val; st->len += 1LL;").unwrap();
+    writeln!(out, "    pthread_cond_signal(&st->not_empty);").unwrap();
+    writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    if let Some(opt_eid) = find_channel_recv_enum(c.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        writeln!(out, "NOOR_UNUSED static inline noor_{opt_c} noor_chan_recv_{cc}(noor_{cc}_State *st) {{").unwrap();
+        writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+        writeln!(out, "    while (st->len == 0LL && !st->closed) {{").unwrap();
+        writeln!(out, "        pthread_cond_wait(&st->not_empty, &st->mtx);").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    if (st->len == 0LL) {{").unwrap();
+        writeln!(out, "        pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "        return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    {elem_c} out = st->buf[st->head];").unwrap();
+        writeln!(out, "    st->head = (st->head + 1LL) % st->cap;").unwrap();
+        writeln!(out, "    st->len -= 1LL;").unwrap();
+        writeln!(out, "    pthread_cond_signal(&st->not_full);").unwrap();
+        writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = out }} }} }};").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn find_channel_recv_enum(chan_id: ChannelId, program: &IrProgram) -> Option<EnumId> {
+    fn in_expr(expr: &IrExpr, chan_id: ChannelId, program: &IrProgram) -> Option<EnumId> {
+        match &expr.kind {
+            IrExprKind::ChannelRecv {
+                channel,
+                option_enum,
+            } if channel.ty == Type::Channel(chan_id) => Some(*option_enum),
+            IrExprKind::ReceiverRecv {
+                receiver,
+                option_enum,
+            } => {
+                if let Type::Receiver(rid) = receiver.ty {
+                    if program.receivers[rid.0].channel_id == chan_id {
+                        return Some(*option_enum);
+                    }
+                }
+                in_expr(receiver, chan_id, program)
+            }
+            IrExprKind::ChannelRecv { channel, .. } => in_expr(channel, chan_id, program),
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base } => in_expr(base, chan_id, program),
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+                args.iter().find_map(|a| match a {
+                    IrCallArg::Value { expr, .. } => in_expr(expr, chan_id, program),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+    fn in_stmts(stmts: &[IrStmt], chan_id: ChannelId, program: &IrProgram) -> Option<EnumId> {
+        for s in stmts {
+            let found = match s {
+                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
+                    in_expr(value, chan_id, program)
+                }
+                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, chan_id, program),
+                IrStmt::Return { value, drops } => value
+                    .as_ref()
+                    .and_then(|(e, _)| in_expr(e, chan_id, program))
+                    .or_else(|| in_stmts(drops, chan_id, program)),
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => in_expr(cond, chan_id, program)
+                    .or_else(|| in_stmts(then_body, chan_id, program))
+                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, chan_id, program))),
+                IrStmt::While { cond, body } => {
+                    in_expr(cond, chan_id, program).or_else(|| in_stmts(body, chan_id, program))
+                }
+                IrStmt::For { iter, body, .. } => {
+                    in_expr(iter, chan_id, program).or_else(|| in_stmts(body, chan_id, program))
+                }
+                IrStmt::Match { expr, arms, .. } => in_expr(expr, chan_id, program)
+                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, chan_id, program))),
+                IrStmt::Scope(body) => in_stmts(body, chan_id, program),
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    program
+        .callbacks
+        .iter()
+        .find_map(|cb| in_stmts(&cb.body, chan_id, program))
+        .or_else(|| {
+            program
+                .lifted_threads
+                .iter()
+                .find_map(|th| in_stmts(&th.body, chan_id, program))
+        })
+        .or_else(|| {
+            program
+                .functions
+                .iter()
+                .find_map(|f| in_stmts(&f.body, chan_id, program))
+        })
+}
+
 fn find_weak_upgrade_enum(weak_id: WeakId, program: &IrProgram) -> Option<EnumId> {
     fn in_expr(expr: &IrExpr, weak_id: WeakId) -> Option<EnumId> {
         match &expr.kind {
@@ -2975,6 +3694,12 @@ fn find_weak_upgrade_enum(weak_id: WeakId, program: &IrProgram) -> Option<EnumId
         .callbacks
         .iter()
         .find_map(|cb| in_stmts(&cb.body, weak_id))
+        .or_else(|| {
+            program
+                .lifted_threads
+                .iter()
+                .find_map(|th| in_stmts(&th.body, weak_id))
+        })
         .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, weak_id)))
 }
 
@@ -3059,6 +3784,12 @@ fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &IrProgram) ->
         .callbacks
         .iter()
         .find_map(|cb| in_stmts(&cb.body, list_id))
+        .or_else(|| {
+            program
+                .lifted_threads
+                .iter()
+                .find_map(|th| in_stmts(&th.body, list_id))
+        })
         .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, list_id)))
 }
 
@@ -3080,6 +3811,12 @@ fn c_type(ty: Type, program: &IrProgram) -> String {
         Type::Pool(id) => format!("noor_{}", program.pools[id.0].c_name),
         Type::Shared(id) => format!("noor_{}", program.shares[id.0].c_name),
         Type::Weak(id) => format!("noor_{}", program.weaks[id.0].c_name),
+        Type::Mutex(id) => format!("noor_{}", program.mutexes[id.0].c_name),
+        Type::RwLock(id) => format!("noor_{}", program.rwlocks[id.0].c_name),
+        Type::Thread(id) => format!("noor_{}", program.threads[id.0].c_name),
+        Type::Channel(id) => format!("noor_{}", program.channels[id.0].c_name),
+        Type::Sender(id) => format!("noor_{}", program.senders[id.0].c_name),
+        Type::Receiver(id) => format!("noor_{}", program.receivers[id.0].c_name),
     }
 }
 
@@ -3132,6 +3869,35 @@ fn emit_callback_def(out: &mut String, cb: &IrLiftedCallback, program: &IrProgra
         writeln!(out, "    _Bool {fname} = 1;").unwrap();
     }
     emit_block(out, &cb.body, 1, program, &mut temp_counter);
+    writeln!(out, "}}").unwrap();
+}
+
+fn emit_lifted_thread_def(out: &mut String, th: &IrLiftedThread, program: &IrProgram) {
+    let mut temp_counter = 0usize;
+    let st_c = &program.threads[th.thread_id.0].c_name;
+    writeln!(out, "static void *{}(void *__raw) {{", th.fn_c_name).unwrap();
+    writeln!(out, "    {0} *__env = ({0} *)__raw;", th.env_c_type).unwrap();
+    writeln!(out, "    noor_{st_c}_State *__st = __env->state;").unwrap();
+    if th.return_type == Type::Void {
+        writeln!(out, "    (void)__st;").unwrap();
+    }
+    for (local_c_name, field_name, ty) in &th.captures {
+        let ct = c_type(*ty, program);
+        writeln!(out, "    {ct} {local_c_name} = __env->{field_name};").unwrap();
+    }
+    writeln!(out, "    free(__env);").unwrap();
+    for (_, fname) in &th.param_drop_flags {
+        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+    }
+    emit_block_with_thread_ret(
+        out,
+        &th.body,
+        1,
+        program,
+        &mut temp_counter,
+        Some(th.return_type),
+    );
+    writeln!(out, "    return 0;").unwrap();
     writeln!(out, "}}").unwrap();
 }
 
@@ -3193,6 +3959,17 @@ fn emit_block(
     indent: usize,
     program: &IrProgram,
     temp_counter: &mut usize,
+) {
+    emit_block_with_thread_ret(out, stmts, indent, program, temp_counter, None);
+}
+
+fn emit_block_with_thread_ret(
+    out: &mut String,
+    stmts: &[IrStmt],
+    indent: usize,
+    program: &IrProgram,
+    temp_counter: &mut usize,
+    thread_ret: Option<Type>,
 ) {
     let pad = "    ".repeat(indent);
     for stmt in stmts {
@@ -3277,22 +4054,35 @@ fn emit_block(
                 writeln!(out, "{pad}{helper}(&__noor_tmp_{tmp_id});").unwrap();
             }
             IrStmt::Return { value: None, drops } => {
-                emit_block(out, drops, indent, program, temp_counter);
-                writeln!(out, "{pad}return;").unwrap();
+                emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret);
+                if thread_ret.is_some() {
+                    writeln!(out, "{pad}return 0;").unwrap();
+                } else {
+                    writeln!(out, "{pad}return;").unwrap();
+                }
             }
             IrStmt::Return {
                 value: Some((expr, ty)),
                 drops,
             } => {
                 let val_c = emit_expr(expr, program);
-                if drops.is_empty() {
+                if thread_ret.is_some() {
+                    let tmp_id = *temp_counter;
+                    *temp_counter += 1;
+                    let c_ty = c_type(*ty, program);
+                    writeln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};").unwrap();
+                    emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret);
+                    writeln!(out, "{pad}__st->ret = __noor_ret_{tmp_id};").unwrap();
+                    writeln!(out, "{pad}__st->has_ret = 1;").unwrap();
+                    writeln!(out, "{pad}return 0;").unwrap();
+                } else if drops.is_empty() {
                     writeln!(out, "{pad}return {val_c};").unwrap();
                 } else {
                     let tmp_id = *temp_counter;
                     *temp_counter += 1;
                     let c_ty = c_type(*ty, program);
                     writeln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};").unwrap();
-                    emit_block(out, drops, indent, program, temp_counter);
+                    emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret);
                     writeln!(out, "{pad}return __noor_ret_{tmp_id};").unwrap();
                 }
             }
@@ -3303,17 +4093,17 @@ fn emit_block(
             } => {
                 let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
                 writeln!(out, "{pad}if ({cond_c}) {{").unwrap();
-                emit_block(out, then_body, indent + 1, program, temp_counter);
+                emit_block_with_thread_ret(out, then_body, indent + 1, program, temp_counter, thread_ret);
                 if let Some(eb) = else_body {
                     writeln!(out, "{pad}}} else {{").unwrap();
-                    emit_block(out, eb, indent + 1, program, temp_counter);
+                    emit_block_with_thread_ret(out, eb, indent + 1, program, temp_counter, thread_ret);
                 }
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::While { cond, body } => {
                 let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
                 writeln!(out, "{pad}while ({cond_c}) {{").unwrap();
-                emit_block(out, body, indent + 1, program, temp_counter);
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret);
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::For {
@@ -3369,7 +4159,7 @@ fn emit_block(
                     )
                     .unwrap();
                 }
-                emit_block(out, body, indent + 1, program, temp_counter);
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret);
                 writeln!(out, "{pad}}}").unwrap();
                 if *drop_temp_iter {
                     let helper = drop_fn_name(iter.ty, program);
@@ -3429,7 +4219,7 @@ fn emit_block(
                     for (_, fname) in &arm.arm_drop_flags {
                         writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
                     }
-                    emit_block(out, &arm.body, indent + 1, program, temp_counter);
+                    emit_block_with_thread_ret(out, &arm.body, indent + 1, program, temp_counter, thread_ret);
                 }
                 writeln!(out, "{pad}}}").unwrap();
 
@@ -3446,7 +4236,7 @@ fn emit_block(
             }
             IrStmt::Scope(body) => {
                 writeln!(out, "{pad}{{").unwrap();
-                emit_block(out, body, indent + 1, program, temp_counter);
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret);
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::Expr(expr) => {
@@ -4149,6 +4939,157 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 inner_c
             }
         }
+        IrExprKind::MutexNew { mutex_id, val } => {
+            let mc = &program.mutexes[mutex_id.0].c_name;
+            let val_c = emit_expr(val, program);
+            format!("noor_mutex_new_{mc}({val_c})")
+        }
+        IrExprKind::MutexLock { mutex, callback } => {
+            let Type::Mutex(mid) = mutex.ty else {
+                unreachable!();
+            };
+            let mc = &program.mutexes[mid.0].c_name;
+            let m_c = emit_expr(mutex, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_mutex_lock_{mc}({m_c}, {cb_c})")
+        }
+        IrExprKind::MutexGet { expr } => {
+            let Type::Mutex(mid) = expr.ty else {
+                unreachable!();
+            };
+            let mc = &program.mutexes[mid.0].c_name;
+            let m_c = emit_expr(expr, program);
+            format!("noor_mutex_get_{mc}({m_c})")
+        }
+        IrExprKind::RwLockNew { rwlock_id, val } => {
+            let rc = &program.rwlocks[rwlock_id.0].c_name;
+            let val_c = emit_expr(val, program);
+            format!("noor_rwlock_new_{rc}({val_c})")
+        }
+        IrExprKind::RwLockRead { rwlock, callback } => {
+            let Type::RwLock(rid) = rwlock.ty else {
+                unreachable!();
+            };
+            let rc = &program.rwlocks[rid.0].c_name;
+            let rw_c = emit_expr(rwlock, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_rwlock_read_{rc}({rw_c}, {cb_c})")
+        }
+        IrExprKind::RwLockWrite { rwlock, callback } => {
+            let Type::RwLock(rid) = rwlock.ty else {
+                unreachable!();
+            };
+            let rc = &program.rwlocks[rid.0].c_name;
+            let rw_c = emit_expr(rwlock, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_rwlock_write_{rc}({rw_c}, {cb_c})")
+        }
+        IrExprKind::RwLockGet { expr } => {
+            let Type::RwLock(rid) = expr.ty else {
+                unreachable!();
+            };
+            let rc = &program.rwlocks[rid.0].c_name;
+            let rw_c = emit_expr(expr, program);
+            format!("noor_rwlock_get_{rc}({rw_c})")
+        }
+        IrExprKind::SpawnThread {
+            lifted_id,
+            captures,
+            ..
+        } => {
+            let args_c = captures
+                .iter()
+                .map(|c| emit_expr(&c.value, program))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("noor_spawn_helper_{lifted_id}({args_c})")
+        }
+        IrExprKind::ThreadJoin { thread } => {
+            let Type::Thread(tid) = thread.ty else {
+                unreachable!();
+            };
+            let tc = &program.threads[tid.0].c_name;
+            let t_c = emit_expr(thread, program);
+            format!("noor_thread_join_{tc}({t_c})")
+        }
+        IrExprKind::ChannelNew { channel_id } => {
+            let cc = &program.channels[channel_id.0].c_name;
+            format!("noor_chan_new_{cc}(0LL)")
+        }
+        IrExprKind::ChannelBounded { channel_id, cap } => {
+            let cc = &program.channels[channel_id.0].c_name;
+            let cap_c = emit_expr(cap, program);
+            format!("noor_chan_new_{cc}({cap_c})")
+        }
+        IrExprKind::ChannelSender { channel, .. } => {
+            let Type::Channel(cid) = channel.ty else {
+                unreachable!();
+            };
+            let cc = &program.channels[cid.0].c_name;
+            let ch_c = emit_expr(channel, program);
+            format!("noor_chan_sender_{cc}({ch_c})")
+        }
+        IrExprKind::ChannelReceiver { channel, .. } => {
+            let Type::Channel(cid) = channel.ty else {
+                unreachable!();
+            };
+            let cc = &program.channels[cid.0].c_name;
+            let ch_c = emit_expr(channel, program);
+            format!("noor_chan_receiver_{cc}({ch_c})")
+        }
+        IrExprKind::ChannelSend { channel, val } => {
+            let Type::Channel(cid) = channel.ty else {
+                unreachable!();
+            };
+            let cc = &program.channels[cid.0].c_name;
+            let ch_c = emit_expr(channel, program);
+            let val_c = emit_expr(val, program);
+            format!("noor_chan_send_{cc}(({ch_c}).state, {val_c})")
+        }
+        IrExprKind::ChannelRecv { channel, .. } => {
+            let Type::Channel(cid) = channel.ty else {
+                unreachable!();
+            };
+            let cc = &program.channels[cid.0].c_name;
+            let ch_c = emit_expr(channel, program);
+            format!("noor_chan_recv_{cc}(({ch_c}).state)")
+        }
+        IrExprKind::ChannelClose { channel } => {
+            let Type::Channel(cid) = channel.ty else {
+                unreachable!();
+            };
+            let cc = &program.channels[cid.0].c_name;
+            let ch_c = emit_expr(channel, program);
+            format!("noor_chan_close_{cc}(({ch_c}).state)")
+        }
+        IrExprKind::SenderSend { sender, val } => {
+            let Type::Sender(sid) = sender.ty else {
+                unreachable!();
+            };
+            let cid = program.senders[sid.0].channel_id;
+            let cc = &program.channels[cid.0].c_name;
+            let tx_c = emit_expr(sender, program);
+            let val_c = emit_expr(val, program);
+            format!("noor_chan_send_{cc}(({tx_c}).state, {val_c})")
+        }
+        IrExprKind::SenderClose { sender } => {
+            let Type::Sender(sid) = sender.ty else {
+                unreachable!();
+            };
+            let cid = program.senders[sid.0].channel_id;
+            let cc = &program.channels[cid.0].c_name;
+            let tx_c = emit_expr(sender, program);
+            format!("noor_chan_close_{cc}(({tx_c}).state)")
+        }
+        IrExprKind::ReceiverRecv { receiver, .. } => {
+            let Type::Receiver(rid) = receiver.ty else {
+                unreachable!();
+            };
+            let cid = program.receivers[rid.0].channel_id;
+            let cc = &program.channels[cid.0].c_name;
+            let rx_c = emit_expr(receiver, program);
+            format!("noor_chan_recv_{cc}(({rx_c}).state)")
+        }
         IrExprKind::Println { arg } => {
             let arg_c = emit_expr(arg, program);
             match arg.ty {
@@ -4172,6 +5113,12 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 | Type::Handle(_)
                 | Type::Shared(_)
                 | Type::Weak(_)
+                | Type::Mutex(_)
+                | Type::RwLock(_)
+                | Type::Thread(_)
+                | Type::Channel(_)
+                | Type::Sender(_)
+                | Type::Receiver(_)
                 | Type::ArenaRef(_) => {
                     unreachable!("typecheck rejects unsupported types in println")
                 }

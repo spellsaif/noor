@@ -121,6 +121,7 @@ fn run_cli() -> Result<u8, String> {
     fs::create_dir_all("build")
         .map_err(|e| format!("Could not create 'build' directory: {e}"))?;
     let c_path = "build/out.c";
+    let use_pthread = c_code.contains("<pthread.h>");
     fs::write(c_path, c_code).map_err(|e| format!("Could not write '{c_path}': {e}"))?;
 
     // Stage 5: C Compiler (C -> native executable)
@@ -131,7 +132,7 @@ fn run_cli() -> Result<u8, String> {
         _ => unreachable!(),
     };
 
-    compile_c(c_path, &bin_path, release, should_run, cc_override.as_deref())?;
+    compile_c(c_path, &bin_path, release, should_run, use_pthread, cc_override.as_deref())?;
 
     if should_run {
         let status = Command::new(&bin_path)
@@ -150,6 +151,7 @@ fn compile_c(
     bin_path: &str,
     release: bool,
     prefer_tcc: bool,
+    use_pthread: bool,
     cc_override: Option<&str>,
 ) -> Result<(), String> {
     let candidates: Vec<&str> = if let Some(cc) = cc_override {
@@ -163,6 +165,9 @@ fn compile_c(
     for compiler in candidates {
         let mut cmd = Command::new(compiler);
         cmd.arg(c_path).args(["-o", bin_path]);
+        if use_pthread {
+            cmd.arg("-lpthread");
+        }
         if release && compiler != "tcc" {
             cmd.arg("-O3");
         }
