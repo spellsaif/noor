@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     self, ArgMode, AssignOp, BinaryOp, Block, EnumDef, Expr, ExprKind, Function, GenericParam,
-    ImplBlock, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TypeRef, UnaryOp,
-    VariantDef,
+    ImplBlock, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TypeRef,
+    TypeRefKind, UnaryOp, VariantDef,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -98,11 +98,57 @@ pub struct TypedFunction {
     pub body: Vec<TypedStmt>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackParamSig {
+    pub mode: ParamMode,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallbackSig {
+    pub params: Vec<CallbackParamSig>,
+    pub return_type: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FuncParamSig {
+    Value {
+        mode: ParamMode,
+        name: String,
+        ty: Type,
+    },
+    Callback {
+        name: String,
+        sig: CallbackSig,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypedParam {
+pub struct CaptureSpec {
+    pub name: String,
+    pub ty: Option<Type>,
+    pub callback_sig: Option<CallbackSig>,
+    pub is_mut: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedCallbackParam {
     pub mode: ParamMode,
     pub name: String,
     pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedParam {
+    Value {
+        mode: ParamMode,
+        name: String,
+        ty: Type,
+    },
+    Callback {
+        name: String,
+        sig: CallbackSig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,9 +214,14 @@ pub enum TypedPattern {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypedCallArg {
-    pub mode: ParamMode,
-    pub expr: TypedExpr,
+pub enum TypedCallArg {
+    Value {
+        mode: ParamMode,
+        expr: TypedExpr,
+    },
+    Callback {
+        expr: TypedExpr,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -261,6 +312,27 @@ pub enum TypedExprKind {
         c_callee: String,
         args: Vec<TypedCallArg>,
     },
+    Callback {
+        params: Vec<TypedCallbackParam>,
+        return_type: Type,
+        captures: Vec<CaptureSpec>,
+        body: Vec<TypedStmt>,
+    },
+    CallbackParam {
+        name: String,
+        sig: CallbackSig,
+    },
+    CallbackCall {
+        callee: String,
+        args: Vec<TypedCallArg>,
+    },
+    ListWithPairMut {
+        list: Box<TypedExpr>,
+        i: Box<TypedExpr>,
+        j: Box<TypedExpr>,
+        elem_ty: Type,
+        callback: Box<TypedExpr>,
+    },
     Println {
         arg: Box<TypedExpr>,
     },
@@ -271,15 +343,26 @@ struct FuncSig {
     c_name: String,
     has_self: bool,
     self_mode: Option<ParamMode>,
-    params: Vec<(ParamMode, String, Type)>,
+    params: Vec<FuncParamSig>,
     return_type: Type,
 }
 
-#[derive(Clone, Copy)]
-struct VarInfo {
-    ty: Type,
-    mutable: bool,
-    is_mut_param: bool,
+#[derive(Clone)]
+enum BindingInfo {
+    Value {
+        ty: Type,
+        mutable: bool,
+        is_mut_param: bool,
+    },
+    Callback {
+        sig: CallbackSig,
+    },
+}
+
+struct CaptureFrame {
+    scope_boundary: usize,
+    vars: Vec<CaptureSpec>,
+    places: Vec<PlaceArg>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -295,6 +378,7 @@ struct PlacePath {
 }
 
 struct PlaceArg {
+    group: usize,
     is_mut: bool,
     place: Option<PlacePath>,
     span: Span,
@@ -344,6 +428,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                     &format!("duplicate field '{}' in struct '{}'", f.name, s.name),
                 ));
             }
+            reject_callback_type_ref(&f.ty)?;
         }
         struct_defs.insert(s.name.clone(), s.clone());
     }
@@ -378,6 +463,9 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                     &format!("duplicate variant '{}' in enum '{}'", v.name, e.name),
                 ));
             }
+            for f_ty in &v.fields {
+                reject_callback_type_ref(f_ty)?;
+            }
         }
         enum_defs.insert(e.name.clone(), e.clone());
     }
@@ -402,36 +490,42 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
     let mut impl_entries: HashMap<(ImplTargetKey, String), Vec<ImplEntry<'_>>> = HashMap::new();
     for imp in &program.impls {
         validate_generic_params(&imp.generic_params)?;
-        let target_key = if let Some(sd) = struct_defs.get(&imp.target.name) {
-            if imp.target.args.len() != sd.generic_params.len() {
+        let (target_name, target_args) = imp.target.as_named().ok_or_else(|| {
+            err(
+                imp.target.span,
+                "cannot implement methods for a callback type",
+            )
+        })?;
+        let target_key = if let Some(sd) = struct_defs.get(target_name) {
+            if target_args.len() != sd.generic_params.len() {
                 return Err(err(
                     imp.target.span,
                     &format!(
                         "struct '{}' expects {} type argument(s), found {}",
                         sd.name,
                         sd.generic_params.len(),
-                        imp.target.args.len()
+                        target_args.len()
                     ),
                 ));
             }
-            ImplTargetKey::Struct(imp.target.name.clone())
-        } else if let Some(ed) = enum_defs.get(&imp.target.name) {
-            if imp.target.args.len() != ed.generic_params.len() {
+            ImplTargetKey::Struct(target_name.to_string())
+        } else if let Some(ed) = enum_defs.get(target_name) {
+            if target_args.len() != ed.generic_params.len() {
                 return Err(err(
                     imp.target.span,
                     &format!(
                         "enum '{}' expects {} type argument(s), found {}",
                         ed.name,
                         ed.generic_params.len(),
-                        imp.target.args.len()
+                        target_args.len()
                     ),
                 ));
             }
-            ImplTargetKey::Enum(imp.target.name.clone())
+            ImplTargetKey::Enum(target_name.to_string())
         } else {
             return Err(err(
                 imp.target.span,
-                &format!("impl for unknown type '{}'", imp.target.name),
+                &format!("impl for unknown type '{}'", target_name),
             ));
         };
 
@@ -481,6 +575,23 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
             "'main' must return Void or Int, found {}",
             mono.format_type(main_sig.return_type)
         ));
+    }
+
+    // Eagerly typecheck all non-generic functions and concrete `impl` methods even if uncalled by `main`.
+    for f in &program.functions {
+        if f.generic_params.is_empty() && f.name != "main" {
+            mono.instantiate_function(&f.name, &[], f.span)?;
+        }
+    }
+    for imp in &program.impls {
+        if imp.generic_params.is_empty() {
+            let target_ty = mono.resolve_type_ref(&imp.target, &HashMap::new())?;
+            for m in &imp.methods {
+                if m.generic_params.is_empty() {
+                    mono.find_impl_method(target_ty, &m.name, &[], m.span)?;
+                }
+            }
+        }
     }
 
     // Instantiate `drop(mut self)` destructors for all monomorphized structs and enums.
@@ -584,8 +695,10 @@ fn builtin_enums() -> Vec<EnumDef> {
                 VariantDef {
                     name: "Some".to_string(),
                     fields: vec![TypeRef {
-                        name: "T".to_string(),
-                        args: vec![],
+                        kind: TypeRefKind::Named {
+                            name: "T".to_string(),
+                            args: vec![],
+                        },
                         span: sp,
                     }],
                     span: sp,
@@ -614,8 +727,10 @@ fn builtin_enums() -> Vec<EnumDef> {
                 VariantDef {
                     name: "Ok".to_string(),
                     fields: vec![TypeRef {
-                        name: "T".to_string(),
-                        args: vec![],
+                        kind: TypeRefKind::Named {
+                            name: "T".to_string(),
+                            args: vec![],
+                        },
                         span: sp,
                     }],
                     span: sp,
@@ -623,8 +738,10 @@ fn builtin_enums() -> Vec<EnumDef> {
                 VariantDef {
                     name: "Err".to_string(),
                     fields: vec![TypeRef {
-                        name: "E".to_string(),
-                        args: vec![],
+                        kind: TypeRefKind::Named {
+                            name: "E".to_string(),
+                            args: vec![],
+                        },
                         span: sp,
                     }],
                     span: sp,
@@ -741,49 +858,59 @@ impl<'a> MonoCtx<'a> {
         ty_ref: &TypeRef,
         type_env: &HashMap<String, Type>,
     ) -> Result<Type, String> {
-        if let Some(&bound) = type_env.get(&ty_ref.name) {
-            if !ty_ref.args.is_empty() {
+        let (name, args) = match &ty_ref.kind {
+            TypeRefKind::Named { name, args } => (name, args),
+            TypeRefKind::Callback { .. } => {
                 return Err(err(
                     ty_ref.span,
-                    &format!("generic type parameter '{}' cannot take type arguments", ty_ref.name),
+                    "callback types (`|...|`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
+                ));
+            }
+        };
+
+        if let Some(&bound) = type_env.get(name) {
+            if !args.is_empty() {
+                return Err(err(
+                    ty_ref.span,
+                    &format!("generic type parameter '{}' cannot take type arguments", name),
                 ));
             }
             return Ok(bound);
         }
 
-        match ty_ref.name.as_str() {
+        match name.as_str() {
             "Int" => {
-                if !ty_ref.args.is_empty() {
+                if !args.is_empty() {
                     return Err(err(ty_ref.span, "'Int' does not take type arguments"));
                 }
                 Ok(Type::Int)
             }
             "Float" => {
-                if !ty_ref.args.is_empty() {
+                if !args.is_empty() {
                     return Err(err(ty_ref.span, "'Float' does not take type arguments"));
                 }
                 Ok(Type::Float)
             }
             "Bool" => {
-                if !ty_ref.args.is_empty() {
+                if !args.is_empty() {
                     return Err(err(ty_ref.span, "'Bool' does not take type arguments"));
                 }
                 Ok(Type::Bool)
             }
             "String" => {
-                if !ty_ref.args.is_empty() {
+                if !args.is_empty() {
                     return Err(err(ty_ref.span, "'String' does not take type arguments"));
                 }
                 Ok(Type::String)
             }
             "List" => {
-                if ty_ref.args.len() != 1 {
+                if args.len() != 1 {
                     return Err(err(
                         ty_ref.span,
-                        &format!("'List' expects 1 type argument, found {}", ty_ref.args.len()),
+                        &format!("'List' expects 1 type argument, found {}", args.len()),
                     ));
                 }
-                let elem_ty = self.resolve_type_ref(&ty_ref.args[0], type_env)?;
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
                 let lid = self.instantiate_list(elem_ty);
                 Ok(Type::List(lid))
             }
@@ -792,16 +919,16 @@ impl<'a> MonoCtx<'a> {
                 "'Void' is not a value type; omit the return type for void functions",
             )),
             name if self.struct_defs.contains_key(name) => {
-                let mut resolved_args = Vec::with_capacity(ty_ref.args.len());
-                for a in &ty_ref.args {
+                let mut resolved_args = Vec::with_capacity(args.len());
+                for a in args {
                     resolved_args.push(self.resolve_type_ref(a, type_env)?);
                 }
                 let sid = self.instantiate_struct(name, &resolved_args, ty_ref.span)?;
                 Ok(Type::Struct(sid))
             }
             name if self.enum_defs.contains_key(name) => {
-                let mut resolved_args = Vec::with_capacity(ty_ref.args.len());
-                for a in &ty_ref.args {
+                let mut resolved_args = Vec::with_capacity(args.len());
+                for a in args {
                     resolved_args.push(self.resolve_type_ref(a, type_env)?);
                 }
                 let eid = self.instantiate_enum(name, &resolved_args, ty_ref.span)?;
@@ -1017,10 +1144,16 @@ impl<'a> MonoCtx<'a> {
             params: sig
                 .params
                 .iter()
-                .map(|(m, n, t)| TypedParam {
-                    mode: *m,
-                    name: n.clone(),
-                    ty: *t,
+                .map(|p| match p {
+                    FuncParamSig::Value { mode, name, ty } => TypedParam::Value {
+                        mode: *mode,
+                        name: name.clone(),
+                        ty: *ty,
+                    },
+                    FuncParamSig::Callback { name, sig } => TypedParam::Callback {
+                        name: name.clone(),
+                        sig: sig.clone(),
+                    },
                 })
                 .collect(),
             return_type: sig.return_type,
@@ -1088,8 +1221,14 @@ impl<'a> MonoCtx<'a> {
                 .map(|p| p.name.as_str())
                 .collect();
             let mut env = HashMap::new();
+            let target_args = entry
+                .impl_block
+                .target
+                .as_named()
+                .map(|(_, a)| a)
+                .unwrap_or(&[]);
             if self.match_target_type_args(
-                &entry.impl_block.target.args,
+                target_args,
                 &target_type_args,
                 &impl_param_names,
                 &mut env,
@@ -1151,10 +1290,16 @@ impl<'a> MonoCtx<'a> {
             params: sig
                 .params
                 .iter()
-                .map(|(m, n, t)| TypedParam {
-                    mode: *m,
-                    name: n.clone(),
-                    ty: *t,
+                .map(|p| match p {
+                    FuncParamSig::Value { mode, name, ty } => TypedParam::Value {
+                        mode: *mode,
+                        name: name.clone(),
+                        ty: *ty,
+                    },
+                    FuncParamSig::Callback { name, sig } => TypedParam::Callback {
+                        name: name.clone(),
+                        sig: sig.clone(),
+                    },
                 })
                 .collect(),
             return_type: sig.return_type,
@@ -1175,21 +1320,23 @@ impl<'a> MonoCtx<'a> {
             return false;
         }
         for (pat, &conc) in pattern_args.iter().zip(concrete_args.iter()) {
-            if impl_params.contains(pat.name.as_str()) && pat.args.is_empty() {
-                if let Some(&prev) = env.get(&pat.name) {
-                    if prev != conc {
-                        return false;
+            if let Some((pat_name, pat_args)) = pat.as_named() {
+                if impl_params.contains(pat_name) && pat_args.is_empty() {
+                    if let Some(&prev) = env.get(pat_name) {
+                        if prev != conc {
+                            return false;
+                        }
+                    } else {
+                        env.insert(pat_name.to_string(), conc);
                     }
-                } else {
-                    env.insert(pat.name.clone(), conc);
+                    continue;
                 }
-            } else {
-                let Ok(resolved) = self.resolve_type_ref(pat, env) else {
-                    return false;
-                };
-                if resolved != conc {
-                    return false;
-                }
+            }
+            let Ok(resolved) = self.resolve_type_ref(pat, env) else {
+                return false;
+            };
+            if resolved != conc {
+                return false;
             }
         }
         true
@@ -1227,7 +1374,11 @@ impl<'a> MonoCtx<'a> {
                 }
                 has_self = true;
                 self_mode = Some(p.mode);
-                params.push((p.mode, "self".to_string(), target_ty));
+                params.push(FuncParamSig::Value {
+                    mode: p.mode,
+                    name: "self".to_string(),
+                    ty: target_ty,
+                });
             } else {
                 let ty_ref = p.ty.as_ref().ok_or_else(|| {
                     err(
@@ -1235,8 +1386,46 @@ impl<'a> MonoCtx<'a> {
                         &format!("parameter '{}' requires a type annotation", p.name),
                     )
                 })?;
-                let ty = self.resolve_type_ref(ty_ref, type_env)?;
-                params.push((p.mode, p.name.clone(), ty));
+                match &ty_ref.kind {
+                    TypeRefKind::Callback {
+                        params: cb_params_spec,
+                        return_type: cb_ret_opt,
+                    } => {
+                        if p.mode != ParamMode::In {
+                            return Err(err(
+                                p.span,
+                                "callback parameters cannot use `mut` or `move`; mark parameter mutability inside `|...|` instead",
+                            ));
+                        }
+                        let mut cb_params = Vec::with_capacity(cb_params_spec.len());
+                        for cp in cb_params_spec {
+                            let cty = self.resolve_type_ref(&cp.ty, type_env)?;
+                            cb_params.push(CallbackParamSig {
+                                mode: cp.mode,
+                                ty: cty,
+                            });
+                        }
+                        let cb_ret = match cb_ret_opt {
+                            Some(r) => self.resolve_type_ref(r, type_env)?,
+                            None => Type::Void,
+                        };
+                        params.push(FuncParamSig::Callback {
+                            name: p.name.clone(),
+                            sig: CallbackSig {
+                                params: cb_params,
+                                return_type: cb_ret,
+                            },
+                        });
+                    }
+                    TypeRefKind::Named { .. } => {
+                        let ty = self.resolve_type_ref(ty_ref, type_env)?;
+                        params.push(FuncParamSig::Value {
+                            mode: p.mode,
+                            name: p.name.clone(),
+                            ty,
+                        });
+                    }
+                }
             }
         }
 
@@ -1376,34 +1565,37 @@ impl<'a> MonoCtx<'a> {
         inferred: &mut HashMap<String, Type>,
         outer_env: &HashMap<String, Type>,
     ) -> Result<(), String> {
-        if generic_names.contains(pattern.name.as_str()) && pattern.args.is_empty() {
-            if let Some(&existing) = inferred.get(&pattern.name) {
+        let Some((pat_name, pat_args)) = pattern.as_named() else {
+            return Ok(());
+        };
+        if generic_names.contains(pat_name) && pat_args.is_empty() {
+            if let Some(&existing) = inferred.get(pat_name) {
                 if existing != concrete {
                     return Err(err(
                         pattern.span,
                         &format!(
                             "conflicting inferred types for generic parameter '{}': {} vs {}",
-                            pattern.name,
+                            pat_name,
                             self.format_type(existing),
                             self.format_type(concrete)
                         ),
                     ));
                 }
             } else {
-                inferred.insert(pattern.name.clone(), concrete);
+                inferred.insert(pat_name.to_string(), concrete);
             }
             return Ok(());
         }
 
-        match (pattern.name.as_str(), concrete) {
+        match (pat_name, concrete) {
             ("Int", Type::Int)
             | ("Float", Type::Float)
             | ("Bool", Type::Bool)
             | ("String", Type::String) => Ok(()),
             ("List", Type::List(lid)) => {
-                if pattern.args.len() == 1 {
+                if pat_args.len() == 1 {
                     let elem_ty = self.mono_lists[lid.0].elem_ty;
-                    self.unify_type_ref(&pattern.args[0], elem_ty, generic_names, inferred, outer_env)?;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
                 }
                 Ok(())
             }
@@ -1413,8 +1605,8 @@ impl<'a> MonoCtx<'a> {
                     .iter()
                     .find_map(|((n, a), &id)| (id == sid).then(|| (n.clone(), a.clone())))
                     .expect("struct in cache");
-                if raw_name == name && pattern.args.len() == conc_args.len() {
-                    for (pa, &ca) in pattern.args.iter().zip(conc_args.iter()) {
+                if raw_name == name && pat_args.len() == conc_args.len() {
+                    for (pa, &ca) in pat_args.iter().zip(conc_args.iter()) {
                         self.unify_type_ref(pa, ca, generic_names, inferred, outer_env)?;
                     }
                 }
@@ -1426,8 +1618,8 @@ impl<'a> MonoCtx<'a> {
                     .iter()
                     .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
                     .expect("enum in cache");
-                if raw_name == name && pattern.args.len() == conc_args.len() {
-                    for (pa, &ca) in pattern.args.iter().zip(conc_args.iter()) {
+                if raw_name == name && pat_args.len() == conc_args.len() {
+                    for (pa, &ca) in pat_args.iter().zip(conc_args.iter()) {
                         self.unify_type_ref(pa, ca, generic_names, inferred, outer_env)?;
                     }
                 }
@@ -1445,8 +1637,10 @@ struct FuncChecker<'a, 'b> {
     mono: &'a mut MonoCtx<'b>,
     sig: &'a FuncSig,
     type_env: &'a HashMap<String, Type>,
-    scopes: Vec<HashMap<String, VarInfo>>,
+    scopes: Vec<HashMap<String, BindingInfo>>,
     loop_depth: usize,
+    return_types: Vec<Type>,
+    capture_frames: Vec<CaptureFrame>,
 }
 
 impl<'a, 'b> FuncChecker<'a, 'b> {
@@ -1457,16 +1651,23 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         type_env: &'a HashMap<String, Type>,
     ) -> Result<Vec<TypedStmt>, String> {
         let mut root_scope = HashMap::new();
-        for (mode, name, ty) in &sig.params {
-            let is_mut = *mode == ParamMode::Mut;
-            root_scope.insert(
-                name.clone(),
-                VarInfo {
-                    ty: *ty,
-                    mutable: is_mut,
-                    is_mut_param: is_mut,
-                },
-            );
+        for p in &sig.params {
+            match p {
+                FuncParamSig::Value { mode, name, ty } => {
+                    let is_mut = *mode == ParamMode::Mut;
+                    root_scope.insert(
+                        name.clone(),
+                        BindingInfo::Value {
+                            ty: *ty,
+                            mutable: is_mut,
+                            is_mut_param: is_mut,
+                        },
+                    );
+                }
+                FuncParamSig::Callback { name, sig } => {
+                    root_scope.insert(name.clone(), BindingInfo::Callback { sig: sig.clone() });
+                }
+            }
         }
 
         let mut checker = Self {
@@ -1475,6 +1676,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             type_env,
             scopes: vec![root_scope],
             loop_depth: 0,
+            return_types: vec![sig.return_type],
+            capture_frames: Vec::new(),
         };
 
         let (body, definitely_returns) = checker.check_block(&func.body, false)?;
@@ -1491,16 +1694,94 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         Ok(body)
     }
 
-    fn lookup_var(&self, name: &str) -> Option<VarInfo> {
-        for scope in self.scopes.iter().rev() {
+    fn lookup_binding(&self, name: &str) -> Option<(usize, &BindingInfo)> {
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
             if let Some(info) = scope.get(name) {
-                return Some(*info);
+                return Some((idx, info));
             }
         }
         None
     }
 
-    fn insert_var(&mut self, name: String, info: VarInfo) {
+    fn lookup_value_var(&self, name: &str, span: Span) -> Result<(usize, Type, bool, bool), String> {
+        let (idx, info) = self
+            .lookup_binding(name)
+            .ok_or_else(|| err(span, &format!("undefined variable '{name}'")))?;
+        match info {
+            BindingInfo::Value {
+                ty,
+                mutable,
+                is_mut_param,
+            } => Ok((idx, *ty, *mutable, *is_mut_param)),
+            BindingInfo::Callback { .. } => Err(err(
+                span,
+                &format!(
+                    "scoped callback parameter '{name}' cannot be used as a value; call it or pass it as a callback argument"
+                ),
+            )),
+        }
+    }
+
+    fn record_var_capture(&mut self, scope_idx: usize, spec: CaptureSpec) {
+        for frame in &mut self.capture_frames {
+            if scope_idx < frame.scope_boundary {
+                if let Some(existing) = frame.vars.iter_mut().find(|c| c.name == spec.name) {
+                    existing.is_mut |= spec.is_mut;
+                } else {
+                    frame.vars.push(spec.clone());
+                }
+            }
+        }
+    }
+
+    fn record_place_capture(
+        &mut self,
+        scope_idx: usize,
+        place: PlacePath,
+        is_mut: bool,
+        span: Span,
+        label: String,
+    ) {
+        for frame in &mut self.capture_frames {
+            if scope_idx < frame.scope_boundary {
+                frame.places.push(PlaceArg {
+                    group: 0,
+                    is_mut,
+                    place: Some(place.clone()),
+                    span,
+                    label: label.clone(),
+                });
+                if is_mut {
+                    if let Some(existing) = frame.vars.iter_mut().find(|c| c.name == place.root) {
+                        existing.is_mut = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_place_access(
+        &mut self,
+        place: &PlacePath,
+        is_mut: bool,
+        span: Span,
+        label: String,
+    ) -> Result<(), String> {
+        let (scope_idx, ty, _, _) = self.lookup_value_var(&place.root, span)?;
+        self.record_var_capture(
+            scope_idx,
+            CaptureSpec {
+                name: place.root.clone(),
+                ty: Some(ty),
+                callback_sig: None,
+                is_mut,
+            },
+        );
+        self.record_place_capture(scope_idx, place.clone(), is_mut, span, label);
+        Ok(())
+    }
+
+    fn insert_var(&mut self, name: String, info: BindingInfo) {
         self.scopes
             .last_mut()
             .expect("at least one scope")
@@ -1567,7 +1848,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 let var_ty = typed_val.ty;
                 self.insert_var(
                     name.clone(),
-                    VarInfo {
+                    BindingInfo::Value {
                         ty: var_ty,
                         mutable: *mutable,
                         is_mut_param: false,
@@ -1595,10 +1876,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         "invalid assignment target (expected variable or field path)",
                     )
                 })?;
-                let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                    err(*span, &format!("undefined variable '{}'", place.root))
-                })?;
-                if !root_info.mutable {
+                let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, *span)?;
+                if !root_mutable {
                     return Err(err(
                         *span,
                         &format!(
@@ -1607,6 +1886,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ),
                     ));
                 }
+                self.record_place_access(
+                    &place,
+                    true,
+                    target.span,
+                    format_place_or_expr(target),
+                )?;
 
                 let typed_target = self.check_expr(target, None)?;
                 let typed_val = self.check_expr(value, Some(typed_target.ty))?;
@@ -1660,38 +1945,44 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ))
             }
 
-            Stmt::Return { value, span } => match (self.sig.return_type, value) {
-                (Type::Void, None) => Ok((TypedStmt::Return { value: None }, true)),
-                (Type::Void, Some(_)) => {
-                    Err(err(*span, "cannot return a value from a Void function"))
-                }
-                (expected, None) => Err(err(
-                    *span,
-                    &format!(
-                        "expected return value of type {}",
-                        self.mono.format_type(expected)
-                    ),
-                )),
-                (expected, Some(expr)) => {
-                    let typed_val = self.check_expr(expr, Some(expected))?;
-                    if typed_val.ty != expected {
-                        return Err(err(
-                            *span,
-                            &format!(
-                                "return type mismatch: expected {}, found {}",
-                                self.mono.format_type(expected),
-                                self.mono.format_type(typed_val.ty)
-                            ),
-                        ));
+            Stmt::Return { value, span } => {
+                let current_return_type = *self
+                    .return_types
+                    .last()
+                    .unwrap_or(&self.sig.return_type);
+                match (current_return_type, value) {
+                    (Type::Void, None) => Ok((TypedStmt::Return { value: None }, true)),
+                    (Type::Void, Some(_)) => {
+                        Err(err(*span, "cannot return a value from a Void function"))
                     }
-                    Ok((
-                        TypedStmt::Return {
-                            value: Some(typed_val),
-                        },
-                        true,
-                    ))
+                    (expected, None) => Err(err(
+                        *span,
+                        &format!(
+                            "expected return value of type {}",
+                            self.mono.format_type(expected)
+                        ),
+                    )),
+                    (expected, Some(expr)) => {
+                        let typed_val = self.check_expr(expr, Some(expected))?;
+                        if typed_val.ty != expected {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "return type mismatch: expected {}, found {}",
+                                    self.mono.format_type(expected),
+                                    self.mono.format_type(typed_val.ty)
+                                ),
+                            ));
+                        }
+                        Ok((
+                            TypedStmt::Return {
+                                value: Some(typed_val),
+                            },
+                            true,
+                        ))
+                    }
                 }
-            },
+            }
 
             Stmt::If {
                 cond,
@@ -1775,10 +2066,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     let place = extract_place(iter).ok_or_else(|| {
                         err(*span, "`for mut` requires a mutable List place expression")
                     })?;
-                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                        err(*span, &format!("undefined variable '{}'", place.root))
-                    })?;
-                    if !root_info.mutable {
+                    let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, *span)?;
+                    if !root_mutable {
                         return Err(err(
                             *span,
                             &format!(
@@ -1787,13 +2076,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        iter.span,
+                        format_place_or_expr(iter),
+                    )?;
                 }
                 let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
 
                 self.scopes.push(HashMap::new());
                 self.insert_var(
                     var_name.clone(),
-                    VarInfo {
+                    BindingInfo::Value {
                         ty: elem_ty,
                         mutable: *mutable,
                         is_mut_param: *mutable,
@@ -2004,37 +2299,39 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
                 Ok(TypedPattern::Bool(*b))
             }
-            PatternKind::Binding(name) => {
+            PatternKind::Binding { mutable, name } => {
                 // Allow shorthand unit enum variants like `None` or `Active` when matching an enum.
-                if let Type::Enum(eid) = expected {
-                    if let Some((v_idx, v)) = self.mono.mono_enums[eid.0]
-                        .variants
-                        .iter()
-                        .enumerate()
-                        .find(|(_, v)| v.name == *name)
-                    {
-                        if !v.fields.is_empty() {
-                            return Err(err(
-                                pat.span,
-                                &format!(
-                                    "variant '{}' expects {} field pattern(s)",
-                                    v.name,
-                                    v.fields.len()
-                                ),
-                            ));
+                if !*mutable {
+                    if let Type::Enum(eid) = expected {
+                        if let Some((v_idx, v)) = self.mono.mono_enums[eid.0]
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .find(|(_, v)| v.name == *name)
+                        {
+                            if !v.fields.is_empty() {
+                                return Err(err(
+                                    pat.span,
+                                    &format!(
+                                        "variant '{}' expects {} field pattern(s)",
+                                        v.name,
+                                        v.fields.len()
+                                    ),
+                                ));
+                            }
+                            return Ok(TypedPattern::Variant {
+                                enum_id: eid,
+                                variant_idx: v_idx,
+                                bindings: Vec::new(),
+                            });
                         }
-                        return Ok(TypedPattern::Variant {
-                            enum_id: eid,
-                            variant_idx: v_idx,
-                            bindings: Vec::new(),
-                        });
                     }
                 }
                 self.insert_var(
                     name.clone(),
-                    VarInfo {
+                    BindingInfo::Value {
                         ty: expected,
-                        mutable: false,
+                        mutable: *mutable,
                         is_mut_param: false,
                     },
                 );
@@ -2134,6 +2431,15 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     }
 
     fn check_expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<TypedExpr, String> {
+        self.check_expr_inner(expr, expected, false)
+    }
+
+    fn check_expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: Option<Type>,
+        suppress_place_capture: bool,
+    ) -> Result<TypedExpr, String> {
         match &expr.kind {
             ExprKind::Int(n) => Ok(TypedExpr {
                 kind: TypedExprKind::Int(*n),
@@ -2210,7 +2516,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 })
             }
             ExprKind::Index { base, index } => {
-                let typed_base = self.check_expr(base, None)?;
+                let place_opt = extract_place(expr);
+                if !suppress_place_capture {
+                    if let Some(place) = &place_opt {
+                        self.record_place_access(
+                            place,
+                            false,
+                            expr.span,
+                            format_place_or_expr(expr),
+                        )?;
+                    }
+                }
+                let typed_base =
+                    self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
                 let Type::List(lid) = typed_base.ty else {
                     return Err(err(
                         expr.span,
@@ -2240,14 +2558,52 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 })
             }
             ExprKind::Var(name) => {
-                if let Some(info) = self.lookup_var(name) {
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::Var {
-                            name: name.clone(),
-                            is_mut_param: info.is_mut_param,
-                        },
-                        ty: info.ty,
-                    });
+                if let Some((scope_idx, info)) = self.lookup_binding(name) {
+                    let info = info.clone();
+                    match info {
+                        BindingInfo::Value {
+                            ty,
+                            is_mut_param,
+                            ..
+                        } => {
+                            self.record_var_capture(
+                                scope_idx,
+                                CaptureSpec {
+                                    name: name.clone(),
+                                    ty: Some(ty),
+                                    callback_sig: None,
+                                    is_mut: false,
+                                },
+                            );
+                            if !suppress_place_capture {
+                                self.record_place_capture(
+                                    scope_idx,
+                                    PlacePath {
+                                        root: name.clone(),
+                                        segments: Vec::new(),
+                                    },
+                                    false,
+                                    expr.span,
+                                    name.clone(),
+                                );
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::Var {
+                                    name: name.clone(),
+                                    is_mut_param,
+                                },
+                                ty,
+                            });
+                        }
+                        BindingInfo::Callback { .. } => {
+                            return Err(err(
+                                expr.span,
+                                &format!(
+                                    "scoped callback parameter '{name}' cannot escape; call it or pass it directly as a callback argument"
+                                ),
+                            ));
+                        }
+                    }
                 }
                 // Support shorthand unit variant `None` when expected type is `Option<T>`.
                 if name == "None" {
@@ -2283,7 +2639,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             ExprKind::FieldAccess { base, field } => {
                 // Check qualified unit enum variant: `Status.Active` or `Option.None`.
                 if let ExprKind::Var(name) = &base.kind {
-                    if self.lookup_var(name).is_none() && self.mono.enum_defs.contains_key(name) {
+                    if self.lookup_binding(name).is_none() && self.mono.enum_defs.contains_key(name)
+                    {
                         return self.check_enum_variant_expr(
                             name,
                             &[],
@@ -2295,7 +2652,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                 }
 
-                let typed_base = self.check_expr(base, None)?;
+                let place_opt = extract_place(expr);
+                if !suppress_place_capture {
+                    if let Some(place) = &place_opt {
+                        self.record_place_access(
+                            place,
+                            false,
+                            expr.span,
+                            format_place_or_expr(expr),
+                        )?;
+                    }
+                }
+                let typed_base =
+                    self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
                 let Type::Struct(sid) = typed_base.ty else {
                     return Err(err(
                         expr.span,
@@ -2503,6 +2872,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 expected,
                 expr.span,
             ),
+            ExprKind::Callback { .. } => Err(err(
+                expr.span,
+                "scoped callback literal (`|...| { ... }`) cannot escape; pass it directly as a callback argument",
+            )),
         }
     }
 
@@ -2782,6 +3155,43 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         expected: Option<Type>,
         span: Span,
     ) -> Result<TypedExpr, String> {
+        if let Some((scope_idx, BindingInfo::Callback { sig })) = self.lookup_binding(callee) {
+            let sig = sig.clone();
+            if !type_args.is_empty() {
+                return Err(err(
+                    span,
+                    "callback parameters do not take generic type arguments",
+                ));
+            }
+            self.record_var_capture(
+                scope_idx,
+                CaptureSpec {
+                    name: callee.to_string(),
+                    ty: None,
+                    callback_sig: Some(sig.clone()),
+                    is_mut: false,
+                },
+            );
+            let cb_params: Vec<FuncParamSig> = sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| FuncParamSig::Value {
+                    mode: p.mode,
+                    name: format!("arg{i}"),
+                    ty: p.ty,
+                })
+                .collect();
+            let typed_args = self.check_call_args(callee, &cb_params, args, None, span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::CallbackCall {
+                    callee: callee.to_string(),
+                    args: typed_args,
+                },
+                ty: sig.return_type,
+            });
+        }
+
         if callee == "println" {
             if !type_args.is_empty() {
                 return Err(err(span, "`println` does not take generic type arguments"));
@@ -2898,6 +3308,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             func.params.iter().filter(|p| !p.is_self).collect();
         for (arg, param) in call_args.iter().zip(non_self_params.iter()) {
             if let Some(p_ty) = &param.ty {
+                if matches!(p_ty.kind, TypeRefKind::Callback { .. }) {
+                    continue;
+                }
                 let hint = self.mono.resolve_type_ref(p_ty, &inferred).ok();
                 let typed = self.check_expr(&arg.expr, hint)?;
                 self.mono.unify_type_ref(
@@ -2939,7 +3352,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     ) -> Result<TypedExpr, String> {
         // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`, `List<T>.new`).
         if let ExprKind::Var(name) = &receiver.kind {
-            if self.lookup_var(name).is_none() {
+            if self.lookup_binding(name).is_none() {
                 if name == "List" {
                     if method != "new" || !method_type_args.is_empty() || !args.is_empty() {
                         return Err(err(
@@ -3119,10 +3532,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     let place = extract_place(receiver).ok_or_else(|| {
                         err(receiver.span, "`List.push` requires a mutable List binding")
                     })?;
-                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                        err(receiver.span, &format!("undefined variable '{}'", place.root))
-                    })?;
-                    if !root_info.mutable {
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
                         return Err(err(
                             receiver.span,
                             &format!(
@@ -3131,7 +3543,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
                     let self_place = PlaceArg {
+                        group: 0,
                         is_mut: true,
                         place: Some(place),
                         span: receiver.span,
@@ -3139,12 +3558,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     };
                     let mut typed_args = self.check_call_args(
                         &format!("{target_name}.push"),
-                        &[(ParamMode::Move, "item".to_string(), elem_ty)],
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::Move,
+                            name: "item".to_string(),
+                            ty: elem_ty,
+                        }],
                         args,
                         Some(self_place),
                         span,
                     )?;
-                    let item = typed_args.pop().unwrap().expr;
+                    let item = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListPush {
                             list: Box::new(typed_receiver),
@@ -3160,10 +3586,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     let place = extract_place(receiver).ok_or_else(|| {
                         err(receiver.span, "`List.pop` requires a mutable List binding")
                     })?;
-                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                        err(receiver.span, &format!("undefined variable '{}'", place.root))
-                    })?;
-                    if !root_info.mutable {
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
                         return Err(err(
                             receiver.span,
                             &format!(
@@ -3172,6 +3597,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListPop {
@@ -3185,10 +3616,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     let place = extract_place(receiver).ok_or_else(|| {
                         err(receiver.span, "`List.swap` requires a mutable List binding")
                     })?;
-                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                        err(receiver.span, &format!("undefined variable '{}'", place.root))
-                    })?;
-                    if !root_info.mutable {
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
                         return Err(err(
                             receiver.span,
                             &format!(
@@ -3197,7 +3627,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
                     let self_place = PlaceArg {
+                        group: 0,
                         is_mut: true,
                         place: Some(place),
                         span: receiver.span,
@@ -3206,20 +3643,123 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     let mut typed_args = self.check_call_args(
                         &format!("{target_name}.swap"),
                         &[
-                            (ParamMode::In, "i".to_string(), Type::Int),
-                            (ParamMode::In, "j".to_string(), Type::Int),
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "i".to_string(),
+                                ty: Type::Int,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "j".to_string(),
+                                ty: Type::Int,
+                            },
                         ],
                         args,
                         Some(self_place),
                         span,
                     )?;
-                    let j = typed_args.pop().unwrap().expr;
-                    let i = typed_args.pop().unwrap().expr;
+                    let j = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let i = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListSwap {
                             list: Box::new(typed_receiver),
                             i: Box::new(i),
                             j: Box::new(j),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "with_pair_mut" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(
+                            receiver.span,
+                            "`List.with_pair_mut` requires a mutable List binding",
+                        )
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `List.with_pair_mut` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![
+                            CallbackParamSig {
+                                mode: ParamMode::Mut,
+                                ty: elem_ty,
+                            },
+                            CallbackParamSig {
+                                mode: ParamMode::Mut,
+                                ty: elem_ty,
+                            },
+                        ],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with_pair_mut"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "i".to_string(),
+                                ty: Type::Int,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "j".to_string(),
+                                ty: Type::Int,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let j = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let i = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListWithPairMut {
+                            list: Box::new(typed_receiver),
+                            i: Box::new(i),
+                            j: Box::new(j),
+                            elem_ty,
+                            callback: Box::new(callback),
                         },
                         ty: Type::Void,
                     });
@@ -3284,10 +3824,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     ),
                 )
             })?;
-            let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                err(receiver.span, &format!("undefined variable '{}'", place.root))
-            })?;
-            if !root_info.mutable {
+            let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, receiver.span)?;
+            if !root_mutable {
                 return Err(err(
                     receiver.span,
                     &format!(
@@ -3296,9 +3834,16 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     ),
                 ));
             }
+            self.record_place_access(
+                place,
+                true,
+                receiver.span,
+                format_place_or_expr(receiver),
+            )?;
         }
 
         let self_place_arg = PlaceArg {
+            group: 0,
             is_mut: self_mode != ParamMode::In,
             place: recv_place,
             span: receiver.span,
@@ -3315,7 +3860,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         )?;
 
         let mut all_args = Vec::with_capacity(1 + typed_args.len());
-        all_args.push(TypedCallArg {
+        all_args.push(TypedCallArg::Value {
             mode: self_mode,
             expr: typed_receiver,
         });
@@ -3368,8 +3913,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
-        let mut target_args = Vec::with_capacity(imp.target.args.len());
-        for ta in &imp.target.args {
+        let Some((_, imp_target_args)) = imp.target.as_named() else {
+            return Ok(None);
+        };
+        let mut target_args = Vec::with_capacity(imp_target_args.len());
+        for ta in imp_target_args {
             let Ok(ty) = self.mono.resolve_type_ref(ta, &inferred) else {
                 return Ok(None);
             };
@@ -3498,7 +4046,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     fn check_call_args(
         &mut self,
         callee_label: &str,
-        expected_params: &[(ParamMode, String, Type)],
+        expected_params: &[FuncParamSig],
         args: &[ast::CallArg],
         receiver_place: Option<PlaceArg>,
         span: Span,
@@ -3515,134 +4063,327 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
 
         let mut place_args: Vec<PlaceArg> = Vec::with_capacity(args.len() + 1);
-        if let Some(recv) = receiver_place {
+        if let Some(mut recv) = receiver_place {
+            recv.group = 0;
             place_args.push(recv);
         }
 
         let mut typed_args = Vec::with_capacity(args.len());
-        for (arg, (param_mode, param_name, param_ty)) in args.iter().zip(expected_params.iter()) {
-            match param_mode {
-                ParamMode::In => {
+        for (arg_idx, (arg, param)) in args.iter().zip(expected_params.iter()).enumerate() {
+            let arg_group = arg_idx + 1;
+            match param {
+                FuncParamSig::Value {
+                    mode: param_mode,
+                    name: param_name,
+                    ty: param_ty,
+                } => match param_mode {
+                    ParamMode::In => {
+                        if arg.mode != ArgMode::In {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "parameter '{param_name}' of '{callee_label}' is `in`; remove `mut`/`move` at call site"
+                                ),
+                            ));
+                        }
+                        let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
+                        if typed_expr.ty != *param_ty {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
+                                    self.mono.format_type(*param_ty),
+                                    self.mono.format_type(typed_expr.ty)
+                                ),
+                            ));
+                        }
+                        place_args.push(PlaceArg {
+                            group: arg_group,
+                            is_mut: false,
+                            place: extract_place(&arg.expr),
+                            span: arg.span,
+                            label: format_place_or_expr(&arg.expr),
+                        });
+                        typed_args.push(TypedCallArg::Value {
+                            mode: ParamMode::In,
+                            expr: typed_expr,
+                        });
+                    }
+                    ParamMode::Mut => {
+                        if arg.mode != ArgMode::Mut {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "parameter '{param_name}' of '{callee_label}' is `mut`; pass it as `mut <place>`"
+                                ),
+                            ));
+                        }
+                        let place = extract_place(&arg.expr).ok_or_else(|| {
+                            err(
+                                arg.span,
+                                "`mut` argument must be a mutable variable or field path",
+                            )
+                        })?;
+                        let (_, _, root_mutable, _) =
+                            self.lookup_value_var(&place.root, arg.span)?;
+                        if !root_mutable {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "cannot pass immutable binding '{}' as `mut` (declare with `let mut`)",
+                                    place.root
+                                ),
+                            ));
+                        }
+                        self.record_place_access(
+                            &place,
+                            true,
+                            arg.span,
+                            format_place_or_expr(&arg.expr),
+                        )?;
+
+                        let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
+                        if typed_expr.ty != *param_ty {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
+                                    self.mono.format_type(*param_ty),
+                                    self.mono.format_type(typed_expr.ty)
+                                ),
+                            ));
+                        }
+
+                        place_args.push(PlaceArg {
+                            group: arg_group,
+                            is_mut: true,
+                            place: Some(place),
+                            span: arg.span,
+                            label: format_place_or_expr(&arg.expr),
+                        });
+                        typed_args.push(TypedCallArg::Value {
+                            mode: ParamMode::Mut,
+                            expr: typed_expr,
+                        });
+                    }
+                    ParamMode::Move => {
+                        if arg.mode == ArgMode::Mut {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "parameter '{param_name}' of '{callee_label}' is `move`, not `mut`"
+                                ),
+                            ));
+                        }
+                        let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
+                        if typed_expr.ty != *param_ty {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
+                                    self.mono.format_type(*param_ty),
+                                    self.mono.format_type(typed_expr.ty)
+                                ),
+                            ));
+                        }
+                        let place = extract_place(&arg.expr);
+                        if arg.mode == ArgMode::In && !typed_expr.ty.is_copy() && place.is_some() {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "parameter '{param_name}' of '{callee_label}' is `move`; pass it as `move <place>`"
+                                ),
+                            ));
+                        }
+                        if let Some(p) = &place {
+                            if !typed_expr.ty.is_copy() {
+                                self.record_place_access(
+                                    p,
+                                    true,
+                                    arg.span,
+                                    format_place_or_expr(&arg.expr),
+                                )?;
+                            }
+                        }
+                        place_args.push(PlaceArg {
+                            group: arg_group,
+                            is_mut: true,
+                            place,
+                            span: arg.span,
+                            label: format_place_or_expr(&arg.expr),
+                        });
+                        typed_args.push(TypedCallArg::Value {
+                            mode: ParamMode::Move,
+                            expr: typed_expr,
+                        });
+                    }
+                },
+                FuncParamSig::Callback {
+                    name: param_name,
+                    sig: expected_cb,
+                } => {
                     if arg.mode != ArgMode::In {
                         return Err(err(
                             arg.span,
                             &format!(
-                                "parameter '{param_name}' of '{callee_label}' is `in`; remove `mut`/`move` at call site"
+                                "callback parameter '{param_name}' of '{callee_label}' does not take `mut`/`move` at the call site"
                             ),
                         ));
                     }
-                    let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
-                    if typed_expr.ty != *param_ty {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                self.mono.format_type(*param_ty),
-                                self.mono.format_type(typed_expr.ty)
-                            ),
-                        ));
-                    }
-                    place_args.push(PlaceArg {
-                        is_mut: false,
-                        place: extract_place(&arg.expr),
-                        span: arg.span,
-                        label: format_place_or_expr(&arg.expr),
-                    });
-                    typed_args.push(TypedCallArg {
-                        mode: ParamMode::In,
-                        expr: typed_expr,
-                    });
-                }
-                ParamMode::Mut => {
-                    if arg.mode != ArgMode::Mut {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "parameter '{param_name}' of '{callee_label}' is `mut`; pass it as `mut <place>`"
-                            ),
-                        ));
-                    }
-                    let place = extract_place(&arg.expr).ok_or_else(|| {
-                        err(
-                            arg.span,
-                            "`mut` argument must be a mutable variable or field path",
-                        )
-                    })?;
-                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
-                        err(arg.span, &format!("undefined variable '{}'", place.root))
-                    })?;
-                    if !root_info.mutable {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "cannot pass immutable binding '{}' as `mut` (declare with `let mut`)",
-                                place.root
-                            ),
-                        ));
-                    }
+                    match &arg.expr.kind {
+                        ExprKind::Callback { params, body } => {
+                            if params.len() != expected_cb.params.len() {
+                                return Err(err(
+                                    arg.expr.span,
+                                    &format!(
+                                        "callback for '{param_name}' expects {} parameter(s), found {}",
+                                        expected_cb.params.len(),
+                                        params.len()
+                                    ),
+                                ));
+                            }
 
-                    let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
-                    if typed_expr.ty != *param_ty {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                self.mono.format_type(*param_ty),
-                                self.mono.format_type(typed_expr.ty)
-                            ),
-                        ));
-                    }
+                            let mut seen = HashSet::new();
+                            let mut typed_cb_params = Vec::with_capacity(params.len());
+                            let boundary = self.scopes.len();
+                            let mut cb_scope = HashMap::new();
 
-                    place_args.push(PlaceArg {
-                        is_mut: true,
-                        place: Some(place),
-                        span: arg.span,
-                        label: format_place_or_expr(&arg.expr),
-                    });
-                    typed_args.push(TypedCallArg {
-                        mode: ParamMode::Mut,
-                        expr: typed_expr,
-                    });
-                }
-                ParamMode::Move => {
-                    if arg.mode == ArgMode::Mut {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "parameter '{param_name}' of '{callee_label}' is `move`, not `mut`"
-                            ),
-                        ));
+                            for (p, ep) in params.iter().zip(expected_cb.params.iter()) {
+                                if p.mode != ep.mode {
+                                    let expected_str = match ep.mode {
+                                        ParamMode::In => "in",
+                                        ParamMode::Mut => "mut",
+                                        ParamMode::Move => "move",
+                                    };
+                                    let found_str = match p.mode {
+                                        ParamMode::In => "in",
+                                        ParamMode::Mut => "mut",
+                                        ParamMode::Move => "move",
+                                    };
+                                    return Err(err(
+                                        p.span,
+                                        &format!(
+                                            "callback parameter '{}' mode mismatch: expected `{expected_str} {}`, found `{found_str}`",
+                                            p.name,
+                                            self.mono.format_type(ep.ty)
+                                        ),
+                                    ));
+                                }
+                                if !seen.insert(p.name.as_str()) {
+                                    return Err(err(
+                                        p.span,
+                                        &format!("duplicate callback parameter '{}'", p.name),
+                                    ));
+                                }
+                                let is_mut = p.mode == ParamMode::Mut;
+                                cb_scope.insert(
+                                    p.name.clone(),
+                                    BindingInfo::Value {
+                                        ty: ep.ty,
+                                        mutable: is_mut,
+                                        is_mut_param: is_mut,
+                                    },
+                                );
+                                typed_cb_params.push(TypedCallbackParam {
+                                    mode: p.mode,
+                                    name: p.name.clone(),
+                                    ty: ep.ty,
+                                });
+                            }
+
+                            self.scopes.push(cb_scope);
+                            self.capture_frames.push(CaptureFrame {
+                                scope_boundary: boundary,
+                                vars: Vec::new(),
+                                places: Vec::new(),
+                            });
+                            self.return_types.push(expected_cb.return_type);
+                            let saved_loop = self.loop_depth;
+                            self.loop_depth = 0;
+
+                            let body_res = self.check_block(body, false);
+
+                            self.loop_depth = saved_loop;
+                            self.return_types.pop();
+                            let frame = self.capture_frames.pop().expect("capture frame");
+                            self.scopes.pop();
+
+                            let (typed_body, definitely_returns) = body_res?;
+                            if expected_cb.return_type != Type::Void && !definitely_returns {
+                                return Err(err(
+                                    arg.expr.span,
+                                    &format!(
+                                        "callback returns {} but not all control paths return a value",
+                                        self.mono.format_type(expected_cb.return_type)
+                                    ),
+                                ));
+                            }
+
+                            let mut cap_places = frame.places;
+                            for p in &mut cap_places {
+                                p.group = arg_group;
+                            }
+                            place_args.extend(cap_places);
+                            typed_args.push(TypedCallArg::Callback {
+                                expr: TypedExpr {
+                                    kind: TypedExprKind::Callback {
+                                        params: typed_cb_params,
+                                        return_type: expected_cb.return_type,
+                                        captures: frame.vars,
+                                        body: typed_body,
+                                    },
+                                    ty: Type::Void,
+                                },
+                            });
+                        }
+                        ExprKind::Var(cb_name) => {
+                            let (scope_idx, found_sig) = match self.lookup_binding(cb_name) {
+                                Some((idx, BindingInfo::Callback { sig })) => (idx, sig.clone()),
+                                _ => {
+                                    return Err(err(
+                                        arg.span,
+                                        &format!(
+                                            "argument for callback parameter '{param_name}' of '{callee_label}' must be a scoped callback literal (`|...| {{ ... }}`) or callback parameter"
+                                        ),
+                                    ));
+                                }
+                            };
+                            if found_sig != *expected_cb {
+                                return Err(err(
+                                    arg.span,
+                                    &format!(
+                                        "callback signature mismatch when forwarding '{cb_name}' to '{param_name}'"
+                                    ),
+                                ));
+                            }
+                            self.record_var_capture(
+                                scope_idx,
+                                CaptureSpec {
+                                    name: cb_name.clone(),
+                                    ty: None,
+                                    callback_sig: Some(found_sig.clone()),
+                                    is_mut: false,
+                                },
+                            );
+                            typed_args.push(TypedCallArg::Callback {
+                                expr: TypedExpr {
+                                    kind: TypedExprKind::CallbackParam {
+                                        name: cb_name.clone(),
+                                        sig: found_sig,
+                                    },
+                                    ty: Type::Void,
+                                },
+                            });
+                        }
+                        _ => {
+                            return Err(err(
+                                arg.span,
+                                &format!(
+                                    "argument for callback parameter '{param_name}' of '{callee_label}' must be a scoped callback literal (`|...| {{ ... }}`) or callback parameter"
+                                ),
+                            ));
+                        }
                     }
-                    let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
-                    if typed_expr.ty != *param_ty {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                self.mono.format_type(*param_ty),
-                                self.mono.format_type(typed_expr.ty)
-                            ),
-                        ));
-                    }
-                    let place = extract_place(&arg.expr);
-                    if arg.mode == ArgMode::In && !typed_expr.ty.is_copy() && place.is_some() {
-                        return Err(err(
-                            arg.span,
-                            &format!(
-                                "parameter '{param_name}' of '{callee_label}' is `move`; pass it as `move <place>`"
-                            ),
-                        ));
-                    }
-                    place_args.push(PlaceArg {
-                        is_mut: true,
-                        place,
-                        span: arg.span,
-                        label: format_place_or_expr(&arg.expr),
-                    });
-                    typed_args.push(TypedCallArg {
-                        mode: ParamMode::Move,
-                        expr: typed_expr,
-                    });
                 }
             }
         }
@@ -3716,6 +4457,21 @@ fn places_overlap(a: &PlacePath, b: &PlacePath) -> bool {
     true
 }
 
+fn reject_callback_type_ref(ty_ref: &TypeRef) -> Result<(), String> {
+    match &ty_ref.kind {
+        TypeRefKind::Callback { .. } => Err(err(
+            ty_ref.span,
+            "callback types (`|...|`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
+        )),
+        TypeRefKind::Named { args, .. } => {
+            for a in args {
+                reject_callback_type_ref(a)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 fn check_place_aliasing(args: &[PlaceArg]) -> Result<(), String> {
     if !args.iter().any(|a| a.is_mut) {
         return Ok(());
@@ -3726,6 +4482,9 @@ fn check_place_aliasing(args: &[PlaceArg]) -> Result<(), String> {
             continue;
         };
         for j in (i + 1)..args.len() {
+            if args[i].group == args[j].group {
+                continue;
+            }
             if !args[i].is_mut && !args[j].is_mut {
                 continue;
             }
@@ -3919,5 +4678,92 @@ mod tests {
             }
         "#;
         assert!(check_src(ok).is_ok());
+    }
+
+    #[test]
+    fn rejects_escaping_callback_types_and_literals() {
+        let let_cb = r#"
+            fun main() {
+                let f = |x| { println(x); };
+            }
+        "#;
+        assert!(check_src(let_cb).is_err());
+
+        let struct_cb = r#"
+            struct Bad { cb: |Int|, }
+            fun main() {}
+        "#;
+        assert!(check_src(struct_cb).is_err());
+
+        let list_cb = r#"
+            fun main() {
+                let xs = List<|Int|>.new();
+            }
+        "#;
+        assert!(check_src(list_cb).is_err());
+
+        let return_cb_ty = r#"
+            fun bad() |Int| {}
+            fun main() {}
+        "#;
+        assert!(check_src(return_cb_ty).is_err());
+
+        let return_cb_param = r#"
+            fun bad(cb: |Int|) Int {
+                let x = cb;
+                return 0;
+            }
+            fun main() {}
+        "#;
+        assert!(check_src(return_cb_param).is_err());
+    }
+
+    #[test]
+    fn checks_callback_captures_aliasing_and_field_disjointness() {
+        let bad_with_pair = r#"
+            fun main() {
+                let mut xs = [1, 2, 3];
+                xs.with_pair_mut(0, 1, |mut a, mut b| {
+                    xs.push(4);
+                });
+            }
+        "#;
+        let err1 = check_src(bad_with_pair).unwrap_err();
+        assert!(err1.contains("aliasing violation"));
+
+        let bad_sibling_mut = r#"
+            fun apply(mut x: Int, cb: |mut Int|) { cb(mut x); }
+            fun main() {
+                let mut v = 5;
+                apply(mut v, |mut a| {
+                    v += 1;
+                    a += 1;
+                });
+            }
+        "#;
+        let err2 = check_src(bad_sibling_mut).unwrap_err();
+        assert!(err2.contains("aliasing violation"));
+
+        let bad_two_cbs = r#"
+            fun both(a: ||, b: ||) { a(); b(); }
+            fun main() {
+                let mut v = 0;
+                both(|| { v += 1; }, || { println(v); });
+            }
+        "#;
+        let err3 = check_src(bad_two_cbs).unwrap_err();
+        assert!(err3.contains("aliasing violation"));
+
+        let ok_disjoint_fields = r#"
+            struct Pair { x: Int, y: Int, }
+            fun apply(mut a: Int, cb: |mut Int|) { cb(mut a); }
+            fun main() {
+                let mut p = Pair { x: 10, y: 20 };
+                apply(mut p.x, |mut a| {
+                    a += p.y;
+                });
+            }
+        "#;
+        assert!(check_src(ok_disjoint_fields).is_ok());
     }
 }
