@@ -1,6 +1,6 @@
 use crate::{
     ast::{
-        AssignOp, BinaryOp, Block, CallArg, EnumDef, Expr, ExprKind, FieldDef, Function,
+        ArgMode, AssignOp, BinaryOp, Block, CallArg, EnumDef, Expr, ExprKind, FieldDef, Function,
         GenericParam, ImplBlock, MatchArm, Param, ParamMode, Pattern, PatternKind, Program, Span,
         Stmt, StructDef, StructFieldInit, TypeRef, UnaryOp, VariantDef,
     },
@@ -289,6 +289,10 @@ impl Parser {
             TokenKind::Mut => {
                 self.advance();
                 ParamMode::Mut
+            }
+            TokenKind::Move => {
+                self.advance();
+                ParamMode::Move
             }
             _ => ParamMode::In,
         };
@@ -868,6 +872,17 @@ impl Parser {
     }
 
     fn parse_unary(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        if self.peek().kind == TokenKind::Move {
+            let span = self.span();
+            self.advance();
+            let expr = self.parse_postfix(allow_struct_lit)?;
+            return Ok(Expr {
+                kind: ExprKind::Move {
+                    expr: Box::new(expr),
+                },
+                span,
+            });
+        }
         if matches!(self.peek().kind, TokenKind::Minus | TokenKind::Bang) {
             let span = self.span();
             let op = match self.advance().kind {
@@ -1064,15 +1079,20 @@ impl Parser {
         if self.peek().kind != TokenKind::RParen {
             loop {
                 let arg_span = self.span();
-                let is_mut = if self.peek().kind == TokenKind::Mut {
-                    self.advance();
-                    true
-                } else {
-                    false
+                let mode = match self.peek().kind {
+                    TokenKind::Mut => {
+                        self.advance();
+                        ArgMode::Mut
+                    }
+                    TokenKind::Move => {
+                        self.advance();
+                        ArgMode::Move
+                    }
+                    _ => ArgMode::In,
                 };
                 let expr = self.parse_expr()?;
                 args.push(CallArg {
-                    is_mut,
+                    mode,
                     expr,
                     span: arg_span,
                 });
