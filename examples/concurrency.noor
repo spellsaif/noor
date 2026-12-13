@@ -5,49 +5,49 @@ fun main() {
 
     let h1 = total_hits.clone();
     let s1 = status_lock.clone();
-    let worker_a = spawn_thread(|| {
-        let mut i = 0;
+    let worker_a = spawn_thread(fun() {
+        mut i = 0;
         while i < 100 {
-            h1.with(|m| { m.lock(|mut n| { n += 1; }); });
+            h1.with(fun(m) { m.lock(fun(mut n) { n += 1; }); });
             i += 1;
         }
-        s1.with(|r| { r.write(|mut v| { v += 5; }); });
+        s1.with(fun(r) { r.write(fun(mut v) { v += 5; }); });
         return 1;
     });
 
     let h2 = total_hits.clone();
-    let worker_b = spawn_thread(|| {
-        let mut i = 0;
+    let worker_b = spawn_thread(fun() {
+        mut i = 0;
         while i < 100 {
-            h2.with(|m| { m.lock(|mut n| { n += 1; }); });
+            h2.with(fun(m) { m.lock(fun(mut n) { n += 1; }); });
             i += 1;
         }
         return 2;
     });
 
     println(worker_a.join() + worker_b.join());
-    total_hits.with(|m| { println(m.get()); });
-    status_lock.with(|r| { r.read(|v| { println(v); }); });
+    total_hits.with(fun(m) { println(m.get()); });
+    status_lock.with(fun(r) { r.read(fun(v) { println(v); }); });
 
     // 2. Bounded typed Channel transferring owned heap Strings with zero copies.
     let jobs = Channel<String>.bounded(4);
     let tx = jobs.sender();
     let rx = jobs.receiver();
 
-    let producer = spawn_thread(|| {
+    let producer = spawn_thread(fun() {
         tx.send("job-alpha-zero-copy-thread-transfer".clone());
         tx.send("job-beta-zero-copy-thread-transfer".clone());
     });
 
-    let mut processed = 0;
-    let mut open = true;
+    mut processed = 0;
+    mut open = true;
     while open {
         match rx.recv() {
-            Some(job) => {
+            case Some(job) {
                 println(job);
                 processed += 1;
-            },
-            None => { open = false; },
+            }
+            case None { open = false; }
         }
     }
     producer.join();

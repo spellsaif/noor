@@ -12,12 +12,12 @@ fun fib(n: Int) Int {
 }
 
 fun main() {
-    let mut score = 10 + 2 * 3;
+    mut score = 10 + 2 * 3;
     let total = sum(4, mut score);
     println(total);
     println(score == 20);
 
-    let mut i = 0;
+    mut i = 0;
     while i < 7 {
         println(fib(i));
         i += 1;

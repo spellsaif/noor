@@ -1,10 +1,10 @@
-fun apply_twice(mut x: Int, cb: |mut Int|) {
+fun apply_twice(mut x: Int, cb: fun(mut Int)) {
     cb(mut x);
     cb(mut x);
 }
 
-fun transform_sum(in xs: List<Int>, cb: |Int| Int) Int {
-    let mut total = 0;
+fun transform_sum(in xs: List<Int>, cb: fun(Int) Int) Int {
+    mut total = 0;
     for item in xs {
         total += cb(item);
     }
@@ -12,24 +12,24 @@ fun transform_sum(in xs: List<Int>, cb: |Int| Int) Int {
 }
 
 fun main() {
-    let mut score = 5;
+    mut score = 5;
     let step = 3;
-    apply_twice(mut score, |mut v| {
+    apply_twice(mut score, fun(mut v) {
         v += step;
     });
     println(score);
 
     let nums = [1, 2, 3, 4];
-    let mut calls = 0;
-    let weighted = transform_sum(nums, |n| {
+    mut calls = 0;
+    let weighted = transform_sum(nums, fun(n) {
         calls += 1;
         return n * step;
     });
     println(weighted);
     println(calls);
 
-    let mut pairs = ["first", "middle", "last"];
-    pairs.with_pair_mut(0, 2, |mut a, mut b| {
+    mut pairs = ["first", "middle", "last"];
+    pairs.with_pair_mut(0, 2, fun(mut a, mut b) {
         let saved = a.clone();
         a = b.clone();
         b = move saved;

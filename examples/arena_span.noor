@@ -12,15 +12,15 @@ fun push_token(arena: Arena, in text: String, start: Int, len: Int, kind: Int, m
 
 fun main() {
     let raw = "let answer = 42;";
-    let mut out_words = List<String>.new();
+    mut out_words = List<String>.new();
 
-    with Arena.new() |scratch| {
-        let mut tokens = List<ArenaRef<TokenSpan>>.new();
+    with scratch = Arena.new() {
+        mut tokens = List<ArenaRef<TokenSpan>>.new();
         push_token(scratch, raw, 0, 3, 1, mut tokens);
         push_token(scratch, raw, 4, 6, 2, mut tokens);
         push_token(scratch, raw, 13, 2, 3, mut tokens);
 
-        scratch.with_mut(tokens[2], |mut t| {
+        scratch.with_mut(tokens[2], fun(mut t) {
             t.kind = 99;
         });
 

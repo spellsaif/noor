@@ -20,7 +20,7 @@ fun main() {
     let observer = config.downgrade();
 
     // Immutable Shared<T>: zero-clone borrow via scoped callback.
-    mirror.with(|s| {
+    mirror.with(fun(s) {
         println(s.app_name);
         println(s.max_conns);
     });
@@ -29,16 +29,16 @@ fun main() {
 
     // Weak.upgrade() succeeds while at least one Shared strong handle exists.
     match observer.upgrade() {
-        Some(upgraded) => {
+        case Some(upgraded) {
             println(upgraded.strong_count());
-        },
-        None => println(-1),
+        }
+        case None { println(-1); }
     }
 
     // Weak.upgrade() safely returns None once all strong Shared handles have dropped.
     let stale = make_dropped_weak();
     match stale.upgrade() {
-        Some(_) => println(1),
-        None => println(0),
+        case Some(_) { println(1); }
+        case None { println(0); }
     }
 }

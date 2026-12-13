@@ -1,26 +1,26 @@
 fun main() {
-    let mut counts: Map<String, Int> = Map.new();
+    mut counts: Map<String, Int> = Map.new();
     let words = ["apple", "banana", "apple", "cherry", "banana", "apple"];
 
     for w in words {
-        counts.upsert(w.clone(), 1, |mut c| {
+        counts.upsert(w.clone(), 1, fun(mut c) {
             c += 1;
         });
     }
 
-    counts.with("apple", |c| {
+    counts.with("apple", fun(c) {
         println(c);
     });
-    counts.with_mut("banana", |mut c| {
+    counts.with_mut("banana", fun(mut c) {
         c += 10;
     });
-    counts.with("banana", |c| {
+    counts.with("banana", fun(c) {
         println(c);
     });
 
     match counts.remove("cherry") {
-        Some(n) => println(n),
-        None => println(-1),
+        case Some(n) { println(n); }
+        case None { println(-1); }
     }
 
     println(counts.contains("cherry"));

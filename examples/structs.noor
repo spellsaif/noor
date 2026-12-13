@@ -32,7 +32,7 @@ fun upgrade(mut age: Int, mut level: Int) {
 }
 
 fun main() {
-    let mut user = User {
+    mut user = User {
         profile: Profile.new(20, 9.5),
         settings: Settings { level: 1 },
     };

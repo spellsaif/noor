@@ -32,7 +32,7 @@ fun conditional_move(cond: Bool) {
 }
 
 fun partial_move_demo() {
-    let mut p = Pair<Tracker, Tracker> {
+    mut p = Pair<Tracker, Tracker> {
         first: Tracker.new(30),
         second: Tracker.new(40),
     };

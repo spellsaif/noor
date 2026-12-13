@@ -21,9 +21,9 @@ impl<A, B> Pair<A, B> {
 
 fun area(s: Shape) Float {
     match s {
-        Shape.Circle(r) => return 3.14 * r * r,
-        Shape.Rect(w, h) => return w * h,
-        Shape.Point => return 0.0,
+        case Shape.Circle(r) { return 3.14 * r * r; }
+        case Shape.Rect(w, h) { return w * h; }
+        case Shape.Point { return 0.0; }
     }
 }
 
@@ -51,12 +51,12 @@ fun main() {
     println(area(Shape.Point));
 
     match safe_div(42, 2) {
-        Ok(val) => println(val),
-        Err(code) => println(code),
+        case Ok(val) { println(val); }
+        case Err(code) { println(code); }
     }
 
     match find_positive(-5) {
-        Some(v) => println(v),
-        None => println(0),
+        case Some(v) { println(v); }
+        case None { println(0); }
     }
 }

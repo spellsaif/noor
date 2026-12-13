@@ -10,7 +10,7 @@ fun main() {
     println(short_str == "noor sso");
 
     // 2. Monomorphized List<Int> + `for mut` counted-loop lowering
-    let mut nums = [10, 20, 30];
+    mut nums = [10, 20, 30];
     nums.push(40);
     nums.swap(0, 3);
     for mut n in nums {
@@ -21,7 +21,7 @@ fun main() {
     }
 
     // 3. Owned List<String> with `move`, `.pop()`, and `.clone()`
-    let mut words = List<String>.new();
+    mut words = List<String>.new();
     let w1 = "alpha";
     let w2 = "a heap allocated string that exceeds twenty-three bytes";
     words.push(move w1);
@@ -31,8 +31,8 @@ fun main() {
     println(words.len());
 
     match words.pop() {
-        Some(top) => println(top),
-        None => println("empty"),
+        case Some(top) { println(top); }
+        case None { println("empty"); }
     }
     println(words[0]);
 }

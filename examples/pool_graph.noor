@@ -4,7 +4,7 @@ struct Node {
 }
 
 fun main() {
-    let mut graph: Pool<Node> = Pool.new();
+    mut graph: Pool<Node> = Pool.new();
     let a = graph.insert(Node { value: 10, next: None });
     let b = graph.insert(Node { value: 20, next: Some(a) });
     let c = graph.insert(Node { value: 30, next: Some(b) });
@@ -15,23 +15,23 @@ fun main() {
     }
 
     // Mutate two disjoint nodes simultaneously via handles.
-    graph.with_pair_mut(a, c, |mut na, mut nc| {
+    graph.with_pair_mut(a, c, fun(mut na, mut nc) {
         na.value += 5;
         nc.value += na.value;
     });
 
-    graph.with(c, |nc| {
+    graph.with(c, fun(nc) {
         println(nc.value);
         match nc.next {
-            Some(h) => println(graph.contains(h)),
-            None => println(false),
+            case Some(h) { println(graph.contains(h)); }
+            case None { println(false); }
         }
     });
 
     // O(1) swap-remove frees `b` and invalidates its handle generation.
     match graph.remove(b) {
-        Some(removed) => println(removed.value),
-        None => println(-1),
+        case Some(removed) { println(removed.value); }
+        case None { println(-1); }
     }
     println(graph.contains(b));
     println(graph.len());
