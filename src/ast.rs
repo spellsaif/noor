@@ -64,10 +64,37 @@ pub enum ParamMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TypeRef {
-    pub name: String,
-    pub args: Vec<TypeRef>,
+pub struct CallbackParamSpec {
+    pub mode: ParamMode,
+    pub ty: TypeRef,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeRef {
+    pub kind: TypeRefKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeRefKind {
+    Named {
+        name: String,
+        args: Vec<TypeRef>,
+    },
+    Callback {
+        params: Vec<CallbackParamSpec>,
+        return_type: Option<Box<TypeRef>>,
+    },
+}
+
+impl TypeRef {
+    pub fn as_named(&self) -> Option<(&str, &[TypeRef])> {
+        match &self.kind {
+            TypeRefKind::Named { name, args } => Some((name.as_str(), args.as_slice())),
+            TypeRefKind::Callback { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,6 +175,16 @@ pub enum Stmt {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    ModAssign,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
@@ -164,7 +201,10 @@ pub struct Pattern {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PatternKind {
     Wildcard,
-    Binding(String),
+    Binding {
+        mutable: bool,
+        name: String,
+    },
     Int(i64),
     Bool(bool),
     Variant {
@@ -173,16 +213,6 @@ pub enum PatternKind {
         variant: String,
         bindings: Vec<Pattern>,
     },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AssignOp {
-    Assign,
-    AddAssign,
-    SubAssign,
-    MulAssign,
-    DivAssign,
-    ModAssign,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +233,13 @@ pub struct CallArg {
 pub struct StructFieldInit {
     pub name: String,
     pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallbackParam {
+    pub mode: ParamMode,
+    pub name: String,
     pub span: Span,
 }
 
@@ -258,6 +295,10 @@ pub enum ExprKind {
         method: String,
         type_args: Vec<TypeRef>,
         args: Vec<CallArg>,
+    },
+    Callback {
+        params: Vec<CallbackParam>,
+        body: Block,
     },
 }
 

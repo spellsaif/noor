@@ -47,6 +47,7 @@ pub enum TokenKind {
     GreaterEqual,
     AndAnd,
     OrOr,
+    Pipe,
 
     LParen,
     RParen,
@@ -231,9 +232,7 @@ impl Lexer {
                     if self.match_char('|') {
                         TokenKind::OrOr
                     } else {
-                        return Err(format!(
-                            "line {start_line}, col {start_col}: unexpected character '|' (did you mean '||'?)"
-                        ));
+                        TokenKind::Pipe
                     }
                 }
 

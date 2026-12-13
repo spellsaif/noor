@@ -1,8 +1,9 @@
 use crate::{
     ast::{
-        ArgMode, AssignOp, BinaryOp, Block, CallArg, EnumDef, Expr, ExprKind, FieldDef, Function,
-        GenericParam, ImplBlock, MatchArm, Param, ParamMode, Pattern, PatternKind, Program, Span,
-        Stmt, StructDef, StructFieldInit, TypeRef, UnaryOp, VariantDef,
+        ArgMode, AssignOp, BinaryOp, Block, CallArg, CallbackParam, CallbackParamSpec, EnumDef,
+        Expr, ExprKind, FieldDef, Function, GenericParam, ImplBlock, MatchArm, Param, ParamMode,
+        Pattern, PatternKind, Program, Span, Stmt, StructDef, StructFieldInit, TypeRef,
+        TypeRefKind, UnaryOp, VariantDef,
     },
     lexer::{Token, TokenKind},
 };
@@ -321,6 +322,61 @@ impl Parser {
     }
 
     fn parse_type_ref(&mut self) -> Result<TypeRef, String> {
+        let span = self.span();
+        if matches!(self.peek().kind, TokenKind::Pipe | TokenKind::OrOr) {
+            let mut params = Vec::new();
+            if self.peek().kind == TokenKind::OrOr {
+                self.advance();
+            } else {
+                self.advance(); // '|'
+                while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
+                    let p_span = self.span();
+                    let mode = match self.peek().kind {
+                        TokenKind::In => {
+                            self.advance();
+                            ParamMode::In
+                        }
+                        TokenKind::Mut => {
+                            self.advance();
+                            ParamMode::Mut
+                        }
+                        TokenKind::Move => {
+                            self.advance();
+                            ParamMode::Move
+                        }
+                        _ => ParamMode::In,
+                    };
+                    let ty = self.parse_type_ref()?;
+                    params.push(CallbackParamSpec {
+                        mode,
+                        ty,
+                        span: p_span,
+                    });
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::Pipe, "'|'")?;
+            }
+            let return_type = if matches!(
+                self.peek().kind,
+                TokenKind::Ident(_) | TokenKind::Pipe | TokenKind::OrOr
+            ) {
+                Some(Box::new(self.parse_type_ref()?))
+            } else {
+                None
+            };
+            return Ok(TypeRef {
+                kind: TypeRefKind::Callback {
+                    params,
+                    return_type,
+                },
+                span,
+            });
+        }
+
         let (name, span) = self.expect_ident("type name")?;
         let mut args = Vec::new();
         if self.peek().kind == TokenKind::Less {
@@ -335,7 +391,10 @@ impl Parser {
             }
             self.expect(&TokenKind::Greater, "'>'")?;
         }
-        Ok(TypeRef { name, args, span })
+        Ok(TypeRef {
+            kind: TypeRefKind::Named { name, args },
+            span,
+        })
     }
 
     fn try_parse_type_args(&mut self) -> Option<Vec<TypeRef>> {
@@ -670,6 +729,17 @@ impl Parser {
                     )),
                 }
             }
+            TokenKind::Mut => {
+                self.advance();
+                let (name, _) = self.expect_ident("variable name after 'mut' in pattern")?;
+                Ok(Pattern {
+                    kind: PatternKind::Binding {
+                        mutable: true,
+                        name,
+                    },
+                    span,
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 if name == "_" {
@@ -711,7 +781,10 @@ impl Parser {
                     })
                 } else {
                     Ok(Pattern {
-                        kind: PatternKind::Binding(name),
+                        kind: PatternKind::Binding {
+                            mutable: false,
+                            name,
+                        },
                         span,
                     })
                 }
@@ -1068,6 +1141,52 @@ impl Parser {
                     Vec::new(),
                 ))
             }
+            TokenKind::Pipe | TokenKind::OrOr => {
+                let mut params = Vec::new();
+                if self.peek().kind == TokenKind::OrOr {
+                    self.advance();
+                } else {
+                    self.advance(); // '|'
+                    while !matches!(self.peek().kind, TokenKind::Pipe | TokenKind::Eof) {
+                        let p_span = self.span();
+                        let mode = match self.peek().kind {
+                            TokenKind::In => {
+                                self.advance();
+                                ParamMode::In
+                            }
+                            TokenKind::Mut => {
+                                self.advance();
+                                ParamMode::Mut
+                            }
+                            TokenKind::Move => {
+                                self.advance();
+                                ParamMode::Move
+                            }
+                            _ => ParamMode::In,
+                        };
+                        let (p_name, _) = self.expect_ident("callback parameter name")?;
+                        params.push(CallbackParam {
+                            mode,
+                            name: p_name,
+                            span: p_span,
+                        });
+                        if self.peek().kind == TokenKind::Comma {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::Pipe, "'|'")?;
+                }
+                let body = self.parse_block()?;
+                Ok((
+                    Expr {
+                        kind: ExprKind::Callback { params, body },
+                        span,
+                    },
+                    Vec::new(),
+                ))
+            }
             TokenKind::SelfKw => {
                 self.advance();
                 Ok((
@@ -1235,7 +1354,7 @@ mod tests {
         assert_eq!(f.params.len(), 2);
         assert_eq!(f.params[0].mode, ParamMode::In);
         assert_eq!(f.params[1].mode, ParamMode::Mut);
-        assert_eq!(f.return_type.as_ref().unwrap().name, "Int");
+        assert_eq!(f.return_type.as_ref().unwrap().as_named().unwrap().0, "Int");
         assert_eq!(f.body.statements.len(), 2);
     }
 
@@ -1303,6 +1422,28 @@ mod tests {
                 op: BinaryOp::Sub,
                 ..
             }
+        ));
+    }
+
+    #[test]
+    fn parses_scoped_callback_types_and_literals() {
+        let program = parse_str(
+            r#"
+            fun apply(mut x: Int, cb: |mut Int|) {
+                cb(mut x);
+            }
+            fun main() {
+                let mut v = 10;
+                apply(mut v, |mut n| { n += 1; });
+                let mut xs = [1, 2];
+                xs.with_pair_mut(0, 1, |mut a, mut b| { let t = a; a = b; b = t; });
+            }
+            "#,
+        );
+        assert_eq!(program.functions.len(), 2);
+        assert!(matches!(
+            program.functions[0].params[1].ty.as_ref().unwrap().kind,
+            TypeRefKind::Callback { .. }
         ));
     }
 
