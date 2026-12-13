@@ -1,0 +1,1665 @@
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
+use crate::typecheck::{
+    EnumId, MonoEnumDef, MonoStructDef, StructId, Type, TypeDecl, TypedCallArg, TypedExpr,
+    TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm, TypedPattern, TypedProgram,
+    TypedStmt,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LocalId(pub usize);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FlagKey {
+    pub local: LocalId,
+    pub path: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrProgram {
+    pub structs: Vec<MonoStructDef>,
+    pub enums: Vec<MonoEnumDef>,
+    pub decl_order: Vec<TypeDecl>,
+    pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrFunction {
+    pub name: String,
+    pub c_name: String,
+    pub params: Vec<IrParam>,
+    pub return_type: Type,
+    pub body: Vec<IrStmt>,
+    pub param_drop_flags: Vec<(FlagKey, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrParam {
+    pub local: LocalId,
+    pub c_name: String,
+    pub mode: ParamMode,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrStmt {
+    Let {
+        local: LocalId,
+        c_name: String,
+        ty: Type,
+        value: IrExpr,
+        drop_flags: Vec<(FlagKey, String)>,
+    },
+    Assign {
+        target: IrExpr,
+        op: AssignOp,
+        value: IrExpr,
+    },
+    SetDropFlag {
+        flag_name: String,
+        active: bool,
+    },
+    DropDirect {
+        local_c_name: String,
+        path: Vec<String>,
+        ty: Type,
+    },
+    DropIfFlag {
+        flag_name: String,
+        local_c_name: String,
+        path: Vec<String>,
+        ty: Type,
+    },
+    DropTemp {
+        expr: IrExpr,
+    },
+    Return {
+        value: Option<(IrExpr, Type)>,
+        drops: Vec<IrStmt>,
+    },
+    If {
+        cond: IrExpr,
+        then_body: Vec<IrStmt>,
+        else_body: Option<Vec<IrStmt>>,
+    },
+    While {
+        cond: IrExpr,
+        body: Vec<IrStmt>,
+    },
+    Match {
+        expr: IrExpr,
+        scrutinee_ty: Type,
+        move_scrutinee: bool,
+        arms: Vec<IrMatchArm>,
+    },
+    Break,
+    Continue,
+    Expr(IrExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrMatchArm {
+    pub pattern: IrPattern,
+    pub arm_drop_flags: Vec<(FlagKey, String)>,
+    pub body: Vec<IrStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrPattern {
+    Wildcard,
+    Binding {
+        local: LocalId,
+        c_name: String,
+        ty: Type,
+        moved_in: bool,
+    },
+    Int(i64),
+    Bool(bool),
+    Variant {
+        enum_id: EnumId,
+        variant_idx: usize,
+        bindings: Vec<IrPattern>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrCallArg {
+    pub mode: ParamMode,
+    pub expr: IrExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrFieldInit {
+    pub name: String,
+    pub value: IrExpr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrExpr {
+    pub kind: IrExprKind,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Var {
+        c_name: String,
+        is_mut_param: bool,
+    },
+    FieldAccess {
+        base: Box<IrExpr>,
+        field: String,
+    },
+    StructLit {
+        struct_id: StructId,
+        fields: Vec<IrFieldInit>,
+    },
+    EnumLit {
+        enum_id: EnumId,
+        variant_idx: usize,
+        fields: Vec<IrExpr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<IrExpr>,
+    },
+    Binary {
+        left: Box<IrExpr>,
+        op: BinaryOp,
+        right: Box<IrExpr>,
+    },
+    Call {
+        c_callee: String,
+        args: Vec<IrCallArg>,
+    },
+    Clone {
+        expr: Box<IrExpr>,
+    },
+    Println {
+        arg: Box<IrExpr>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InitState {
+    Owned,
+    Moved,
+    MaybeMoved,
+    Partial(Vec<(String, InitState)>),
+}
+
+#[derive(Clone)]
+struct LocalMeta {
+    name: String,
+    c_name: String,
+    ty: Type,
+    is_borrowed_param: bool,
+    is_mut_param: bool,
+    needs_drop: bool,
+}
+
+#[derive(Clone)]
+struct PlaceInfo {
+    local: LocalId,
+    path: Vec<String>,
+    label: String,
+}
+
+struct LoopExitStates {
+    continue_states: Vec<HashMap<LocalId, InitState>>,
+    break_states: Vec<HashMap<LocalId, InitState>>,
+}
+
+pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
+    let mut ir_functions = Vec::with_capacity(program.functions.len());
+    for func in &program.functions {
+        ir_functions.push(lower_function(func, &program.structs, &program.enums)?);
+    }
+
+    Ok(IrProgram {
+        structs: program.structs.clone(),
+        enums: program.enums.clone(),
+        decl_order: program.decl_order.clone(),
+        functions: ir_functions,
+    })
+}
+
+fn lower_function(
+    func: &TypedFunction,
+    structs: &[MonoStructDef],
+    enums: &[MonoEnumDef],
+) -> Result<IrFunction, String> {
+    let mut ctx = LowerCtx {
+        func_name: &func.name,
+        structs,
+        enums,
+        locals: Vec::new(),
+        used_c_names: HashSet::new(),
+        scopes: vec![Vec::new()],
+        name_scopes: vec![HashMap::new()],
+        states: HashMap::new(),
+        loop_stack: Vec::new(),
+        suppress_flag_writes: false,
+    };
+
+    let mut ir_params = Vec::with_capacity(func.params.len());
+    for p in &func.params {
+        let is_borrowed = p.mode != ParamMode::Move;
+        let is_mut_param = p.mode == ParamMode::Mut;
+        let id = ctx.alloc_local(p.name.clone(), p.ty, is_borrowed, is_mut_param);
+        let c_name = ctx.locals[id.0].c_name.clone();
+        if !is_borrowed {
+            ctx.states.insert(id, InitState::Owned);
+        }
+        ir_params.push(IrParam {
+            local: id,
+            c_name,
+            mode: p.mode,
+            ty: p.ty,
+        });
+    }
+
+    let (mut body, terminated) = ctx.lower_block(&func.body, false)?;
+    if !terminated {
+        let root_scope = ctx.scopes[0].clone();
+        let drops = ctx.emit_drops_for_locals(&root_scope);
+        body.extend(drops);
+    }
+
+    // Collect only the drop flags actually checked by `DropIfFlag`.
+    let mut active_flags: HashSet<String> = HashSet::new();
+    collect_active_flags(&body, &mut active_flags);
+
+    // Prune unused `SetDropFlag` instructions and attach active flag declarations to their `Let` / params / arms.
+    prune_unused_flags(&mut body, &active_flags);
+
+    let mut param_drop_flags = Vec::new();
+    for p in &ir_params {
+        if p.mode == ParamMode::Move {
+            for (fk, fname) in ctx.all_flag_decls_for_local(p.local) {
+                if active_flags.contains(&fname) {
+                    param_drop_flags.push((fk, fname));
+                }
+            }
+        }
+    }
+    attach_let_and_arm_flags(&mut body, &ctx, &active_flags);
+
+    Ok(IrFunction {
+        name: func.name.clone(),
+        c_name: func.c_name.clone(),
+        params: ir_params,
+        return_type: func.return_type,
+        body,
+        param_drop_flags,
+    })
+}
+
+struct LowerCtx<'a> {
+    func_name: &'a str,
+    structs: &'a [MonoStructDef],
+    enums: &'a [MonoEnumDef],
+    locals: Vec<LocalMeta>,
+    used_c_names: HashSet<String>,
+    scopes: Vec<Vec<LocalId>>,
+    name_scopes: Vec<HashMap<String, LocalId>>,
+    states: HashMap<LocalId, InitState>,
+    loop_stack: Vec<(usize, LoopExitStates)>,
+    suppress_flag_writes: bool,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn type_needs_drop(&self, ty: Type) -> bool {
+        match ty {
+            Type::Struct(sid) => self.structs[sid.0].needs_drop,
+            Type::Enum(eid) => self.enums[eid.0].needs_drop,
+            _ => false,
+        }
+    }
+
+    fn has_custom_drop(&self, ty: Type) -> bool {
+        match ty {
+            Type::Struct(sid) => self.structs[sid.0].drop_fn.is_some(),
+            Type::Enum(eid) => self.enums[eid.0].drop_fn.is_some(),
+            _ => false,
+        }
+    }
+
+    fn alloc_local(
+        &mut self,
+        name: String,
+        ty: Type,
+        is_borrowed_param: bool,
+        is_mut_param: bool,
+    ) -> LocalId {
+        let id = LocalId(self.locals.len());
+        let base_c = format!("noor_{name}");
+        let c_name = if self.used_c_names.insert(base_c.clone()) {
+            base_c
+        } else {
+            let unique = format!("noor_{name}_{}", id.0);
+            self.used_c_names.insert(unique.clone());
+            unique
+        };
+
+        let needs_drop = !is_borrowed_param && self.type_needs_drop(ty);
+        self.locals.push(LocalMeta {
+            name: name.clone(),
+            c_name,
+            ty,
+            is_borrowed_param,
+            is_mut_param,
+            needs_drop,
+        });
+        self.scopes.last_mut().unwrap().push(id);
+        self.name_scopes.last_mut().unwrap().insert(name, id);
+        id
+    }
+
+    fn lookup_local(&self, name: &str) -> Option<LocalId> {
+        for scope in self.name_scopes.iter().rev() {
+            if let Some(&id) = scope.get(name) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn flag_name(&self, local: LocalId, path: &[String]) -> String {
+        if path.is_empty() {
+            format!("__noor_drop_{}", local.0)
+        } else {
+            format!("__noor_drop_{}_{}", local.0, path.join("_"))
+        }
+    }
+
+    fn all_flag_decls_for_local(&self, local: LocalId) -> Vec<(FlagKey, String)> {
+        let meta = &self.locals[local.0];
+        if !meta.needs_drop {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.collect_leaf_drop_paths(local, Vec::new(), meta.ty, &mut out);
+        out
+    }
+
+    fn collect_leaf_drop_paths(
+        &self,
+        local: LocalId,
+        path: Vec<String>,
+        ty: Type,
+        out: &mut Vec<(FlagKey, String)>,
+    ) {
+        if !self.type_needs_drop(ty) {
+            return;
+        }
+        match ty {
+            Type::Struct(sid) if self.structs[sid.0].drop_fn.is_none() => {
+                for f in &self.structs[sid.0].fields {
+                    if self.type_needs_drop(f.ty) {
+                        let mut p = path.clone();
+                        p.push(f.name.clone());
+                        self.collect_leaf_drop_paths(local, p, f.ty, out);
+                    }
+                }
+            }
+            _ => {
+                let name = self.flag_name(local, &path);
+                out.push((FlagKey { local, path }, name));
+            }
+        }
+    }
+
+    fn emit_set_flags_for_place(
+        &self,
+        local: LocalId,
+        path: &[String],
+        ty: Type,
+        active: bool,
+        out: &mut Vec<IrStmt>,
+    ) {
+        if self.suppress_flag_writes || self.locals[local.0].is_borrowed_param {
+            return;
+        }
+        let mut leaves = Vec::new();
+        self.collect_leaf_drop_paths(local, path.to_vec(), ty, &mut leaves);
+        for (_, fname) in leaves {
+            out.push(IrStmt::SetDropFlag {
+                flag_name: fname,
+                active,
+            });
+        }
+    }
+
+    fn lower_block(
+        &mut self,
+        stmts: &[TypedStmt],
+        new_scope: bool,
+    ) -> Result<(Vec<IrStmt>, bool), String> {
+        if new_scope {
+            self.scopes.push(Vec::new());
+            self.name_scopes.push(HashMap::new());
+        }
+
+        let mut ir_stmts = Vec::new();
+        let mut terminated = false;
+
+        for stmt in stmts {
+            if terminated {
+                break;
+            }
+            let term = self.lower_stmt(stmt, &mut ir_stmts)?;
+            if term {
+                terminated = true;
+            }
+        }
+
+        if new_scope {
+            let scope_locals = self.scopes.pop().unwrap();
+            self.name_scopes.pop().unwrap();
+            if !terminated {
+                let drops = self.emit_drops_for_locals(&scope_locals);
+                ir_stmts.extend(drops);
+            }
+            for id in scope_locals {
+                self.states.remove(&id);
+            }
+        }
+
+        Ok((ir_stmts, terminated))
+    }
+
+    fn lower_stmt(&mut self, stmt: &TypedStmt, out: &mut Vec<IrStmt>) -> Result<bool, String> {
+        match stmt {
+            TypedStmt::Let { name, ty, value } => {
+                let mut post_writes = Vec::new();
+                let ir_val = self.lower_expr(value, !ty.is_copy(), &mut post_writes)?;
+                out.extend(post_writes);
+
+                let local = self.alloc_local(name.clone(), *ty, false, false);
+                let c_name = self.locals[local.0].c_name.clone();
+                if !ty.is_copy() {
+                    self.states.insert(local, InitState::Owned);
+                }
+
+                out.push(IrStmt::Let {
+                    local,
+                    c_name,
+                    ty: *ty,
+                    value: ir_val,
+                    drop_flags: Vec::new(),
+                });
+                Ok(false)
+            }
+
+            TypedStmt::Assign { target, op, value } => {
+                let place = self.extract_place(target).expect("typechecked place");
+                let mut post_writes = Vec::new();
+
+                if *op == AssignOp::Assign {
+                    // Evaluate RHS before dropping/overwriting target (handles `x = Box.new(x.val)`).
+                    let ir_val = self.lower_expr(value, !target.ty.is_copy(), &mut post_writes)?;
+                    out.extend(post_writes);
+
+                    if !target.ty.is_copy() {
+                        // Drop any currently live value at the target place before overwriting.
+                        let drops = self.emit_drops_for_place_overwrite(
+                            place.local,
+                            &place.path,
+                            target.ty,
+                        );
+                        out.extend(drops);
+                        self.restore_place_state(place.local, &place.path)?;
+                        self.emit_set_flags_for_place(
+                            place.local,
+                            &place.path,
+                            target.ty,
+                            true,
+                            out,
+                        );
+                    } else {
+                        // Writing to a Copy field/var requires non-moved parents (except reassigning a moved Copy var itself).
+                        if !place.path.is_empty() {
+                            self.ensure_place_readable(&place)?;
+                        }
+                    }
+
+                    let ir_target = self.lower_place_expr(target)?;
+                    out.push(IrStmt::Assign {
+                        target: ir_target,
+                        op: *op,
+                        value: ir_val,
+                    });
+                } else {
+                    self.ensure_place_readable(&place)?;
+                    let ir_val = self.lower_expr(value, false, &mut post_writes)?;
+                    out.extend(post_writes);
+                    let ir_target = self.lower_place_expr(target)?;
+                    out.push(IrStmt::Assign {
+                        target: ir_target,
+                        op: *op,
+                        value: ir_val,
+                    });
+                }
+                Ok(false)
+            }
+
+            TypedStmt::Return { value } => {
+                let mut drops = Vec::new();
+                let ret_pair = if let Some(expr) = value {
+                    let mut post_writes = Vec::new();
+                    let ir_val = self.lower_expr(expr, !expr.ty.is_copy(), &mut post_writes)?;
+                    out.extend(post_writes);
+                    Some((ir_val, expr.ty))
+                } else {
+                    None
+                };
+
+                for scope in self.scopes.iter().rev() {
+                    drops.extend(self.emit_drops_for_locals(scope));
+                }
+
+                out.push(IrStmt::Return {
+                    value: ret_pair,
+                    drops,
+                });
+                Ok(true)
+            }
+
+            TypedStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let mut post_writes = Vec::new();
+                let ir_cond = self.lower_expr(cond, false, &mut post_writes)?;
+                out.extend(post_writes);
+
+                let base_states = self.states.clone();
+
+                let (then_ir, then_term) = self.lower_block(then_body, true)?;
+                let then_states = self.states.clone();
+
+                self.states = base_states;
+                let (else_ir, else_term) = match else_body {
+                    Some(eb) => {
+                        let (body, term) = self.lower_block(eb, true)?;
+                        (Some(body), term)
+                    }
+                    None => (None, false),
+                };
+                let else_states = self.states.clone();
+
+                match (then_term, else_term) {
+                    (true, true) => {
+                        return {
+                            out.push(IrStmt::If {
+                                cond: ir_cond,
+                                then_body: then_ir,
+                                else_body: else_ir,
+                            });
+                            Ok(true)
+                        };
+                    }
+                    (true, false) => self.states = else_states,
+                    (false, true) => self.states = then_states,
+                    (false, false) => {
+                        self.states = merge_state_maps(&then_states, &else_states, self.structs);
+                    }
+                }
+
+                out.push(IrStmt::If {
+                    cond: ir_cond,
+                    then_body: then_ir,
+                    else_body: else_ir,
+                });
+                Ok(false)
+            }
+
+            TypedStmt::While { cond, body } => {
+                let mut cond_writes = Vec::new();
+                let ir_cond = self.lower_expr(cond, false, &mut cond_writes)?;
+                out.extend(cond_writes);
+
+                let pre_states = self.states.clone();
+                let scope_depth = self.scopes.len();
+
+                // Pass 1: lower loop body and gather continue/break exit states.
+                self.loop_stack.push((
+                    scope_depth,
+                    LoopExitStates {
+                        continue_states: Vec::new(),
+                        break_states: Vec::new(),
+                    },
+                ));
+                let (ir_body, body_term) = self.lower_block(body, true)?;
+                let (_, mut exits) = self.loop_stack.pop().unwrap();
+                if !body_term {
+                    exits.continue_states.push(self.states.clone());
+                }
+
+                // Compute back-edge state across all continue paths and verify a 2nd iteration if anything moved.
+                let mut back_edge = pre_states.clone();
+                for cs in &exits.continue_states {
+                    back_edge = merge_state_maps(&back_edge, cs, self.structs);
+                }
+
+                if back_edge != pre_states {
+                    // Pass 2 (dry run with flag writes suppressed) to verify loop body & cond under back-edge state!
+                    self.states = back_edge.clone();
+                    let prev_suppress = self.suppress_flag_writes;
+                    self.suppress_flag_writes = true;
+                    let mut dummy = Vec::new();
+                    let _ = self.lower_expr(cond, false, &mut dummy)?;
+                    self.loop_stack.push((
+                        scope_depth,
+                        LoopExitStates {
+                            continue_states: Vec::new(),
+                            break_states: Vec::new(),
+                        },
+                    ));
+                    let _ = self.lower_block(body, true)?;
+                    let _ = self.loop_stack.pop().unwrap();
+                    self.suppress_flag_writes = prev_suppress;
+                }
+
+                // Post-loop state merges normal loop termination (`back_edge`) with any `break` exit states.
+                let mut post_loop = back_edge;
+                for bs in &exits.break_states {
+                    post_loop = merge_state_maps(&post_loop, bs, self.structs);
+                }
+                self.states = post_loop;
+
+                out.push(IrStmt::While {
+                    cond: ir_cond,
+                    body: ir_body,
+                });
+                Ok(false)
+            }
+
+            TypedStmt::Match { expr, arms } => self.lower_match(expr, arms, out),
+
+            TypedStmt::Break => {
+                let (loop_depth, _) = self
+                    .loop_stack
+                    .last()
+                    .expect("typechecked break inside loop");
+                let loop_depth = *loop_depth;
+                for scope in self.scopes[loop_depth..].iter().rev() {
+                    out.extend(self.emit_drops_for_locals(scope));
+                }
+                let snap = self.states.clone();
+                self.loop_stack
+                    .last_mut()
+                    .unwrap()
+                    .1
+                    .break_states
+                    .push(snap);
+                out.push(IrStmt::Break);
+                Ok(true)
+            }
+
+            TypedStmt::Continue => {
+                let (loop_depth, _) = self
+                    .loop_stack
+                    .last()
+                    .expect("typechecked continue inside loop");
+                let loop_depth = *loop_depth;
+                for scope in self.scopes[loop_depth..].iter().rev() {
+                    out.extend(self.emit_drops_for_locals(scope));
+                }
+                let snap = self.states.clone();
+                self.loop_stack
+                    .last_mut()
+                    .unwrap()
+                    .1
+                    .continue_states
+                    .push(snap);
+                out.push(IrStmt::Continue);
+                Ok(true)
+            }
+
+            TypedStmt::Expr(expr) => {
+                let mut post_writes = Vec::new();
+                let ir_expr = self.lower_expr(expr, false, &mut post_writes)?;
+                out.extend(post_writes);
+                if self.type_needs_drop(expr.ty) && self.extract_place(expr).is_none() {
+                    out.push(IrStmt::DropTemp { expr: ir_expr });
+                } else {
+                    out.push(IrStmt::Expr(ir_expr));
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    fn lower_match(
+        &mut self,
+        expr: &TypedExpr,
+        arms: &[TypedMatchArm],
+        out: &mut Vec<IrStmt>,
+    ) -> Result<bool, String> {
+        let moves_scrutinee = arms.iter().any(|arm| pattern_binds_non_copy(&arm.pattern));
+        let mut post_writes = Vec::new();
+        let ir_expr = self.lower_expr(expr, moves_scrutinee, &mut post_writes)?;
+        out.extend(post_writes);
+
+        // Disallow moving non-Copy payload out of a borrowed parameter (`in`/`mut`).
+        if moves_scrutinee {
+            if let Some(place) = self.extract_place(expr) {
+                if self.locals[place.local.0].is_borrowed_param {
+                    return Err(format!(
+                        "in function '{}': cannot move out of borrowed binding '{}' inside `match` (use `.clone()`)",
+                        self.func_name, place.label
+                    ));
+                }
+            }
+        }
+
+        let base_states = self.states.clone();
+        let mut arm_results: Vec<(IrMatchArm, bool, HashMap<LocalId, InitState>)> =
+            Vec::with_capacity(arms.len());
+
+        for arm in arms {
+            self.states = base_states.clone();
+            self.scopes.push(Vec::new());
+            self.name_scopes.push(HashMap::new());
+
+            let ir_pat = self.lower_pattern(&arm.pattern, moves_scrutinee);
+            let (mut arm_body, arm_term) = self.lower_block(&arm.body, false)?;
+            let arm_locals = self.scopes.pop().unwrap();
+            self.name_scopes.pop().unwrap();
+            if !arm_term {
+                arm_body.extend(self.emit_drops_for_locals(&arm_locals));
+            }
+            for id in arm_locals {
+                self.states.remove(&id);
+            }
+
+            let end_states = self.states.clone();
+            arm_results.push((
+                IrMatchArm {
+                    pattern: ir_pat,
+                    arm_drop_flags: Vec::new(),
+                    body: arm_body,
+                },
+                arm_term,
+                end_states,
+            ));
+        }
+
+        let mut all_term = true;
+        let mut merged: Option<HashMap<LocalId, InitState>> = None;
+        let mut ir_arms = Vec::with_capacity(arm_results.len());
+
+        for (ir_arm, term, st) in arm_results {
+            ir_arms.push(ir_arm);
+            if !term {
+                all_term = false;
+                merged = Some(match merged {
+                    None => st,
+                    Some(prev) => merge_state_maps(&prev, &st, self.structs),
+                });
+            }
+        }
+
+        if let Some(m) = merged {
+            self.states = m;
+        }
+
+        let is_rvalue_drop = !moves_scrutinee
+            && self.type_needs_drop(expr.ty)
+            && self.extract_place(expr).is_none();
+
+        out.push(IrStmt::Match {
+            expr: ir_expr,
+            scrutinee_ty: expr.ty,
+            move_scrutinee: is_rvalue_drop,
+            arms: ir_arms,
+        });
+
+        Ok(all_term)
+    }
+
+    fn lower_pattern(&mut self, pat: &TypedPattern, moves_scrutinee: bool) -> IrPattern {
+        match pat {
+            TypedPattern::Wildcard => IrPattern::Wildcard,
+            TypedPattern::Int(n) => IrPattern::Int(*n),
+            TypedPattern::Bool(b) => IrPattern::Bool(*b),
+            TypedPattern::Binding { name, ty } => {
+                let is_borrowed = !moves_scrutinee || ty.is_copy();
+                let id = self.alloc_local(name.clone(), *ty, is_borrowed, false);
+                let c_name = self.locals[id.0].c_name.clone();
+                if !is_borrowed {
+                    self.states.insert(id, InitState::Owned);
+                }
+                IrPattern::Binding {
+                    local: id,
+                    c_name,
+                    ty: *ty,
+                    moved_in: !is_borrowed,
+                }
+            }
+            TypedPattern::Variant {
+                enum_id,
+                variant_idx,
+                bindings,
+            } => IrPattern::Variant {
+                enum_id: *enum_id,
+                variant_idx: *variant_idx,
+                bindings: bindings
+                    .iter()
+                    .map(|b| self.lower_pattern(b, moves_scrutinee))
+                    .collect(),
+            },
+        }
+    }
+
+    fn lower_expr(
+        &mut self,
+        expr: &TypedExpr,
+        consume_value: bool,
+        post_writes: &mut Vec<IrStmt>,
+    ) -> Result<IrExpr, String> {
+        let ty = expr.ty;
+        let kind = match &expr.kind {
+            TypedExprKind::Int(n) => IrExprKind::Int(*n),
+            TypedExprKind::Float(f) => IrExprKind::Float(*f),
+            TypedExprKind::Bool(b) => IrExprKind::Bool(*b),
+
+            TypedExprKind::Var { .. } | TypedExprKind::FieldAccess { .. } => {
+                if let Some(place) = self.extract_place(expr) {
+                    if consume_value && !ty.is_copy() {
+                        self.move_place(&place, ty, post_writes)?;
+                    } else {
+                        self.ensure_place_readable(&place)?;
+                    }
+                    return self.lower_place_expr(expr);
+                } else {
+                    // Field access on a temporary rvalue (e.g. `Pair.new(1, 2).first`).
+                    let TypedExprKind::FieldAccess { base, field } = &expr.kind else {
+                        unreachable!();
+                    };
+                    let ir_base = self.lower_expr(base, false, post_writes)?;
+                    IrExprKind::FieldAccess {
+                        base: Box::new(ir_base),
+                        field: field.clone(),
+                    }
+                }
+            }
+
+            TypedExprKind::Move { expr: inner } => {
+                return self.lower_expr(inner, true, post_writes);
+            }
+
+            TypedExprKind::Clone { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, post_writes)?;
+                IrExprKind::Clone {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::StructLit { struct_id, fields } => {
+                let mut ir_fields = Vec::with_capacity(fields.len());
+                for TypedFieldInit { name, value } in fields {
+                    let ir_val = self.lower_expr(value, !value.ty.is_copy(), post_writes)?;
+                    ir_fields.push(IrFieldInit {
+                        name: name.clone(),
+                        value: ir_val,
+                    });
+                }
+                IrExprKind::StructLit {
+                    struct_id: *struct_id,
+                    fields: ir_fields,
+                }
+            }
+
+            TypedExprKind::EnumLit {
+                enum_id,
+                variant_idx,
+                fields,
+            } => {
+                let mut ir_fields = Vec::with_capacity(fields.len());
+                for val in fields {
+                    ir_fields.push(self.lower_expr(val, !val.ty.is_copy(), post_writes)?);
+                }
+                IrExprKind::EnumLit {
+                    enum_id: *enum_id,
+                    variant_idx: *variant_idx,
+                    fields: ir_fields,
+                }
+            }
+
+            TypedExprKind::Unary { op, expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, post_writes)?;
+                IrExprKind::Unary {
+                    op: *op,
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::Binary { left, op, right } => {
+                let ir_left = self.lower_expr(left, false, post_writes)?;
+                let ir_right = self.lower_expr(right, false, post_writes)?;
+                IrExprKind::Binary {
+                    left: Box::new(ir_left),
+                    op: *op,
+                    right: Box::new(ir_right),
+                }
+            }
+
+            TypedExprKind::Call { c_callee, args } => {
+                let mut ir_args = Vec::with_capacity(args.len());
+                for TypedCallArg { mode, expr: arg_expr } in args {
+                    let consume = *mode == ParamMode::Move && !arg_expr.ty.is_copy();
+                    let ir_arg = self.lower_expr(arg_expr, consume, post_writes)?;
+                    ir_args.push(IrCallArg {
+                        mode: *mode,
+                        expr: ir_arg,
+                    });
+                }
+                IrExprKind::Call {
+                    c_callee: c_callee.clone(),
+                    args: ir_args,
+                }
+            }
+
+            TypedExprKind::Println { arg } => {
+                let ir_arg = self.lower_expr(arg, false, post_writes)?;
+                IrExprKind::Println {
+                    arg: Box::new(ir_arg),
+                }
+            }
+        };
+
+        Ok(IrExpr { kind, ty })
+    }
+
+    fn lower_place_expr(&self, expr: &TypedExpr) -> Result<IrExpr, String> {
+        match &expr.kind {
+            TypedExprKind::Var { name, .. } => {
+                let id = self.lookup_local(name).expect("typechecked variable");
+                let meta = &self.locals[id.0];
+                Ok(IrExpr {
+                    kind: IrExprKind::Var {
+                        c_name: meta.c_name.clone(),
+                        is_mut_param: meta.is_mut_param,
+                    },
+                    ty: expr.ty,
+                })
+            }
+            TypedExprKind::FieldAccess { base, field } => {
+                let ir_base = self.lower_place_expr(base)?;
+                Ok(IrExpr {
+                    kind: IrExprKind::FieldAccess {
+                        base: Box::new(ir_base),
+                        field: field.clone(),
+                    },
+                    ty: expr.ty,
+                })
+            }
+            _ => unreachable!("expected place expression"),
+        }
+    }
+
+    fn extract_place(&self, expr: &TypedExpr) -> Option<PlaceInfo> {
+        match &expr.kind {
+            TypedExprKind::Var { name, .. } => {
+                let id = self.lookup_local(name)?;
+                Some(PlaceInfo {
+                    local: id,
+                    path: Vec::new(),
+                    label: name.clone(),
+                })
+            }
+            TypedExprKind::FieldAccess { base, field } => {
+                let mut parent = self.extract_place(base)?;
+                parent.path.push(field.clone());
+                parent.label = format!("{}.{field}", parent.label);
+                Some(parent)
+            }
+            _ => None,
+        }
+    }
+
+    fn ensure_place_readable(&self, place: &PlaceInfo) -> Result<(), String> {
+        let meta = &self.locals[place.local.0];
+        if meta.is_borrowed_param {
+            return Ok(());
+        }
+        let Some(state) = self.states.get(&place.local) else {
+            return Ok(());
+        };
+        if !path_is_fully_owned(state, &place.path) {
+            return Err(format!(
+                "in function '{}': use of moved or partially moved value '{}'",
+                self.func_name, place.label
+            ));
+        }
+        Ok(())
+    }
+
+    fn move_place(
+        &mut self,
+        place: &PlaceInfo,
+        ty: Type,
+        post_writes: &mut Vec<IrStmt>,
+    ) -> Result<(), String> {
+        let meta = &self.locals[place.local.0];
+        if meta.is_borrowed_param {
+            return Err(format!(
+                "in function '{}': cannot move out of borrowed parameter '{}' (use `.clone()`)",
+                self.func_name, place.label
+            ));
+        }
+
+        // Reject partial move out of a struct that implements custom `drop`.
+        if !place.path.is_empty() {
+            let mut cur_ty = meta.ty;
+            for seg in &place.path {
+                if self.has_custom_drop(cur_ty) {
+                    return Err(format!(
+                        "in function '{}': cannot partially move '{}' because '{}' implements custom `drop`",
+                        self.func_name, place.label, meta.name
+                    ));
+                }
+                let Type::Struct(sid) = cur_ty else {
+                    break;
+                };
+                cur_ty = self.structs[sid.0]
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *seg)
+                    .unwrap()
+                    .ty;
+            }
+        }
+
+        let state = self
+            .states
+            .get_mut(&place.local)
+            .expect("owned local has init state");
+
+        if !path_is_fully_owned(state, &place.path) {
+            return Err(format!(
+                "in function '{}': use of moved value '{}'",
+                self.func_name, place.label
+            ));
+        }
+
+        mark_path_moved(state, &place.path, meta.ty, self.structs);
+        self.emit_set_flags_for_place(place.local, &place.path, ty, false, post_writes);
+        Ok(())
+    }
+
+    fn restore_place_state(&mut self, local: LocalId, path: &[String]) -> Result<(), String> {
+        let meta = &self.locals[local.0];
+        if meta.is_borrowed_param {
+            return Ok(());
+        }
+        let state = self.states.get_mut(&local).expect("owned local state");
+        set_path_owned(state, path, meta.ty, self.structs);
+        Ok(())
+    }
+
+    fn emit_drops_for_locals(&self, locals: &[LocalId]) -> Vec<IrStmt> {
+        let mut drops = Vec::new();
+        for &id in locals.iter().rev() {
+            let meta = &self.locals[id.0];
+            if !meta.needs_drop {
+                continue;
+            }
+            let Some(state) = self.states.get(&id) else {
+                continue;
+            };
+            self.emit_drops_for_state(id, &meta.c_name, Vec::new(), meta.ty, state, &mut drops);
+        }
+        drops
+    }
+
+    fn emit_drops_for_place_overwrite(
+        &self,
+        local: LocalId,
+        path: &[String],
+        ty: Type,
+    ) -> Vec<IrStmt> {
+        let meta = &self.locals[local.0];
+        if meta.is_borrowed_param || !self.type_needs_drop(ty) {
+            return Vec::new();
+        }
+        let Some(root_state) = self.states.get(&local) else {
+            return Vec::new();
+        };
+        let sub_state = get_sub_state(root_state, path);
+        let mut drops = Vec::new();
+        self.emit_drops_for_state(local, &meta.c_name, path.to_vec(), ty, &sub_state, &mut drops);
+        drops
+    }
+
+    fn emit_drops_for_state(
+        &self,
+        local: LocalId,
+        local_c_name: &str,
+        path: Vec<String>,
+        ty: Type,
+        state: &InitState,
+        out: &mut Vec<IrStmt>,
+    ) {
+        if !self.type_needs_drop(ty) {
+            return;
+        }
+        match state {
+            InitState::Moved => {}
+            InitState::Owned => {
+                out.push(IrStmt::DropDirect {
+                    local_c_name: local_c_name.to_string(),
+                    path,
+                    ty,
+                });
+            }
+            InitState::MaybeMoved => {
+                if let Type::Struct(sid) = ty {
+                    if self.structs[sid.0].drop_fn.is_none() {
+                        for f in self.structs[sid.0].fields.iter().rev() {
+                            let mut fp = path.clone();
+                            fp.push(f.name.clone());
+                            self.emit_drops_for_state(
+                                local,
+                                local_c_name,
+                                fp,
+                                f.ty,
+                                &InitState::MaybeMoved,
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                }
+                let flag_name = self.flag_name(local, &path);
+                out.push(IrStmt::DropIfFlag {
+                    flag_name,
+                    local_c_name: local_c_name.to_string(),
+                    path,
+                    ty,
+                });
+            }
+            InitState::Partial(fields) => {
+                let Type::Struct(sid) = ty else {
+                    unreachable!("Partial state only on structs");
+                };
+                for (fname, fstate) in fields.iter().rev() {
+                    let fty = self.structs[sid.0]
+                        .fields
+                        .iter()
+                        .find(|f| f.name == *fname)
+                        .unwrap()
+                        .ty;
+                    let mut fp = path.clone();
+                    fp.push(fname.clone());
+                    self.emit_drops_for_state(local, local_c_name, fp, fty, fstate, out);
+                }
+            }
+        }
+    }
+}
+
+fn pattern_binds_non_copy(pat: &TypedPattern) -> bool {
+    match pat {
+        TypedPattern::Binding { ty, .. } => !ty.is_copy(),
+        TypedPattern::Variant { bindings, .. } => bindings.iter().any(pattern_binds_non_copy),
+        _ => false,
+    }
+}
+
+fn path_is_fully_owned(state: &InitState, path: &[String]) -> bool {
+    if path.is_empty() {
+        return match state {
+            InitState::Owned => true,
+            InitState::Moved | InitState::MaybeMoved => false,
+            InitState::Partial(fields) => {
+                fields.iter().all(|(_, s)| path_is_fully_owned(s, &[]))
+            }
+        };
+    }
+
+    match state {
+        InitState::Owned => true,
+        InitState::Moved | InitState::MaybeMoved => false,
+        InitState::Partial(fields) => {
+            let Some((_, sub)) = fields.iter().find(|(n, _)| n == &path[0]) else {
+                return false;
+            };
+            path_is_fully_owned(sub, &path[1..])
+        }
+    }
+}
+
+fn get_sub_state(state: &InitState, path: &[String]) -> InitState {
+    if path.is_empty() {
+        return state.clone();
+    }
+    match state {
+        InitState::Owned => InitState::Owned,
+        InitState::Moved => InitState::Moved,
+        InitState::MaybeMoved => InitState::MaybeMoved,
+        InitState::Partial(fields) => {
+            let (_, sub) = fields.iter().find(|(n, _)| n == &path[0]).unwrap();
+            get_sub_state(sub, &path[1..])
+        }
+    }
+}
+
+fn expand_partial(ty: Type, base: &InitState, structs: &[MonoStructDef]) -> Vec<(String, InitState)> {
+    let Type::Struct(sid) = ty else {
+        unreachable!("expand_partial on non-struct");
+    };
+    let fill = match base {
+        InitState::Owned => InitState::Owned,
+        InitState::Moved => InitState::Moved,
+        InitState::MaybeMoved => InitState::MaybeMoved,
+        InitState::Partial(existing) => return existing.clone(),
+    };
+    structs[sid.0]
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), fill.clone()))
+        .collect()
+}
+
+fn mark_path_moved(
+    state: &mut InitState,
+    path: &[String],
+    ty: Type,
+    structs: &[MonoStructDef],
+) {
+    if path.is_empty() {
+        *state = InitState::Moved;
+        return;
+    }
+    let mut fields = expand_partial(ty, state, structs);
+    let Type::Struct(sid) = ty else {
+        unreachable!();
+    };
+    let field_ty = structs[sid.0]
+        .fields
+        .iter()
+        .find(|f| f.name == path[0])
+        .unwrap()
+        .ty;
+    let (_, sub) = fields.iter_mut().find(|(n, _)| n == &path[0]).unwrap();
+    mark_path_moved(sub, &path[1..], field_ty, structs);
+
+    if fields.iter().all(|(_, s)| *s == InitState::Moved) {
+        *state = InitState::Moved;
+    } else {
+        *state = InitState::Partial(fields);
+    }
+}
+
+fn set_path_owned(
+    state: &mut InitState,
+    path: &[String],
+    ty: Type,
+    structs: &[MonoStructDef],
+) {
+    if path.is_empty() {
+        *state = InitState::Owned;
+        return;
+    }
+    let mut fields = expand_partial(ty, state, structs);
+    let Type::Struct(sid) = ty else {
+        unreachable!();
+    };
+    let field_ty = structs[sid.0]
+        .fields
+        .iter()
+        .find(|f| f.name == path[0])
+        .unwrap()
+        .ty;
+    let (_, sub) = fields.iter_mut().find(|(n, _)| n == &path[0]).unwrap();
+    set_path_owned(sub, &path[1..], field_ty, structs);
+
+    if fields.iter().all(|(_, s)| *s == InitState::Owned) {
+        *state = InitState::Owned;
+    } else {
+        *state = InitState::Partial(fields);
+    }
+}
+
+fn merge_init_states(a: &InitState, b: &InitState) -> InitState {
+    if a == b {
+        return a.clone();
+    }
+    match (a, b) {
+        (InitState::Partial(fa), _) => {
+            let merged = fa
+                .iter()
+                .map(|(n, sa)| {
+                    let sb = match b {
+                        InitState::Partial(fb) => fb.iter().find(|(nb, _)| nb == n).unwrap().1.clone(),
+                        other => other.clone(),
+                    };
+                    (n.clone(), merge_init_states(sa, &sb))
+                })
+                .collect();
+            InitState::Partial(merged)
+        }
+        (_, InitState::Partial(fb)) => {
+            let merged = fb
+                .iter()
+                .map(|(n, sb)| (n.clone(), merge_init_states(a, sb)))
+                .collect();
+            InitState::Partial(merged)
+        }
+        _ => InitState::MaybeMoved,
+    }
+}
+
+fn merge_state_maps(
+    a: &HashMap<LocalId, InitState>,
+    b: &HashMap<LocalId, InitState>,
+    _structs: &[MonoStructDef],
+) -> HashMap<LocalId, InitState> {
+    let mut out = HashMap::new();
+    for (id, sa) in a {
+        if let Some(sb) = b.get(id) {
+            out.insert(*id, merge_init_states(sa, sb));
+        }
+    }
+    out
+}
+
+fn collect_active_flags(stmts: &[IrStmt], flags: &mut HashSet<String>) {
+    for stmt in stmts {
+        match stmt {
+            IrStmt::DropIfFlag { flag_name, .. } => {
+                flags.insert(flag_name.clone());
+            }
+            IrStmt::Return { drops, .. } => collect_active_flags(drops, flags),
+            IrStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                collect_active_flags(then_body, flags);
+                if let Some(eb) = else_body {
+                    collect_active_flags(eb, flags);
+                }
+            }
+            IrStmt::While { body, .. } => collect_active_flags(body, flags),
+            IrStmt::Match { arms, .. } => {
+                for arm in arms {
+                    collect_active_flags(&arm.body, flags);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn prune_unused_flags(stmts: &mut Vec<IrStmt>, active: &HashSet<String>) {
+    stmts.retain(|s| match s {
+        IrStmt::SetDropFlag { flag_name, .. } => active.contains(flag_name),
+        _ => true,
+    });
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            IrStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                prune_unused_flags(then_body, active);
+                if let Some(eb) = else_body {
+                    prune_unused_flags(eb, active);
+                }
+            }
+            IrStmt::While { body, .. } => prune_unused_flags(body, active),
+            IrStmt::Match { arms, .. } => {
+                for arm in arms.iter_mut() {
+                    prune_unused_flags(&mut arm.body, active);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn attach_let_and_arm_flags(
+    stmts: &mut [IrStmt],
+    ctx: &LowerCtx<'_>,
+    active: &HashSet<String>,
+) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            IrStmt::Let {
+                local, drop_flags, ..
+            } => {
+                for (fk, fname) in ctx.all_flag_decls_for_local(*local) {
+                    if active.contains(&fname) {
+                        drop_flags.push((fk, fname));
+                    }
+                }
+            }
+            IrStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                attach_let_and_arm_flags(then_body, ctx, active);
+                if let Some(eb) = else_body {
+                    attach_let_and_arm_flags(eb, ctx, active);
+                }
+            }
+            IrStmt::While { body, .. } => attach_let_and_arm_flags(body, ctx, active),
+            IrStmt::Match { arms, .. } => {
+                for arm in arms.iter_mut() {
+                    let mut locals = Vec::new();
+                    collect_pattern_moved_locals(&arm.pattern, &mut locals);
+                    for lid in locals {
+                        for (fk, fname) in ctx.all_flag_decls_for_local(lid) {
+                            if active.contains(&fname) {
+                                arm.arm_drop_flags.push((fk, fname));
+                            }
+                        }
+                    }
+                    attach_let_and_arm_flags(&mut arm.body, ctx, active);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_pattern_moved_locals(pat: &IrPattern, out: &mut Vec<LocalId>) {
+    match pat {
+        IrPattern::Binding {
+            local, moved_in, ..
+        } => {
+            if *moved_in {
+                out.push(*local);
+            }
+        }
+        IrPattern::Variant { bindings, .. } => {
+            for b in bindings {
+                collect_pattern_moved_locals(b, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{lexer::tokenize, parser::parse, typecheck::check};
+
+    fn lower_src(src: &str) -> Result<IrProgram, String> {
+        let tokens = tokenize(src)?;
+        let program = parse(tokens)?;
+        let typed = check(&program)?;
+        lower_and_check(&typed)
+    }
+
+    #[test]
+    fn rejects_use_after_move_and_double_move() {
+        let src = r#"
+            struct Box<T> { value: T, }
+            fun consume(move b: Box<Int>) {
+                println(b.value);
+            }
+            fun main() {
+                let b = Box<Int> { value: 7 };
+                consume(move b);
+                println(b.value);
+            }
+        "#;
+        let err = lower_src(src).unwrap_err();
+        assert!(err.contains("use of moved value 'b.value'") || err.contains("use of moved"));
+    }
+
+    #[test]
+    fn rejects_conditional_use_after_move_across_if() {
+        let src = r#"
+            struct Tracker { id: Int, }
+            impl Tracker {
+                fun drop(mut self) { println(self.id); }
+            }
+            fun consume(move t: Tracker) {}
+            fun main() {
+                let t = Tracker { id: 1 };
+                if true {
+                    consume(move t);
+                }
+                println(t.id);
+            }
+        "#;
+        let err = lower_src(src).unwrap_err();
+        assert!(err.contains("use of moved"));
+    }
+
+    #[test]
+    fn emits_drop_flag_only_when_conditionally_moved() {
+        let cond_src = r#"
+            struct Tracker { id: Int, }
+            impl Tracker {
+                fun drop(mut self) { println(self.id); }
+            }
+            fun consume(move t: Tracker) {}
+            fun main() {
+                let t = Tracker { id: 1 };
+                if true {
+                    consume(move t);
+                }
+            }
+        "#;
+        let ir = lower_src(cond_src).unwrap();
+        let main_fn = ir.functions.iter().find(|f| f.name == "main").unwrap();
+        let IrStmt::Let { drop_flags, .. } = &main_fn.body[0] else {
+            panic!("expected let");
+        };
+        assert_eq!(drop_flags.len(), 1);
+
+        let uncond_src = r#"
+            struct Tracker { id: Int, }
+            impl Tracker {
+                fun drop(mut self) { println(self.id); }
+            }
+            fun consume(move t: Tracker) {}
+            fun main() {
+                let t = Tracker { id: 1 };
+                consume(move t);
+            }
+        "#;
+        let ir2 = lower_src(uncond_src).unwrap();
+        let main_fn2 = ir2.functions.iter().find(|f| f.name == "main").unwrap();
+        let IrStmt::Let { drop_flags: df2, .. } = &main_fn2.body[0] else {
+            panic!("expected let");
+        };
+        assert!(df2.is_empty());
+    }
+
+    #[test]
+    fn allows_partial_move_and_rejects_moving_out_of_custom_drop() {
+        let ok_src = r#"
+            struct Item { id: Int, }
+            struct Pair { a: Item, b: Item, }
+            fun consume(move x: Item) {}
+            fun main() {
+                let mut p = Pair { a: Item { id: 1 }, b: Item { id: 2 } };
+                consume(move p.a);
+                println(p.b.id);
+                p.a = Item { id: 10 };
+                println(p.a.id);
+            }
+        "#;
+        assert!(lower_src(ok_src).is_ok());
+
+        let bad_src = r#"
+            struct Item { id: Int, }
+            struct Guarded { a: Item, b: Item, }
+            impl Guarded {
+                fun drop(mut self) { println(self.b.id); }
+            }
+            fun consume(move x: Item) {}
+            fun main() {
+                let g = Guarded { a: Item { id: 1 }, b: Item { id: 2 } };
+                consume(move g.a);
+            }
+        "#;
+        let err = lower_src(bad_src).unwrap_err();
+        assert!(err.contains("custom `drop`"));
+    }
+
+    #[test]
+    fn rejects_move_inside_loop_without_break() {
+        let bad_loop = r#"
+            struct Item { id: Int, }
+            fun consume(move x: Item) {}
+            fun main() {
+                let x = Item { id: 1 };
+                let mut i = 0;
+                while i < 2 {
+                    consume(move x);
+                    i += 1;
+                }
+            }
+        "#;
+        assert!(lower_src(bad_loop).is_err());
+
+        let ok_break_loop = r#"
+            struct Item { id: Int, }
+            fun consume(move x: Item) {}
+            fun main() {
+                let x = Item { id: 1 };
+                let mut i = 0;
+                while i < 2 {
+                    if i == 1 {
+                        consume(move x);
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        "#;
+        assert!(lower_src(ok_break_loop).is_ok());
+    }
+
+    #[test]
+    fn allows_explicit_clone_without_moving() {
+        let src = r#"
+            struct Item { id: Int, }
+            fun consume(move x: Item) { println(x.id); }
+            fun main() {
+                let x = Item { id: 42 };
+                consume(x.clone());
+                println(x.id);
+            }
+        "#;
+        assert!(lower_src(src).is_ok());
+    }
+}
