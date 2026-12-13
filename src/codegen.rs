@@ -2,26 +2,49 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
-use crate::ir::{
-    IrExpr, IrExprKind, IrFunction, IrPattern, IrProgram, IrStmt,
-};
-use crate::typecheck::{MonoEnumDef, MonoStructDef, Type, TypeDecl};
+use crate::ir::{IrExpr, IrExprKind, IrFunction, IrPattern, IrProgram, IrStmt};
+use crate::typecheck::{EnumId, MonoEnumDef, MonoListDef, MonoStructDef, Type, TypeDecl};
 
 /// Generates minimal-header C code (forward declarations only) from lowered ownership IR.
 pub fn emit_program(program: &IrProgram) -> String {
     let mut out = String::new();
 
     writeln!(out, "extern int printf(const char *fmt, ...);").unwrap();
+    let uses_alloc = uses_string_or_list(program);
+    if uses_alloc {
+        writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
+        writeln!(out, "extern void *malloc(noor_usize size);").unwrap();
+        writeln!(out, "extern void *realloc(void *ptr, noor_usize size);").unwrap();
+        writeln!(out, "extern void free(void *ptr);").unwrap();
+        writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
+        writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
+        writeln!(out, "extern void abort(void);").unwrap();
+        writeln!(out).unwrap();
+        emit_panic_macro_and_fn(&mut out);
+    } else if !program.decl_order.is_empty() {
+        writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
+        writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
+        writeln!(out, "#else").unwrap();
+        writeln!(out, "#define NOOR_UNUSED").unwrap();
+        writeln!(out, "#endif").unwrap();
+    }
     writeln!(out).unwrap();
 
-    // Forward typedefs for all concrete structs and enums.
+    if uses_string(program) {
+        emit_string_runtime(&mut out);
+    }
+
+    // Forward typedefs for all concrete structs, enums, and lists.
     for s in &program.structs {
         writeln!(out, "typedef struct noor_{0} noor_{0};", s.c_name).unwrap();
     }
     for e in &program.enums {
         writeln!(out, "typedef struct noor_{0} noor_{0};", e.c_name).unwrap();
     }
-    if !program.structs.is_empty() || !program.enums.is_empty() {
+    for l in &program.lists {
+        writeln!(out, "typedef struct noor_{0} noor_{0};", l.c_name).unwrap();
+    }
+    if !program.structs.is_empty() || !program.enums.is_empty() || !program.lists.is_empty() {
         writeln!(out).unwrap();
     }
 
@@ -46,6 +69,16 @@ pub fn emit_program(program: &IrProgram) -> String {
                 let e = &program.enums[eid.0];
                 emit_enum_def(&mut out, e, program);
             }
+            TypeDecl::List(lid) => {
+                let l = &program.lists[lid.0];
+                let elem_c = c_type(l.elem_ty, program);
+                writeln!(out, "struct noor_{} {{", l.c_name).unwrap();
+                writeln!(out, "    {elem_c} *data;").unwrap();
+                writeln!(out, "    long long len;").unwrap();
+                writeln!(out, "    long long cap;").unwrap();
+                writeln!(out, "}};").unwrap();
+                writeln!(out).unwrap();
+            }
         }
     }
 
@@ -55,7 +88,26 @@ pub fn emit_program(program: &IrProgram) -> String {
     }
     writeln!(out).unwrap();
 
-    // Synthesized `drop` helpers (declared in topological order).
+    // Forward declarations for drop helpers (needed if List<Struct> and Struct drop reference each other).
+    for decl in &program.decl_order {
+        match decl {
+            TypeDecl::Struct(sid) if program.structs[sid.0].needs_drop => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.structs[sid.0].c_name).unwrap();
+            }
+            TypeDecl::Enum(eid) if program.enums[eid.0].needs_drop => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.enums[eid.0].c_name).unwrap();
+            }
+            TypeDecl::List(lid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.lists[lid.0].c_name).unwrap();
+            }
+            _ => {}
+        }
+    }
+    if !program.decl_order.is_empty() {
+        writeln!(out).unwrap();
+    }
+
+    // Synthesized `drop` helpers.
     for decl in &program.decl_order {
         match decl {
             TypeDecl::Struct(sid) => {
@@ -69,6 +121,10 @@ pub fn emit_program(program: &IrProgram) -> String {
                 if e.needs_drop {
                     emit_enum_drop_helper(&mut out, e, program);
                 }
+            }
+            TypeDecl::List(lid) => {
+                let l = &program.lists[lid.0];
+                emit_list_drop_helper(&mut out, l, program);
             }
         }
     }
@@ -85,8 +141,17 @@ pub fn emit_program(program: &IrProgram) -> String {
                 let e = &program.enums[eid.0];
                 emit_enum_clone_helper(&mut out, e, program);
             }
+            TypeDecl::List(lid) if used_clones.contains(&Type::List(*lid)) => {
+                let l = &program.lists[lid.0];
+                emit_list_clone_helper(&mut out, l, program);
+            }
             _ => {}
         }
+    }
+
+    // List runtime helpers (`new`, `push`, `pop`, `swap`, `at`).
+    for l in &program.lists {
+        emit_list_runtime_helpers(&mut out, l, program);
     }
 
     // Function and method definitions.
@@ -115,9 +180,278 @@ pub fn emit_program(program: &IrProgram) -> String {
     out
 }
 
+fn emit_panic_macro_and_fn(out: &mut String) {
+    writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
+    writeln!(out, "#define NOOR_UNLIKELY(x) __builtin_expect(!!(x), 0)").unwrap();
+    writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
+    writeln!(out, "__attribute__((cold, noreturn))").unwrap();
+    writeln!(out, "#else").unwrap();
+    writeln!(out, "#define NOOR_UNLIKELY(x) (x)").unwrap();
+    writeln!(out, "#define NOOR_UNUSED").unwrap();
+    writeln!(out, "#endif").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline void noor_panic(const char *msg) {{").unwrap();
+    writeln!(out, "    printf(\"noor panic: %s\\n\", msg);").unwrap();
+    writeln!(out, "    abort();").unwrap();
+    writeln!(out, "}}").unwrap();
+}
+
+fn emit_string_runtime(out: &mut String) {
+    // 24-byte Small-String Optimized (SSO) String:
+    // byte 23 bit 7 == 0 => inline SSO (len = byte 23, data in bytes 0..22)
+    // byte 23 bit 7 == 1 => heap buffer (`ptr`, `len`, flag `0x80` at byte 23)
+    writeln!(out, "typedef struct noor_String {{").unwrap();
+    writeln!(out, "    union {{").unwrap();
+    writeln!(out, "        struct {{").unwrap();
+    writeln!(out, "            char buf[23];").unwrap();
+    writeln!(out, "            unsigned char meta;").unwrap();
+    writeln!(out, "        }} sso;").unwrap();
+    writeln!(out, "        struct {{").unwrap();
+    writeln!(out, "            char *ptr;").unwrap();
+    writeln!(out, "            unsigned long long len;").unwrap();
+    writeln!(out, "            unsigned char _pad[7];").unwrap();
+    writeln!(out, "            unsigned char flag;").unwrap();
+    writeln!(out, "        }} heap;").unwrap();
+    writeln!(out, "    }} u;").unwrap();
+    writeln!(out, "}} noor_String;").unwrap();
+    writeln!(
+        out,
+        "typedef char noor_assert_string_24[sizeof(noor_String) == 24 ? 1 : -1];"
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_str_len(const noor_String *s) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return (s->u.sso.meta & 0x80u) ? (long long)s->u.heap.len : (long long)(s->u.sso.meta & 0x7fu);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline const char *noor_str_ptr(const noor_String *s) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return (s->u.sso.meta & 0x80u) ? s->u.heap.ptr : s->u.sso.buf;"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_str_from_bytes(const char *src, unsigned long long len) {{"
+    )
+    .unwrap();
+    writeln!(out, "    noor_String s;").unwrap();
+    writeln!(out, "    if (len <= 23ULL) {{").unwrap();
+    writeln!(
+        out,
+        "        if (len > 0ULL) memcpy(s.u.sso.buf, src, (noor_usize)len);"
+    )
+    .unwrap();
+    writeln!(out, "        s.u.sso.meta = (unsigned char)len;").unwrap();
+    writeln!(out, "    }} else {{").unwrap();
+    writeln!(out, "        char *p = (char *)malloc((noor_usize)len);").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!p)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        memcpy(p, src, (noor_usize)len);").unwrap();
+    writeln!(out, "        s.u.heap.ptr = p;").unwrap();
+    writeln!(out, "        s.u.heap.len = len;").unwrap();
+    writeln!(out, "        s.u.heap.flag = 0x80u;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return s;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_drop_String(noor_String *s) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (s->u.sso.meta & 0x80u) {{").unwrap();
+    writeln!(out, "        free(s->u.heap.ptr);").unwrap();
+    writeln!(out, "        s->u.sso.meta = 0;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_clone_String(noor_String s) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (s.u.sso.meta & 0x80u) {{").unwrap();
+    writeln!(
+        out,
+        "        return noor_str_from_bytes(s.u.heap.ptr, s.u.heap.len);"
+    )
+    .unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return s;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_str_concat(noor_String a, noor_String b) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long la = (unsigned long long)noor_str_len(&a);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long lb = (unsigned long long)noor_str_len(&b);"
+    )
+    .unwrap();
+    writeln!(out, "    unsigned long long total = la + lb;").unwrap();
+    writeln!(out, "    noor_String out;").unwrap();
+    writeln!(out, "    const char *pa = noor_str_ptr(&a);").unwrap();
+    writeln!(out, "    const char *pb = noor_str_ptr(&b);").unwrap();
+    writeln!(out, "    if (total <= 23ULL) {{").unwrap();
+    writeln!(
+        out,
+        "        if (la > 0ULL) memcpy(out.u.sso.buf, pa, (noor_usize)la);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (lb > 0ULL) memcpy(out.u.sso.buf + la, pb, (noor_usize)lb);"
+    )
+    .unwrap();
+    writeln!(out, "        out.u.sso.meta = (unsigned char)total;").unwrap();
+    writeln!(out, "    }} else {{").unwrap();
+    writeln!(out, "        char *p = (char *)malloc((noor_usize)total);").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!p)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        if (la > 0ULL) memcpy(p, pa, (noor_usize)la);").unwrap();
+    writeln!(out, "        if (lb > 0ULL) memcpy(p + la, pb, (noor_usize)lb);").unwrap();
+    writeln!(out, "        out.u.heap.ptr = p;").unwrap();
+    writeln!(out, "        out.u.heap.len = total;").unwrap();
+    writeln!(out, "        out.u.heap.flag = 0x80u;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return out;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline _Bool noor_str_eq(noor_String a, noor_String b) {{"
+    )
+    .unwrap();
+    writeln!(out, "    long long la = noor_str_len(&a);").unwrap();
+    writeln!(out, "    long long lb = noor_str_len(&b);").unwrap();
+    writeln!(out, "    if (la != lb) return 0;").unwrap();
+    writeln!(out, "    if (la == 0LL) return 1;").unwrap();
+    writeln!(
+        out,
+        "    return memcmp(noor_str_ptr(&a), noor_str_ptr(&b), (noor_usize)la) == 0;"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn uses_string_or_list(program: &IrProgram) -> bool {
+    !program.lists.is_empty() || uses_string(program)
+}
+
+fn uses_string(program: &IrProgram) -> bool {
+    fn ty_has_str(ty: Type) -> bool {
+        ty == Type::String
+    }
+    fn expr_has_str(expr: &IrExpr) -> bool {
+        if ty_has_str(expr.ty) {
+            return true;
+        }
+        match &expr.kind {
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base } => expr_has_str(base),
+            IrExprKind::ListLit { items, .. } => items.iter().any(expr_has_str),
+            IrExprKind::Index { base, index } => expr_has_str(base) || expr_has_str(index),
+            IrExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_has_str(&f.value)),
+            IrExprKind::EnumLit { fields, .. } => fields.iter().any(expr_has_str),
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => expr_has_str(left) || expr_has_str(right),
+            IrExprKind::Call { args, .. } => args.iter().any(|a| expr_has_str(&a.expr)),
+            IrExprKind::ListPush { list, item } => expr_has_str(list) || expr_has_str(item),
+            IrExprKind::ListPop { list, .. } => expr_has_str(list),
+            IrExprKind::ListSwap { list, i, j } => {
+                expr_has_str(list) || expr_has_str(i) || expr_has_str(j)
+            }
+            _ => false,
+        }
+    }
+    fn stmts_have_str(stmts: &[IrStmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            IrStmt::Let { ty, value, .. } => ty_has_str(*ty) || expr_has_str(value),
+            IrStmt::Assign { target, value, .. } => expr_has_str(target) || expr_has_str(value),
+            IrStmt::DropDirect { ty, .. } | IrStmt::DropIfFlag { ty, .. } => ty_has_str(*ty),
+            IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => expr_has_str(expr),
+            IrStmt::Return { value, drops } => {
+                value.as_ref().is_some_and(|(e, t)| ty_has_str(*t) || expr_has_str(e))
+                    || stmts_have_str(drops)
+            }
+            IrStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                expr_has_str(cond)
+                    || stmts_have_str(then_body)
+                    || else_body.as_deref().is_some_and(stmts_have_str)
+            }
+            IrStmt::While { cond, body } => expr_has_str(cond) || stmts_have_str(body),
+            IrStmt::For {
+                elem_ty,
+                iter,
+                body,
+                ..
+            } => ty_has_str(*elem_ty) || expr_has_str(iter) || stmts_have_str(body),
+            IrStmt::Match {
+                expr,
+                scrutinee_ty,
+                arms,
+                ..
+            } => {
+                ty_has_str(*scrutinee_ty)
+                    || expr_has_str(expr)
+                    || arms.iter().any(|a| stmts_have_str(&a.body))
+            }
+            _ => false,
+        })
+    }
+
+    program
+        .structs
+        .iter()
+        .any(|s| s.fields.iter().any(|f| f.ty == Type::String))
+        || program
+            .enums
+            .iter()
+            .any(|e| e.variants.iter().any(|v| v.fields.contains(&Type::String)))
+        || program.lists.iter().any(|l| l.elem_ty == Type::String)
+        || program.functions.iter().any(|f| {
+            ty_has_str(f.return_type)
+                || f.params.iter().any(|p| ty_has_str(p.ty))
+                || stmts_have_str(&f.body)
+        })
+}
+
 fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     fn mark_type(ty: Type, program: &IrProgram, set: &mut HashSet<Type>) {
-        if !matches!(ty, Type::Struct(_) | Type::Enum(_)) || !set.insert(ty) {
+        if !matches!(
+            ty,
+            Type::String | Type::Struct(_) | Type::Enum(_) | Type::List(_)
+        ) || !set.insert(ty)
+        {
             return;
         }
         match ty {
@@ -133,6 +467,9 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                     }
                 }
             }
+            Type::List(lid) => {
+                mark_type(program.lists[lid.0].elem_ty, program, set);
+            }
             _ => {}
         }
     }
@@ -145,7 +482,18 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
             }
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
-            | IrExprKind::Println { arg: base } => scan_expr(base, program, set),
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base } => scan_expr(base, program, set),
+            IrExprKind::ListLit { items, .. } => {
+                for i in items {
+                    scan_expr(i, program, set);
+                }
+            }
+            IrExprKind::Index { base, index } => {
+                scan_expr(base, program, set);
+                scan_expr(index, program, set);
+            }
             IrExprKind::StructLit { fields, .. } => {
                 for f in fields {
                     scan_expr(&f.value, program, set);
@@ -156,7 +504,8 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                     scan_expr(f, program, set);
                 }
             }
-            IrExprKind::Binary { left, right, .. } => {
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => {
                 scan_expr(left, program, set);
                 scan_expr(right, program, set);
             }
@@ -164,6 +513,16 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 for a in args {
                     scan_expr(&a.expr, program, set);
                 }
+            }
+            IrExprKind::ListPush { list, item } => {
+                scan_expr(list, program, set);
+                scan_expr(item, program, set);
+            }
+            IrExprKind::ListPop { list, .. } => scan_expr(list, program, set),
+            IrExprKind::ListSwap { list, i, j } => {
+                scan_expr(list, program, set);
+                scan_expr(i, program, set);
+                scan_expr(j, program, set);
             }
             _ => {}
         }
@@ -195,6 +554,10 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 }
                 IrStmt::While { cond, body } => {
                     scan_expr(cond, program, set);
+                    scan_stmts(body, program, set);
+                }
+                IrStmt::For { iter, body, .. } => {
+                    scan_expr(iter, program, set);
                     scan_stmts(body, program, set);
                 }
                 IrStmt::Match { expr, arms, .. } => {
@@ -248,24 +611,44 @@ fn emit_enum_def(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
 
 fn drop_fn_name(ty: Type, program: &IrProgram) -> String {
     match ty {
+        Type::String => "noor_drop_String".to_string(),
         Type::Struct(sid) => format!("noor_drop_{}", program.structs[sid.0].c_name),
         Type::Enum(eid) => format!("noor_drop_{}", program.enums[eid.0].c_name),
-        _ => unreachable!("only Struct/Enum have drop helpers"),
+        Type::List(lid) => format!("noor_drop_{}", program.lists[lid.0].c_name),
+        _ => unreachable!("only String/Struct/Enum/List have drop helpers"),
+    }
+}
+
+fn clone_fn_name(ty: Type, program: &IrProgram) -> String {
+    match ty {
+        Type::String => "noor_clone_String".to_string(),
+        Type::Struct(sid) => format!("noor_clone_{}", program.structs[sid.0].c_name),
+        Type::Enum(eid) => format!("noor_clone_{}", program.enums[eid.0].c_name),
+        Type::List(lid) => format!("noor_clone_{}", program.lists[lid.0].c_name),
+        _ => unreachable!("only String/Struct/Enum/List have clone helpers"),
     }
 }
 
 fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
     match ty {
+        Type::String | Type::List(_) => true,
         Type::Struct(sid) => program.structs[sid.0].needs_drop,
         Type::Enum(eid) => program.enums[eid.0].needs_drop,
         _ => false,
     }
 }
 
+fn type_needs_clone_helper(ty: Type) -> bool {
+    matches!(
+        ty,
+        Type::String | Type::Struct(_) | Type::Enum(_) | Type::List(_)
+    )
+}
+
 fn emit_struct_drop_helper(out: &mut String, s: &MonoStructDef, program: &IrProgram) {
     writeln!(
         out,
-        "static void noor_drop_{0}(noor_{0} *v) {{",
+        "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v) {{",
         s.c_name
     )
     .unwrap();
@@ -287,7 +670,7 @@ fn emit_struct_drop_helper(out: &mut String, s: &MonoStructDef, program: &IrProg
 fn emit_enum_drop_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
     writeln!(
         out,
-        "static void noor_drop_{0}(noor_{0} *v) {{",
+        "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v) {{",
         e.c_name
     )
     .unwrap();
@@ -325,20 +708,37 @@ fn emit_enum_drop_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram)
     writeln!(out).unwrap();
 }
 
+fn emit_list_drop_helper(out: &mut String, l: &MonoListDef, program: &IrProgram) {
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v) {{",
+        l.c_name
+    )
+    .unwrap();
+    if type_needs_drop(l.elem_ty, program) {
+        let helper = drop_fn_name(l.elem_ty, program);
+        writeln!(out, "    for (long long i = v->len - 1LL; i >= 0LL; i--) {{").unwrap();
+        writeln!(out, "        {helper}(&v->data[i]);").unwrap();
+        writeln!(out, "    }}").unwrap();
+    }
+    writeln!(out, "    free(v->data);").unwrap();
+    writeln!(out, "    v->data = 0;").unwrap();
+    writeln!(out, "    v->len = 0;").unwrap();
+    writeln!(out, "    v->cap = 0;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
 fn emit_struct_clone_helper(out: &mut String, s: &MonoStructDef, program: &IrProgram) {
     writeln!(
         out,
-        "static noor_{0} noor_clone_{0}(noor_{0} v) {{",
+        "static inline noor_{0} noor_clone_{0}(noor_{0} v) {{",
         s.c_name
     )
     .unwrap();
     for f in &s.fields {
-        if matches!(f.ty, Type::Struct(_) | Type::Enum(_)) {
-            let helper = match f.ty {
-                Type::Struct(sid) => format!("noor_clone_{}", program.structs[sid.0].c_name),
-                Type::Enum(eid) => format!("noor_clone_{}", program.enums[eid.0].c_name),
-                _ => unreachable!(),
-            };
+        if type_needs_clone_helper(f.ty) {
+            let helper = clone_fn_name(f.ty, program);
             writeln!(out, "    v.noor_{0} = {helper}(v.noor_{0});", f.name).unwrap();
         }
     }
@@ -350,18 +750,14 @@ fn emit_struct_clone_helper(out: &mut String, s: &MonoStructDef, program: &IrPro
 fn emit_enum_clone_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
     writeln!(
         out,
-        "static noor_{0} noor_clone_{0}(noor_{0} v) {{",
+        "static inline noor_{0} noor_clone_{0}(noor_{0} v) {{",
         e.c_name
     )
     .unwrap();
     let clone_variants: Vec<_> = e
         .variants
         .iter()
-        .filter(|v| {
-            v.fields
-                .iter()
-                .any(|&t| matches!(t, Type::Struct(_) | Type::Enum(_)))
-        })
+        .filter(|v| v.fields.iter().any(|&t| type_needs_clone_helper(t)))
         .collect();
     if !clone_variants.is_empty() {
         for (idx, v) in clone_variants.iter().enumerate() {
@@ -373,14 +769,8 @@ fn emit_enum_clone_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram
             )
             .unwrap();
             for (fi, &fty) in v.fields.iter().enumerate() {
-                if matches!(fty, Type::Struct(_) | Type::Enum(_)) {
-                    let helper = match fty {
-                        Type::Struct(sid) => {
-                            format!("noor_clone_{}", program.structs[sid.0].c_name)
-                        }
-                        Type::Enum(eid) => format!("noor_clone_{}", program.enums[eid.0].c_name),
-                        _ => unreachable!(),
-                    };
+                if type_needs_clone_helper(fty) {
+                    let helper = clone_fn_name(fty, program);
                     writeln!(
                         out,
                         "        v.payload.v_{0}.f{fi} = {helper}(v.payload.v_{0}.f{fi});",
@@ -397,14 +787,224 @@ fn emit_enum_clone_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram
     writeln!(out).unwrap();
 }
 
+fn emit_list_clone_helper(out: &mut String, l: &MonoListDef, program: &IrProgram) {
+    let elem_c = c_type(l.elem_ty, program);
+    writeln!(
+        out,
+        "static inline noor_{0} noor_clone_{0}(noor_{0} v) {{",
+        l.c_name
+    )
+    .unwrap();
+    writeln!(out, "    noor_{} out = {{ 0, v.len, v.len }};", l.c_name).unwrap();
+    writeln!(out, "    if (v.len > 0LL) {{").unwrap();
+    writeln!(
+        out,
+        "        out.data = ({elem_c} *)malloc((noor_usize)v.len * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!out.data)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    if type_needs_clone_helper(l.elem_ty) {
+        let helper = clone_fn_name(l.elem_ty, program);
+        writeln!(out, "        for (long long i = 0LL; i < v.len; i++) {{").unwrap();
+        writeln!(out, "            out.data[i] = {helper}(v.data[i]);").unwrap();
+        writeln!(out, "        }}").unwrap();
+    } else {
+        writeln!(
+            out,
+            "        memcpy(out.data, v.data, (noor_usize)v.len * sizeof({elem_c}));"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return out;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, program: &IrProgram) {
+    let elem_c = c_type(l.elem_ty, program);
+    let lc = &l.c_name;
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{lc} noor_list_new_{lc}(void) {{ return (noor_{lc}){{ 0, 0, 0 }}; }}"
+    )
+    .unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_list_push_{lc}(noor_{lc} *l, {elem_c} item) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (l->len == l->cap) {{").unwrap();
+    writeln!(
+        out,
+        "        long long new_cap = (l->cap == 0LL) ? 4LL : (l->cap * 2LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        {elem_c} *np = ({elem_c} *)realloc(l->data, (noor_usize)new_cap * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!np)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(out, "        l->data = np;").unwrap();
+    writeln!(out, "        l->cap = new_cap;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    l->data[l->len++] = item;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline {elem_c} *noor_list_at_{lc}(const noor_{lc} *l, long long idx) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY((unsigned long long)idx >= (unsigned long long)l->len)) noor_panic(\"list index out of bounds\");"
+    )
+    .unwrap();
+    writeln!(out, "    return ({elem_c} *)&l->data[idx];").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_list_swap_{lc}(noor_{lc} *l, long long i, long long j) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY((unsigned long long)i >= (unsigned long long)l->len || (unsigned long long)j >= (unsigned long long)l->len)) noor_panic(\"list index out of bounds\");"
+    )
+    .unwrap();
+    writeln!(out, "    {elem_c} tmp = l->data[i];").unwrap();
+    writeln!(out, "    l->data[i] = l->data[j];").unwrap();
+    writeln!(out, "    l->data[j] = tmp;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    // Emit pop helper if Option<Elem> was instantiated.
+    let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
+    if let Some(opt_eid) = pop_opt {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_list_pop_{lc}(noor_{lc} *l) {{"
+        )
+        .unwrap();
+        writeln!(out, "    if (l->len == 0LL) {{").unwrap();
+        writeln!(
+            out,
+            "        return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
+        )
+        .unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    l->len--;").unwrap();
+        writeln!(
+            out,
+            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = l->data[l->len] }} }} }};"
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
+    writeln!(out).unwrap();
+}
+
+fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &IrProgram) -> Option<EnumId> {
+    fn in_expr(expr: &IrExpr, list_id: crate::typecheck::ListId) -> Option<EnumId> {
+        match &expr.kind {
+            IrExprKind::ListPop { list, option_enum } => {
+                if list.ty == Type::List(list_id) {
+                    return Some(*option_enum);
+                }
+                in_expr(list, list_id)
+            }
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base } => in_expr(base, list_id),
+            IrExprKind::ListLit { items, .. } => items.iter().find_map(|i| in_expr(i, list_id)),
+            IrExprKind::Index { base, index } => {
+                in_expr(base, list_id).or_else(|| in_expr(index, list_id))
+            }
+            IrExprKind::StructLit { fields, .. } => {
+                fields.iter().find_map(|f| in_expr(&f.value, list_id))
+            }
+            IrExprKind::EnumLit { fields, .. } => fields.iter().find_map(|f| in_expr(f, list_id)),
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => {
+                in_expr(left, list_id).or_else(|| in_expr(right, list_id))
+            }
+            IrExprKind::Call { args, .. } => args.iter().find_map(|a| in_expr(&a.expr, list_id)),
+            IrExprKind::ListPush { list, item } => {
+                in_expr(list, list_id).or_else(|| in_expr(item, list_id))
+            }
+            IrExprKind::ListSwap { list, i, j } => in_expr(list, list_id)
+                .or_else(|| in_expr(i, list_id))
+                .or_else(|| in_expr(j, list_id)),
+            _ => None,
+        }
+    }
+    fn in_stmts(stmts: &[IrStmt], list_id: crate::typecheck::ListId) -> Option<EnumId> {
+        for s in stmts {
+            let found = match s {
+                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
+                    in_expr(value, list_id)
+                }
+                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, list_id),
+                IrStmt::Return { value, drops } => value
+                    .as_ref()
+                    .and_then(|(e, _)| in_expr(e, list_id))
+                    .or_else(|| in_stmts(drops, list_id)),
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => in_expr(cond, list_id)
+                    .or_else(|| in_stmts(then_body, list_id))
+                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, list_id))),
+                IrStmt::While { cond, body } => {
+                    in_expr(cond, list_id).or_else(|| in_stmts(body, list_id))
+                }
+                IrStmt::For { iter, body, .. } => {
+                    in_expr(iter, list_id).or_else(|| in_stmts(body, list_id))
+                }
+                IrStmt::Match { expr, arms, .. } => in_expr(expr, list_id)
+                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, list_id))),
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    program
+        .functions
+        .iter()
+        .find_map(|f| in_stmts(&f.body, list_id))
+}
+
 fn c_type(ty: Type, program: &IrProgram) -> String {
     match ty {
         Type::Int => "long long".to_string(),
         Type::Float => "double".to_string(),
         Type::Bool => "_Bool".to_string(),
+        Type::String => "noor_String".to_string(),
         Type::Void => "void".to_string(),
         Type::Struct(id) => format!("noor_{}", program.structs[id.0].c_name),
         Type::Enum(id) => format!("noor_{}", program.enums[id.0].c_name),
+        Type::List(id) => format!("noor_{}", program.lists[id.0].c_name),
     }
 }
 
@@ -476,8 +1076,12 @@ fn emit_block(
                     writeln!(out, "{pad}_Bool {fname} = 1;").unwrap();
                 }
             }
-            IrStmt::Assign { target, op, value } => {
-                let target_c = emit_lvalue(target, program);
+            IrStmt::Assign {
+                target,
+                op,
+                value,
+                drop_old,
+            } => {
                 let op_c = match op {
                     AssignOp::Assign => "=",
                     AssignOp::AddAssign => "+=",
@@ -486,8 +1090,22 @@ fn emit_block(
                     AssignOp::DivAssign => "/=",
                     AssignOp::ModAssign => "%=",
                 };
-                let val_c = emit_expr(value, program);
-                writeln!(out, "{pad}{target_c} {op_c} {val_c};").unwrap();
+                if *drop_old {
+                    let tmp_id = *temp_counter;
+                    *temp_counter += 1;
+                    let elem_c = c_type(target.ty, program);
+                    let ptr_c = emit_place_addr(target, program);
+                    let val_c = emit_expr(value, program);
+                    let helper = drop_fn_name(target.ty, program);
+                    writeln!(out, "{pad}{elem_c} *__noor_slot_{tmp_id} = {ptr_c};").unwrap();
+                    writeln!(out, "{pad}{elem_c} __noor_new_{tmp_id} = {val_c};").unwrap();
+                    writeln!(out, "{pad}{helper}(__noor_slot_{tmp_id});").unwrap();
+                    writeln!(out, "{pad}*__noor_slot_{tmp_id} = __noor_new_{tmp_id};").unwrap();
+                } else {
+                    let target_c = emit_lvalue(target, program);
+                    let val_c = emit_expr(value, program);
+                    writeln!(out, "{pad}{target_c} {op_c} {val_c};").unwrap();
+                }
             }
             IrStmt::SetDropFlag { flag_name, active } => {
                 let val = if *active { 1 } else { 0 };
@@ -562,6 +1180,57 @@ fn emit_block(
                 writeln!(out, "{pad}while ({cond_c}) {{").unwrap();
                 emit_block(out, body, indent + 1, program, temp_counter);
                 writeln!(out, "{pad}}}").unwrap();
+            }
+            IrStmt::For {
+                var_c_name,
+                mutable,
+                elem_ty,
+                iter,
+                drop_temp_iter,
+                body,
+            } => {
+                let loop_id = *temp_counter;
+                *temp_counter += 1;
+                let iter_c_ty = c_type(iter.ty, program);
+                let elem_c_ty = c_type(*elem_ty, program);
+                let iter_expr_c = emit_expr(iter, program);
+
+                let iter_ref = if *drop_temp_iter {
+                    let iter_tmp = format!("__noor_iter_{loop_id}");
+                    writeln!(out, "{pad}{iter_c_ty} {iter_tmp} = {iter_expr_c};").unwrap();
+                    iter_tmp
+                } else {
+                    iter_expr_c
+                };
+
+                // Counted loop lowering: cache local `len` and `data` pointers before loop.
+                writeln!(out, "{pad}long long __noor_len_{loop_id} = {iter_ref}.len;").unwrap();
+                writeln!(out, "{pad}{elem_c_ty} *__noor_data_{loop_id} = {iter_ref}.data;").unwrap();
+                writeln!(
+                    out,
+                    "{pad}for (long long __noor_i_{loop_id} = 0LL; __noor_i_{loop_id} < __noor_len_{loop_id}; __noor_i_{loop_id}++) {{"
+                )
+                .unwrap();
+                let inner_pad = "    ".repeat(indent + 1);
+                if *mutable {
+                    writeln!(
+                        out,
+                        "{inner_pad}{elem_c_ty} *{var_c_name} = &__noor_data_{loop_id}[__noor_i_{loop_id}];"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        out,
+                        "{inner_pad}{elem_c_ty} {var_c_name} = __noor_data_{loop_id}[__noor_i_{loop_id}];"
+                    )
+                    .unwrap();
+                }
+                emit_block(out, body, indent + 1, program, temp_counter);
+                writeln!(out, "{pad}}}").unwrap();
+                if *drop_temp_iter {
+                    let helper = drop_fn_name(iter.ty, program);
+                    writeln!(out, "{pad}{helper}(&{iter_ref});").unwrap();
+                }
             }
             IrStmt::Match {
                 expr,
@@ -676,9 +1345,7 @@ fn collect_pattern_checks(
 ) {
     match pat {
         IrPattern::Wildcard => {}
-        IrPattern::Binding {
-            c_name, ty, ..
-        } => {
+        IrPattern::Binding { c_name, ty, .. } => {
             bindings.push((c_name.clone(), *ty, access.to_string()));
         }
         IrPattern::Int(n) => {
@@ -723,27 +1390,75 @@ fn emit_lvalue(expr: &IrExpr, program: &IrProgram) -> String {
                 format!("{c_name}->noor_{field}")
             } else if matches!(
                 base.kind,
-                IrExprKind::Var { .. } | IrExprKind::FieldAccess { .. }
+                IrExprKind::Var { .. } | IrExprKind::FieldAccess { .. } | IrExprKind::Index { .. }
             ) {
                 format!("{}.noor_{field}", emit_lvalue(base, program))
             } else {
                 format!("({}).noor_{field}", emit_expr(base, program))
             }
         }
+        IrExprKind::Index { base, index } => {
+            let Type::List(lid) = base.ty else {
+                unreachable!("index base must be List");
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr_c = emit_place_or_temp_addr(base, program);
+            let idx_c = emit_expr(index, program);
+            format!("(*noor_list_at_{lc}({ptr_c}, {idx_c}))")
+        }
         _ => unreachable!("typecheck guarantees assignment/mut target is a place expression"),
     }
 }
 
 fn emit_place_addr(expr: &IrExpr, program: &IrProgram) -> String {
-    if let IrExprKind::Var {
-        c_name,
-        is_mut_param: true,
-    } = &expr.kind
-    {
-        c_name.clone()
-    } else {
-        format!("&{}", emit_lvalue(expr, program))
+    match &expr.kind {
+        IrExprKind::Var {
+            c_name,
+            is_mut_param: true,
+        } => c_name.clone(),
+        IrExprKind::Index { base, index } => {
+            let Type::List(lid) = base.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr_c = emit_place_or_temp_addr(base, program);
+            let idx_c = emit_expr(index, program);
+            format!("noor_list_at_{lc}({ptr_c}, {idx_c})")
+        }
+        _ => format!("&{}", emit_lvalue(expr, program)),
     }
+}
+
+fn emit_place_or_temp_addr(expr: &IrExpr, program: &IrProgram) -> String {
+    match &expr.kind {
+        IrExprKind::Var { .. } | IrExprKind::FieldAccess { .. } | IrExprKind::Index { .. } => {
+            emit_place_addr(expr, program)
+        }
+        _ => {
+            let c_ty = c_type(expr.ty, program);
+            let val_c = emit_expr(expr, program);
+            format!("&({c_ty}){{ {val_c} }}")
+        }
+    }
+}
+
+fn emit_c_string_literal(s: &str) -> String {
+    let mut out = String::from("\"");
+    for b in s.bytes() {
+        match b {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7e => out.push(b as char),
+            other => {
+                write!(out, "\\x{other:02x}").unwrap();
+            }
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
@@ -752,6 +1467,11 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
         IrExprKind::Float(f) => format!("{f:?}"),
         IrExprKind::Bool(true) => "1".to_string(),
         IrExprKind::Bool(false) => "0".to_string(),
+        IrExprKind::StringLit(s) => {
+            let escaped = emit_c_string_literal(s);
+            let len = s.len();
+            format!("noor_str_from_bytes({escaped}, {len}ULL)")
+        }
         IrExprKind::Var {
             c_name,
             is_mut_param: false,
@@ -761,6 +1481,71 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             is_mut_param: true,
         } => format!("(*{c_name})"),
         IrExprKind::FieldAccess { .. } => emit_lvalue(expr, program),
+        IrExprKind::Index { .. } => emit_lvalue(expr, program),
+        IrExprKind::ListNew { list_id } => {
+            let lc = &program.lists[list_id.0].c_name;
+            format!("noor_list_new_{lc}()")
+        }
+        IrExprKind::ListLit { list_id, items } => {
+            let l = &program.lists[list_id.0];
+            if items.is_empty() {
+                return format!("noor_list_new_{}()", l.c_name);
+            }
+            let elem_c = c_type(l.elem_ty, program);
+            let n = items.len();
+            let elems_c = items
+                .iter()
+                .map(|it| emit_expr(it, program))
+                .collect::<Vec<_>>()
+                .join(", ");
+            // GCC/Clang statement expression cleanly builds and initializes a heap-backed List<T>.
+            format!(
+                "(__extension__ ({{ noor_{lc} __l = {{ ({elem_c} *)malloc({n}ULL * sizeof({elem_c})), {n}LL, {n}LL }}; if (NOOR_UNLIKELY(!__l.data)) noor_panic(\"out of memory\"); {elem_c} __init[{n}] = {{ {elems_c} }}; memcpy(__l.data, __init, {n}ULL * sizeof({elem_c})); __l; }}))",
+                lc = l.c_name
+            )
+        }
+        IrExprKind::StringConcat { left, right } => {
+            format!(
+                "noor_str_concat({}, {})",
+                emit_expr(left, program),
+                emit_expr(right, program)
+            )
+        }
+        IrExprKind::StringLen { expr: inner } => {
+            let ptr = emit_place_or_temp_addr(inner, program);
+            format!("noor_str_len({ptr})")
+        }
+        IrExprKind::ListLen { expr: inner } => {
+            let inner_c = emit_expr(inner, program);
+            format!("({inner_c}).len")
+        }
+        IrExprKind::ListPush { list, item } => {
+            let Type::List(lid) = list.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr = emit_place_addr(list, program);
+            let item_c = emit_expr(item, program);
+            format!("noor_list_push_{lc}({ptr}, {item_c})")
+        }
+        IrExprKind::ListPop { list, .. } => {
+            let Type::List(lid) = list.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr = emit_place_addr(list, program);
+            format!("noor_list_pop_{lc}({ptr})")
+        }
+        IrExprKind::ListSwap { list, i, j } => {
+            let Type::List(lid) = list.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr = emit_place_addr(list, program);
+            let i_c = emit_expr(i, program);
+            let j_c = emit_expr(j, program);
+            format!("noor_list_swap_{lc}({ptr}, {i_c}, {j_c})")
+        }
         IrExprKind::StructLit { struct_id, fields } => {
             let s = &program.structs[struct_id.0];
             if fields.is_empty() {
@@ -805,6 +1590,18 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             format!("({op_c}{inner_c})")
         }
         IrExprKind::Binary { left, op, right } => {
+            if left.ty == Type::String {
+                let eq_call = format!(
+                    "noor_str_eq({}, {})",
+                    emit_expr(left, program),
+                    emit_expr(right, program)
+                );
+                return match op {
+                    BinaryOp::Eq => eq_call,
+                    BinaryOp::Neq => format!("(!{eq_call})"),
+                    _ => unreachable!(),
+                };
+            }
             let left_c = emit_expr(left, program);
             let right_c = emit_expr(right, program);
             let op_c = match op {
@@ -840,14 +1637,10 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
         }
         IrExprKind::Clone { expr: inner } => {
             let inner_c = emit_expr(inner, program);
-            match inner.ty {
-                Type::Struct(sid) => {
-                    format!("noor_clone_{}({inner_c})", program.structs[sid.0].c_name)
-                }
-                Type::Enum(eid) => {
-                    format!("noor_clone_{}({inner_c})", program.enums[eid.0].c_name)
-                }
-                _ => inner_c,
+            if type_needs_clone_helper(inner.ty) {
+                format!("{}({inner_c})", clone_fn_name(inner.ty, program))
+            } else {
+                inner_c
             }
         }
         IrExprKind::Println { arg } => {
@@ -856,8 +1649,14 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 Type::Int => format!("printf(\"%lld\\n\", {arg_c})"),
                 Type::Float => format!("printf(\"%g\\n\", {arg_c})"),
                 Type::Bool => format!("printf(\"%s\\n\", ({arg_c}) ? \"true\" : \"false\")"),
-                Type::Void | Type::Struct(_) | Type::Enum(_) => {
-                    unreachable!("typecheck rejects Void/Struct/Enum in println")
+                Type::String => {
+                    let ptr = emit_place_or_temp_addr(arg, program);
+                    format!(
+                        "(__extension__ ({{ const noor_String *__ps = {ptr}; printf(\"%.*s\\n\", (int)noor_str_len(__ps), noor_str_ptr(__ps)); }}))"
+                    )
+                }
+                Type::Void | Type::Struct(_) | Type::Enum(_) | Type::List(_) => {
+                    unreachable!("typecheck rejects unsupported types in println")
                 }
             }
         }
@@ -969,5 +1768,26 @@ mod tests {
         assert!(c_code.contains("__noor_drop_1 = 0;"));
         assert!(c_code.contains("if (__noor_drop_1) {"));
         assert!(c_code.contains("noor_drop_Tracker(&noor_b);"));
+    }
+
+    #[test]
+    fn emits_sso_string_and_counted_list_loop() {
+        let c_code = emit_src(
+            r#"
+            fun main() {
+                let s = "hello";
+                println(s);
+                let mut nums = [1, 2, 3];
+                for mut x in nums {
+                    x *= 2;
+                }
+                println(nums[1]);
+            }
+        "#,
+        );
+
+        assert!(c_code.contains("sizeof(noor_String) == 24"));
+        assert!(c_code.contains("long long *__noor_data_"));
+        assert!(c_code.contains("noor_list_at_List__Int"));
     }
 }
