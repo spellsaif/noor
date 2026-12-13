@@ -1,8 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
-    self, AssignOp, BinaryOp, Block, EnumDef, Expr, ExprKind, Function, GenericParam, ImplBlock,
-    ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TypeRef, UnaryOp, VariantDef,
+    self, ArgMode, AssignOp, BinaryOp, Block, EnumDef, Expr, ExprKind, Function, GenericParam,
+    ImplBlock, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TypeRef, UnaryOp,
+    VariantDef,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,6 +22,12 @@ pub enum Type {
     Enum(EnumId),
 }
 
+impl Type {
+    pub fn is_copy(self) -> bool {
+        matches!(self, Type::Int | Type::Float | Type::Bool | Type::Void)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeDecl {
     Struct(StructId),
@@ -33,6 +40,8 @@ pub struct MonoStructDef {
     pub c_name: String,
     pub display_name: String,
     pub fields: Vec<MonoFieldDef>,
+    pub drop_fn: Option<String>,
+    pub needs_drop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +56,8 @@ pub struct MonoEnumDef {
     pub c_name: String,
     pub display_name: String,
     pub variants: Vec<MonoVariantDef>,
+    pub drop_fn: Option<String>,
+    pub needs_drop: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -136,7 +147,7 @@ pub enum TypedPattern {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedCallArg {
-    pub is_mut: bool,
+    pub mode: ParamMode,
     pub expr: TypedExpr,
 }
 
@@ -176,6 +187,12 @@ pub enum TypedExprKind {
     },
     Unary {
         op: UnaryOp,
+        expr: Box<TypedExpr>,
+    },
+    Move {
+        expr: Box<TypedExpr>,
+    },
+    Clone {
         expr: Box<TypedExpr>,
     },
     Binary {
@@ -401,7 +418,74 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         ));
     }
 
+    // Instantiate `drop(mut self)` destructors for all monomorphized structs and enums.
+    let mut checked_structs = 0usize;
+    let mut checked_enums = 0usize;
+    while checked_structs < mono.mono_structs.len() || checked_enums < mono.mono_enums.len() {
+        while checked_structs < mono.mono_structs.len() {
+            let sid = StructId(checked_structs);
+            checked_structs += 1;
+            if let Some(sig) =
+                mono.find_impl_method(Type::Struct(sid), "drop", &[], Span { line: 0, col: 0 })?
+            {
+                if !sig.has_self
+                    || sig.self_mode != Some(ParamMode::Mut)
+                    || sig.params.len() != 1
+                    || sig.return_type != Type::Void
+                {
+                    return Err(format!(
+                        "`drop` on '{}' must have signature `fun drop(mut self)`",
+                        mono.mono_structs[sid.0].display_name
+                    ));
+                }
+                mono.mono_structs[sid.0].drop_fn = Some(sig.c_name);
+            }
+        }
+        while checked_enums < mono.mono_enums.len() {
+            let eid = EnumId(checked_enums);
+            checked_enums += 1;
+            if let Some(sig) =
+                mono.find_impl_method(Type::Enum(eid), "drop", &[], Span { line: 0, col: 0 })?
+            {
+                if !sig.has_self
+                    || sig.self_mode != Some(ParamMode::Mut)
+                    || sig.params.len() != 1
+                    || sig.return_type != Type::Void
+                {
+                    return Err(format!(
+                        "`drop` on '{}' must have signature `fun drop(mut self)`",
+                        mono.mono_enums[eid.0].display_name
+                    ));
+                }
+                mono.mono_enums[eid.0].drop_fn = Some(sig.c_name);
+            }
+        }
+    }
+
     let decl_order = mono.topo_sort_decls()?;
+
+    // Compute `needs_drop` bottom-up in topological dependency order.
+    for &decl in &decl_order {
+        match decl {
+            TypeDecl::Struct(sid) => {
+                let has_custom = mono.mono_structs[sid.0].drop_fn.is_some();
+                let field_drop = mono.mono_structs[sid.0]
+                    .fields
+                    .iter()
+                    .any(|f| type_needs_drop(f.ty, &mono.mono_structs, &mono.mono_enums));
+                mono.mono_structs[sid.0].needs_drop = has_custom || field_drop;
+            }
+            TypeDecl::Enum(eid) => {
+                let has_custom = mono.mono_enums[eid.0].drop_fn.is_some();
+                let variant_drop = mono.mono_enums[eid.0].variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|&t| type_needs_drop(t, &mono.mono_structs, &mono.mono_enums))
+                });
+                mono.mono_enums[eid.0].needs_drop = has_custom || variant_drop;
+            }
+        }
+    }
 
     Ok(TypedProgram {
         structs: mono.mono_structs,
@@ -409,6 +493,14 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         decl_order,
         functions: mono.mono_functions,
     })
+}
+
+fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -> bool {
+    match ty {
+        Type::Struct(sid) => structs[sid.0].needs_drop,
+        Type::Enum(eid) => enums[eid.0].needs_drop,
+        _ => false,
+    }
 }
 
 fn builtin_enums() -> Vec<EnumDef> {
@@ -668,6 +760,8 @@ impl<'a> MonoCtx<'a> {
             c_name,
             display_name,
             fields: Vec::new(),
+            drop_fn: None,
+            needs_drop: false,
         });
         self.struct_cache.insert(key, id);
 
@@ -733,6 +827,8 @@ impl<'a> MonoCtx<'a> {
             c_name,
             display_name,
             variants: Vec::new(),
+            drop_fn: None,
+            needs_drop: false,
         });
         self.enum_cache.insert(key, id);
 
@@ -1982,6 +2078,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                 }
             }
+            ExprKind::Move { expr: inner } => {
+                let typed_inner = self.check_expr(inner, expected)?;
+                if typed_inner.ty == Type::Void {
+                    return Err(err(expr.span, "cannot `move` a Void expression"));
+                }
+                let ty = typed_inner.ty;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Move {
+                        expr: Box::new(typed_inner),
+                    },
+                    ty,
+                })
+            }
             ExprKind::Binary { left, op, right } => {
                 let hint = match op {
                     BinaryOp::And | BinaryOp::Or => Some(Type::Bool),
@@ -2269,7 +2378,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
 
         for arg in args {
-            if arg.is_mut {
+            if arg.mode == ArgMode::Mut {
                 return Err(err(
                     arg.span,
                     "enum variant constructors take values, not `mut` borrows",
@@ -2379,10 +2488,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     &format!("`println` expects 1 argument, found {}", args.len()),
                 ));
             }
-            if args[0].is_mut {
+            if args[0].mode != ArgMode::In {
                 return Err(err(
                     args[0].span,
-                    "`println` takes an `in` argument, not `mut`",
+                    "`println` takes an `in` argument, not `mut` or `move`",
                 ));
             }
             let typed_arg = self.check_expr(&args[0].expr, None)?;
@@ -2605,15 +2714,29 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             resolved_m_args.push(self.mono.resolve_type_ref(ta, self.type_env)?);
         }
 
-        let sig = self
+        let found = self
             .mono
-            .find_impl_method(target_ty, method, &resolved_m_args, span)?
-            .ok_or_else(|| {
-                err(
-                    span,
-                    &format!("type '{target_name}' has no method '{method}'"),
-                )
-            })?;
+            .find_impl_method(target_ty, method, &resolved_m_args, span)?;
+
+        // Built-in `.clone()` fallback when no custom `impl` method overrides it.
+        if found.is_none() && method == "clone" && method_type_args.is_empty() && args.is_empty() {
+            if target_ty == Type::Void {
+                return Err(err(span, "cannot clone Void"));
+            }
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Clone {
+                    expr: Box::new(typed_receiver),
+                },
+                ty: target_ty,
+            });
+        }
+
+        let sig = found.ok_or_else(|| {
+            err(
+                span,
+                &format!("type '{target_name}' has no method '{method}'"),
+            )
+        })?;
 
         if !sig.has_self {
             return Err(err(
@@ -2652,7 +2775,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
 
         let self_place_arg = PlaceArg {
-            is_mut: self_is_mut,
+            is_mut: self_mode != ParamMode::In,
             place: recv_place,
             span: receiver.span,
             label: format_place_or_expr(receiver),
@@ -2669,7 +2792,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
         let mut all_args = Vec::with_capacity(1 + typed_args.len());
         all_args.push(TypedCallArg {
-            is_mut: self_is_mut,
+            mode: self_mode,
             expr: typed_receiver,
         });
         all_args.append(&mut typed_args);
@@ -2876,11 +2999,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         for (arg, (param_mode, param_name, param_ty)) in args.iter().zip(expected_params.iter()) {
             match param_mode {
                 ParamMode::In => {
-                    if arg.is_mut {
+                    if arg.mode != ArgMode::In {
                         return Err(err(
                             arg.span,
                             &format!(
-                                "parameter '{param_name}' of '{callee_label}' is `in`; remove `mut` at call site"
+                                "parameter '{param_name}' of '{callee_label}' is `in`; remove `mut`/`move` at call site"
                             ),
                         ));
                     }
@@ -2902,12 +3025,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         label: format_place_or_expr(&arg.expr),
                     });
                     typed_args.push(TypedCallArg {
-                        is_mut: false,
+                        mode: ParamMode::In,
                         expr: typed_expr,
                     });
                 }
                 ParamMode::Mut => {
-                    if !arg.is_mut {
+                    if arg.mode != ArgMode::Mut {
                         return Err(err(
                             arg.span,
                             &format!(
@@ -2953,7 +3076,47 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         label: format_place_or_expr(&arg.expr),
                     });
                     typed_args.push(TypedCallArg {
+                        mode: ParamMode::Mut,
+                        expr: typed_expr,
+                    });
+                }
+                ParamMode::Move => {
+                    if arg.mode == ArgMode::Mut {
+                        return Err(err(
+                            arg.span,
+                            &format!(
+                                "parameter '{param_name}' of '{callee_label}' is `move`, not `mut`"
+                            ),
+                        ));
+                    }
+                    let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
+                    if typed_expr.ty != *param_ty {
+                        return Err(err(
+                            arg.span,
+                            &format!(
+                                "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
+                                self.mono.format_type(*param_ty),
+                                self.mono.format_type(typed_expr.ty)
+                            ),
+                        ));
+                    }
+                    let place = extract_place(&arg.expr);
+                    if arg.mode == ArgMode::In && !typed_expr.ty.is_copy() && place.is_some() {
+                        return Err(err(
+                            arg.span,
+                            &format!(
+                                "parameter '{param_name}' of '{callee_label}' is `move`; pass it as `move <place>`"
+                            ),
+                        ));
+                    }
+                    place_args.push(PlaceArg {
                         is_mut: true,
+                        place,
+                        span: arg.span,
+                        label: format_place_or_expr(&arg.expr),
+                    });
+                    typed_args.push(TypedCallArg {
+                        mode: ParamMode::Move,
                         expr: typed_expr,
                     });
                 }
