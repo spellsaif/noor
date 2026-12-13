@@ -5,17 +5,26 @@ use std::fs;
 use std::io;
 use std::process::{Command, ExitCode};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Allocator {
+    System,
+    Jemalloc,
+    Tcmalloc,
+}
+
 enum Mode {
     Tokens,
     Ast,
     Build {
         release: bool,
         no_restrict: bool,
+        allocator: Allocator,
         cc: Option<String>,
     },
     Run {
         release: bool,
         no_restrict: bool,
+        allocator: Allocator,
         cc: Option<String>,
     },
 }
@@ -33,7 +42,7 @@ fn main() -> ExitCode {
 fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--no-restrict] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--no-restrict] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
+            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
             args[0]
         )
     };
@@ -52,6 +61,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let mut inspect_mode: Option<&str> = None;
     let mut release = false;
     let mut no_restrict = false;
+    let mut allocator = Allocator::System;
     let mut cc: Option<String> = None;
     let mut input_path: Option<String> = None;
 
@@ -61,6 +71,22 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
             "--ast" => inspect_mode = Some("ast"),
             "--release" => release = true,
             "--no-restrict" => no_restrict = true,
+            "--allocator" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected allocator name after '--allocator'".to_string());
+                }
+                allocator = match args[idx].as_str() {
+                    "system" => Allocator::System,
+                    "jemalloc" => Allocator::Jemalloc,
+                    "tcmalloc" => Allocator::Tcmalloc,
+                    other => {
+                        return Err(format!(
+                            "unknown allocator '{other}' (expected 'system', 'jemalloc', or 'tcmalloc')"
+                        ));
+                    }
+                };
+            }
             "--cc" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -88,11 +114,13 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
         _ if subcmd == "run" => Mode::Run {
             release,
             no_restrict,
+            allocator,
             cc,
         },
         _ => Mode::Build {
             release,
             no_restrict,
+            allocator,
             cc,
         },
     };
@@ -133,17 +161,19 @@ fn run_cli() -> Result<u8, String> {
     // Stage 4: Lowered Ownership IR & Drop Insertion
     let ir = ir::lower_and_check(&typed)?;
 
-    let (release, no_restrict, cc_override, should_run) = match mode {
+    let (release, no_restrict, allocator, cc_override, should_run) = match mode {
         Mode::Build {
             release,
             no_restrict,
+            allocator,
             cc,
-        } => (release, no_restrict, cc, false),
+        } => (release, no_restrict, allocator, cc, false),
         Mode::Run {
             release,
             no_restrict,
+            allocator,
             cc,
-        } => (release, no_restrict, cc, true),
+        } => (release, no_restrict, allocator, cc, true),
         _ => unreachable!(),
     };
 
@@ -164,7 +194,15 @@ fn run_cli() -> Result<u8, String> {
     // Stage 5: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
 
-    compile_c(c_path, &bin_path, release, should_run, use_pthread, cc_override.as_deref())?;
+    compile_c(
+        c_path,
+        &bin_path,
+        release,
+        should_run,
+        use_pthread,
+        allocator,
+        cc_override.as_deref(),
+    )?;
 
     if should_run {
         let status = Command::new(&bin_path)
@@ -178,14 +216,47 @@ fn run_cli() -> Result<u8, String> {
     Ok(0)
 }
 
+fn allocator_link_args(allocator: Allocator) -> Vec<String> {
+    let candidates: &[&str] = match allocator {
+        Allocator::System => return Vec::new(),
+        Allocator::Jemalloc => &[
+            "/lib64/libjemalloc.so.2",
+            "/usr/lib64/libjemalloc.so.2",
+            "/usr/lib/x86_64-linux-gnu/libjemalloc.so.2",
+            "/usr/lib/libjemalloc.so",
+        ],
+        Allocator::Tcmalloc => &[
+            "/lib64/libtcmalloc_minimal.so.4",
+            "/usr/lib64/libtcmalloc_minimal.so.4",
+            "/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4",
+            "/usr/lib/libtcmalloc_minimal.so",
+        ],
+    };
+    for path in candidates {
+        if std::path::Path::new(path).exists() {
+            return vec!["-Wl,--no-as-needed".to_string(), (*path).to_string()];
+        }
+    }
+    match allocator {
+        Allocator::Jemalloc => vec!["-Wl,--no-as-needed".to_string(), "-ljemalloc".to_string()],
+        Allocator::Tcmalloc => vec![
+            "-Wl,--no-as-needed".to_string(),
+            "-ltcmalloc_minimal".to_string(),
+        ],
+        Allocator::System => Vec::new(),
+    }
+}
+
 fn compile_c(
     c_path: &str,
     bin_path: &str,
     release: bool,
     prefer_tcc: bool,
     use_pthread: bool,
+    allocator: Allocator,
     cc_override: Option<&str>,
 ) -> Result<(), String> {
+    let alloc_args = allocator_link_args(allocator);
     let candidates: Vec<&str> = if let Some(cc) = cc_override {
         vec![cc]
     } else if prefer_tcc && !release {
@@ -200,6 +271,7 @@ fn compile_c(
         if use_pthread {
             cmd.arg("-lpthread");
         }
+        cmd.args(&alloc_args);
         if release && compiler != "tcc" {
             cmd.arg("-O3");
         }
