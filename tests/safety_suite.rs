@@ -1675,3 +1675,111 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
     assert_eq!(run_asan_ok(channels_src), expected_chan);
     assert_eq!(run_tsan_ok(channels_src), expected_chan);
 }
+
+#[test]
+fn differential_o3_restrict_vs_no_restrict_and_niche_handle_layout() {
+    let src = r#"
+        struct Node {
+            val: Int,
+            next: Option<Handle<Node>>,
+        }
+
+        struct Pair {
+            a: Int,
+            b: Int,
+        }
+
+        fun accumulate(in step: Int, mut p: Pair, mut items: List<Int>) {
+            p.a += step;
+            p.b += p.a;
+            for mut x in items {
+                x += p.b;
+            }
+        }
+
+        fun update_shared_counter(mut s: Shared<Mutex<Int>>, delta: Int) {
+            s.with(|m| { m.lock(|mut v| { v += delta; }); });
+        }
+
+        fun main() {
+            let mut p = Pair { a: 2, b: 3 };
+            let mut items = [10, 20, 30];
+            accumulate(4, mut p, mut items);
+            println(items[0]);
+            println(items[2]);
+
+            let mut s = Shared.new(Mutex.new(100));
+            update_shared_counter(mut s, 25);
+            s.with(|m| { println(m.get()); });
+
+            // Exercise Option<Handle<Node>> across literal Some/None, Map.remove, and Pool.with.
+            let mut pool = Pool<Node>.new();
+            let h1 = pool.insert(Node { val: 7, next: None });
+            let h2 = pool.insert(Node { val: 14, next: Some(h1) });
+
+            let mut lookup = Map<Int, Handle<Node>>.new();
+            lookup.insert(1, h1);
+            lookup.insert(2, h2);
+
+            match lookup.remove(2) {
+                Some(h) => {
+                    pool.with(h, |node| {
+                        println(node.val);
+                        match node.next {
+                            Some(prev) => println(pool[prev].val),
+                            None => println(-1),
+                        }
+                    });
+                },
+                None => println(-2),
+            }
+            match lookup.remove(99) {
+                Some(_) => println(-3),
+                None => println(0),
+            }
+        }
+    "#;
+
+    let run_o3 = |emit_restrict: bool, static_assert_niche: bool| -> String {
+        let (mut c_code, _) =
+            noor::compile_to_c_with_options(src, emit_restrict).expect("compile differential");
+        if static_assert_niche {
+            c_code.push_str(
+                "\n_Static_assert(sizeof(noor_Option__Handle__Node) == 8 && sizeof(noor_Handle__Node) == 8, \"Option<Handle<T>> niche must be 8 bytes\");\n",
+            );
+        }
+        let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let dir = std::env::temp_dir();
+        let c_path = dir.join(format!("noor_diff_{pid}_{id}.c"));
+        let bin_path = dir.join(format!("noor_diff_{pid}_{id}.bin"));
+        let _guard = TempFiles {
+            c_path: c_path.clone(),
+            bin_path: bin_path.clone(),
+        };
+        fs::write(&c_path, &c_code).expect("write diff C");
+        let cc = Command::new("clang")
+            .args(["-O3", "-Wall", "-Wextra", "-Werror"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .arg("-lpthread")
+            .output()
+            .expect("invoke clang -O3");
+        assert!(
+            cc.status.success(),
+            "clang -O3 failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin_path).output().expect("run diff bin");
+        assert!(run.status.success());
+        String::from_utf8(run.stdout).expect("utf8 stdout")
+    };
+
+    let expected = "19\n39\n125\n14\n7\n0\n";
+    let out_restrict = run_o3(true, true);
+    let out_no_restrict = run_o3(false, false);
+    assert_eq!(out_restrict, expected);
+    assert_eq!(out_no_restrict, expected);
+    assert_eq!(run_asan_ok(src), expected);
+}
