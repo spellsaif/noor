@@ -30,7 +30,7 @@ To avoid `.clone()` overhead without returning raw references, Noor builds four 
 
 1. **Built-in 3-Array Dense `Pool<T>`** — Graphs, ASTs, and ECS entities live in packed `values[]` alongside generational `slots[]` and `dense_to_slot[]`. Linear `for mut node in graph` loops emit **zero generation checks**, `Option<Handle<T>>` packs into **8 bytes** (generation `0` reserved), and `with_pair_mut` mutates two distinct nodes without lifetimes.
 2. **Field-Sensitive Aliasing & Verified `restrict`** — Rather than checking only variable roots, Noor checks place paths (`user.profile.age` vs `user.settings.level`). Disjoint `mut` paths compile cleanly and emit C `T* restrict` for `-O3` vectorization (`--no-restrict` disables for verification).
-3. **Bump `Arena` + Offset-Only `Span`** — `with Arena.new() |scratch| { ... }` gives $O(1)$ bulk slab teardown constrained statically to `TrivialDrop` types. `Span { start: u32, len: u32 }` holds integer offsets—never pointers—eliminating dangling slice UAFs structurally.
+3. **Bump `Arena` + Offset-Only `Span`** — `with scratch = Arena.new() { ... }` gives $O(1)$ bulk slab teardown constrained statically to `TrivialDrop` types. `Span { start: u32, len: u32 }` holds integer offsets—never pointers—eliminating dangling slice UAFs structurally.
 4. **Zero-Copy Concurrency & Audited FFI** — Owned values cross OS threads in $O(1)$ via `move` (`Send`-checked) over lock-free bounded **Vyukov MPMC `Channel<T>`** rings, while C libraries plug in through `extern fun` isolated inside explicit `unsafe { ... }` blocks.
 
 ---
@@ -45,7 +45,7 @@ struct Node {
 
 fun main() {
     // Cyclic graphs without 'a lifetimes or GC
-    let mut graph: Pool<Node> = Pool.new();
+    mut graph: Pool<Node> = Pool.new();
     let a = graph.insert(Node { value: 10, next: None });
     let b = graph.insert(Node { value: 20, next: Some(a) });
     let c = graph.insert(Node { value: 30, next: Some(b) });
@@ -54,7 +54,7 @@ fun main() {
         node.value *= 2; // packed values[] scan — zero generation checks
     }
 
-    graph.with_pair_mut(a, c, |mut na, mut nc| {
+    graph.with_pair_mut(a, c, fun(mut na, mut nc) {
         na.value += 5;
         nc.value += na.value;
     });
@@ -71,7 +71,7 @@ fun main() {
 
 ### 1. Functions, Mutability, and Field-Disjoint Borrowing
 
-- Bindings are immutable (`let`) unless declared `mut`. Statements end with `;`.
+- Bindings are immutable (`let x = ...;`) or mutable (`mut x = ...;`). Statements end with `;`.
 - Parameters default to `in` (read-only borrow). Use `mut` for exclusive mutable borrows (emitted as `restrict`) and `move` for ownership transfer.
 - Struct fields separate with `,`. Passing disjoint fields of the same struct (`mut user.profile.age, mut user.settings.level`) compiles; overlapping paths are rejected.
 
@@ -91,7 +91,7 @@ fun level_up(mut age: Int, mut level: Int) {
 }
 
 fun main() {
-    let mut u = User { profile: Profile { age: 20 }, level: 1 };
+    mut u = User { profile: Profile { age: 20 }, level: 1 };
     level_up(mut u.profile.age, mut u.level);
     println(u.profile.age + u.level); // 24
 }
@@ -111,14 +111,14 @@ enum Shape {
 
 fun area(s: Shape) Float {
     match s {
-        Shape.Circle(r) => return 3.14 * r * r,
-        Shape.Rect(w, h) => return w * h,
+        case Shape.Circle(r) { return 3.14 * r * r; }
+        case Shape.Rect(w, h) { return w * h; }
     }
 }
 
 fun half_even(n: Int) Result<Int, String> {
     if n % 2 != 0 {
-        return Err("expected an even number".clone());
+        return Err("expected an even number");
     }
     return Ok(n / 2);
 }
@@ -131,8 +131,8 @@ fun double_half(n: Int) Result<Int, String> {
 fun main() {
     println(area(Shape.Rect(4.0, 5.5))); // 22
     match double_half(10) {
-        Ok(v) => println(v),   // 15
-        Err(e) => println(e),
+        case Ok(v) { println(v); }   // 15
+        case Err(e) { println(e); }
     }
 }
 ```
@@ -172,20 +172,20 @@ fun main() {
 
 ### 4. Strings, Flat Maps, and Non-Escaping Callbacks
 
-- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, and scoped C-string conversion `with_cstr(|p| ...)`.
+- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, and scoped C-string conversion `with_cstr(fun(p) { ... })`.
 - **`Map<K, V>`:** Flat Robin Hood hash map with 1-byte distance metadata (`dists[]`) and single-probe `with` / `with_mut` / `upsert` callbacks.
-- **Scoped Callbacks (`|x| { ... }`):** Non-escaping closures capture outer variables without `'a` lifetimes and power `with_pair_mut` on slices.
+- **Scoped Callbacks (`fun(...) { ... }`):** Non-escaping callbacks capture outer variables without `'a` lifetimes and power `with_pair_mut` on slices.
 
 ```noor
 fun main() {
-    let mut counts: Map<String, Int> = Map.new();
+    mut counts: Map<String, Int> = Map.new();
     for w in ["apple", "banana", "apple"] {
-        counts.upsert(w.clone(), 1, |mut c| { c += 1; });
+        counts.upsert(w.clone(), 1, fun(mut c) { c += 1; });
     }
-    counts.with("apple", |c| { println(c); }); // 2
+    counts.with("apple", fun(c) { println(c); }); // 2
 
-    let mut items = ["first", "mid", "last"];
-    items.with_pair_mut(0, 2, |mut a, mut b| {
+    mut items = ["first", "mid", "last"];
+    items.with_pair_mut(0, 2, fun(mut a, mut b) {
         let tmp = a.clone();
         a = b.clone();
         b = move tmp;
@@ -198,7 +198,7 @@ fun main() {
 
 ### 5. Bump `Arena` + `Span` (`O(1)` Parser & Scratch Memory)
 
-`with Arena.new() |scratch| { ... }` restricts stored values to `TrivialDrop` types and blocks `ArenaRef<T>` from escaping—freeing entire slabs in $O(1)$ at block exit.
+`with scratch = Arena.new() { ... }` restricts stored values to `TrivialDrop` types and blocks `ArenaRef<T>` from escaping—freeing entire slabs in $O(1)$ at block exit.
 
 ```noor
 struct TokenSpan {
@@ -208,8 +208,8 @@ struct TokenSpan {
 
 fun main() {
     let raw = "let answer = 42;";
-    with Arena.new() |scratch| {
-        let mut toks = List<ArenaRef<TokenSpan>>.new();
+    with scratch = Arena.new() {
+        mut toks = List<ArenaRef<TokenSpan>>.new();
         let word = scratch.alloc_str(raw.slice(Span.new(4, 6)));
         toks.push(scratch.alloc(TokenSpan { kind: 1, span: word }));
 
@@ -233,10 +233,10 @@ extern fun strlen(s: CStr) CUsize;
 
 fun read_first_line(in path: String) Result<String, String> {
     write_file(path, "hello-from-noor\n")?;
-    let mut f = File.open(path, "r")?;
+    mut f = File.open(path, "r")?;
     match f.read_line() {
-        Some(line) => return Ok(line), // `f` closes here via drop
-        None => return Ok("empty"),
+        case Some(line) { return Ok(line); } // `f` closes here via drop
+        case None { return Ok("empty"); }
     }
 }
 
@@ -245,14 +245,14 @@ fun main() {
     println(argv.len());
 
     unsafe {
-        "noor-ffi".with_cstr(|p| {
+        "noor-ffi".with_cstr(fun(p) {
             println(strlen(p)); // 8
         });
     }
 
     match read_first_line("/tmp/noor_readme_demo.txt") {
-        Ok(line) => println(line),
-        Err(e) => println(e),
+        case Ok(line) { println(line); }
+        case Err(e) { println(e); }
     }
 }
 ```
@@ -273,17 +273,17 @@ fun main() {
     let tx = jobs.sender();
     let rx = jobs.receiver();
 
-    let t = spawn_thread(|| {
-        h.with(|m| { m.lock(|mut n| { n += 1; }); });
-        tx.send("zero-copy-owned-message".clone());
+    let t = spawn_thread(fun() {
+        h.with(fun(m) { m.lock(fun(mut n) { n += 1; }); });
+        tx.send("zero-copy-owned-message");
     });
 
     match rx.recv() {
-        Some(msg) => println(msg),
-        None => {},
+        case Some(msg) { println(msg); }
+        case None {}
     }
     t.join();
-    hits.with(|m| { println(m.get()); }); // 1
+    hits.with(fun(m) { println(m.get()); }); // 1
 }
 ```
 
