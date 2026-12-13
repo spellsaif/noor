@@ -1,0 +1,51 @@
+struct Tracker {
+    id: Int,
+}
+
+impl Tracker {
+    fun new(id: Int) Tracker {
+        return Tracker { id: id };
+    }
+
+    fun drop(mut self) {
+        println(-self.id);
+    }
+}
+
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+fun consume(move t: Tracker) {
+    println(t.id);
+}
+
+fun conditional_move(cond: Bool) {
+    let a = Tracker.new(10);
+    let b = Tracker.new(20);
+    if cond {
+        consume(move a);
+    }
+    println(b.id);
+    // Remaining live values drop in reverse order: b (-20), then a (-10 if !cond)
+}
+
+fun partial_move_demo() {
+    let mut p = Pair<Tracker, Tracker> {
+        first: Tracker.new(30),
+        second: Tracker.new(40),
+    };
+    consume(move p.first);
+    p.first = Tracker.new(50);
+    // Drops p.second (-40), then p.first (-50)
+}
+
+fun main() {
+    let t = Tracker.new(1);
+    consume(t.clone()); // clones `t`; original `t` remains owned and drops at exit
+
+    conditional_move(true);
+    conditional_move(false);
+    partial_move_demo();
+}
