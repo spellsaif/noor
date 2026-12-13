@@ -172,7 +172,7 @@ fun main() {
 
 ### 4. Strings, Flat Maps, and Non-Escaping Callbacks
 
-- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, and scoped C-string conversion `with_cstr(fun(p) { ... })`.
+- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, `Int.to_string()`, `Ptr.to_string_len(len)`, `match` string patterns, and scoped C-string conversion `with_cstr(fun(p) { ... })`.
 - **`Map<K, V>`:** Flat Robin Hood hash map with 1-byte distance metadata (`dists[]`) and single-probe `with` / `with_mut` / `upsert` callbacks.
 - **Scoped Callbacks (`fun(...) { ... }`):** Non-escaping callbacks capture outer variables without `'a` lifetimes and power `with_pair_mut` on slices.
 
@@ -226,7 +226,7 @@ fun main() {
 
 - **`File` & OS I/O:** `File.open`, `read_line`, `read_all`, `write_str`, `flush`, `close`, plus `read_file`, `write_file`, `read_line()` (`stdin`), and `args()`. `File` is `!Copy`, `!TrivialDrop` (rejected in `Arena`), and closes via `fclose` automatically on `drop` or `?` early return.
 - **C FFI:** `extern fun` declarations accept `Int`, `CInt`, `CUsize`, `Float`, `Bool`, `Ptr`, and `CStr`, and can only be invoked inside `unsafe { ... }` (link libraries with `--link <lib>`).
-- **Multi-file modules:** `import "module.noor";` resolves relative paths with cycle detection.
+- **Multi-file & `std/` modules:** `import "std/http";` binds namespace `http`, `import "file.noor" as alias;` renames, and `import "std/http" { Request, Response };` selectively imports symbols into scope (with cycle detection and embedded + `--stdlib` / `NOOR_STDLIB` resolution).
 
 ```noor
 extern fun strlen(s: CStr) CUsize;
@@ -287,7 +287,42 @@ fun main() {
 }
 ```
 
-Browse all runnable examples in [`examples/`](./examples) (including [`examples/ffi_and_io.noor`](./examples/ffi_and_io.noor)).
+---
+
+### 8. Standard Library (`std/net` & `std/http`)
+
+Noor's [`std/net`](./std/net.noor) and [`std/http`](./std/http.noor) are written directly in Noor (using `extern fun` inside `unsafe { ... }` only for POSIX `libc` sockets in `std/net`), with a built-in fallback compiled into `noor` so `import "std/http";` works from any directory.
+
+```noor
+import "std/http";
+import "std/http" { Request, Response };
+
+fun handle(in req: Request) Response {
+    match req.path {
+        case "/" {
+            return Response.html(200, "<h1>Hello from Noor</h1>\n<p>Method: " + req.method.clone() + "</p>");
+        }
+        case "/health" {
+            return Response.json(200, "{\"ok\": true}");
+        }
+        case _ {
+            return Response.text(404, "Not found: " + req.path.clone());
+        }
+    }
+}
+
+fun main() {
+    println("Listening on http://127.0.0.1:8080");
+    match http.listen("127.0.0.1", 8080, fun(in req) {
+        return handle(req);
+    }) {
+        case Ok(_) {}
+        case Err(msg) { println("Server error: " + msg); }
+    }
+}
+```
+
+Browse all runnable examples in [`examples/`](./examples) (including [`examples/ffi_and_io.noor`](./examples/ffi_and_io.noor) and [`examples/http_server.noor`](./examples/http_server.noor)).
 
 ---
 
@@ -320,14 +355,17 @@ cargo run -- run examples/hello.noor
 # Release build & run (-O3 via clang/gcc)
 cargo run --release -- run --release examples/pool_graph.noor
 
+# Run the built-in HTTP/1.1 server example
+cargo run -- run examples/http_server.noor
+
 # Link C libraries, select allocator, and forward CLI args
 cargo run --release -- run --release --allocator jemalloc --link m examples/ffi_and_io.noor -- arg1 arg2
 ```
 
 ```text
-noor run   [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor> [-- <args>...]
-noor build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor>
-noor [--tokens | --ast] <file.noor>
+noor run   [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]
+noor build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>
+noor [--tokens | --ast] [--stdlib <dir>] <file.noor>
 ```
 
 ---
@@ -340,11 +378,15 @@ noor/
 │   ├── lexer.rs        # Tokenizer & locations
 │   ├── ast.rs          # AST definitions
 │   ├── parser.rs       # Recursive-descent parser & generic disambiguation
-│   ├── lib.rs          # Recursive `import` resolver & library compilation APIs
+│   ├── module.rs       # Namespaced `import` linker & `--stdlib`/embedded `std/` loader
+│   ├── lib.rs          # Public compilation & module loading APIs
 │   ├── typecheck.rs    # Monomorphization, place-aliasing, unsafe/Send & Tarjan SCC checks
 │   ├── ir.rs           # Ownership IR, partial moves, `?` cleanup, drop flags & LIFO drops
 │   ├── codegen.rs      # Minimal-header C codegen, verified restrict & runtime primitives
-│   └── main.rs         # CLI, allocator & linker driver
+│   └── main.rs         # CLI, allocator, `--stdlib` & linker driver
+├── std/
+│   ├── net.noor        # POSIX TCP sockets (`TcpListener`, `TcpStream`) over C FFI
+│   └── http.noor       # HTTP/1.1 server (`Server`, `Request`, `Response`, `http.listen`)
 ├── tests/
 │   └── safety_suite.rs # Compile rejections, panics, ASan/UBSan, TSan & -O3 restrict tests
 ├── examples/           # Runnable .noor examples
