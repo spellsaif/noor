@@ -1,0 +1,3 @@
+// calculate final score
+let score = 10 + 2 * 3
+score == 16
