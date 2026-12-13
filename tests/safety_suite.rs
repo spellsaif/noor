@@ -187,8 +187,8 @@ fn rejects_conditional_use_after_move_in_if_and_match() {
             let s = "match_target";
             let opt = Some(1);
             match opt {
-                Some(v) => consume(move s),
-                None => {},
+                case Some(v) { consume(move s); }
+                case None {}
             }
             println(s);
         }
@@ -202,12 +202,12 @@ fn rejects_conditional_use_after_move_in_if_and_match() {
         fun main() {
             let opt = Some("a heap allocated string longer than 23 bytes!");
             match opt {
-                Some(s) => println(s),
-                None => {},
+                case Some(s) { println(s); }
+                case None {}
             }
             match opt {
-                Some(s) => println(s),
-                None => {},
+                case Some(s) { println(s); }
+                case None {}
             }
         }
         "#,
@@ -223,7 +223,7 @@ fn rejects_loop_moves_and_moving_borrowed_bindings() {
         fun consume(move s: String) {}
         fun main() {
             let s = "loop";
-            let mut i = 0;
+            mut i = 0;
             while i < 2 {
                 consume(move s);
                 i += 1;
@@ -289,8 +289,8 @@ fn rejects_loop_moves_and_moving_borrowed_bindings() {
         r#"
         fun inspect(in opt: Option<String>) {
             match opt {
-                Some(s) => println(s),
-                None => {},
+                case Some(s) { println(s); }
+                case None {}
             }
         }
         fun main() {}
@@ -360,7 +360,7 @@ fn rejects_indexed_moves_partial_drop_moves_and_aliasing_traps() {
         r#"
         fun swap_ints(mut a: Int, mut b: Int) {}
         fun main() {
-            let mut data = [1, 2, 3];
+            mut data = [1, 2, 3];
             let i = 1;
             swap_ints(mut data[0], mut data[i]);
         }
@@ -376,7 +376,7 @@ fn rejects_indexed_moves_partial_drop_moves_and_aliasing_traps() {
             list.push("x");
         }
         fun main() {
-            let mut words = ["a", "b"];
+            mut words = ["a", "b"];
             inspect_and_push(words[0], mut words);
         }
         "#,
@@ -390,7 +390,7 @@ fn rejects_indexed_moves_partial_drop_moves_and_aliasing_traps() {
         struct Outer { inner: Inner, }
         fun f(mut o: Outer, i: Inner) {}
         fun main() {
-            let mut o = Outer { inner: Inner { v: 1 } };
+            mut o = Outer { inner: Inner { v: 1 } };
             f(mut o, o.inner);
         }
         "#,
@@ -404,7 +404,7 @@ fn rejects_iterator_invalidation_and_immutability_violations() {
         "push during for loop",
         r#"
         fun main() {
-            let mut nums = [1, 2, 3];
+            mut nums = [1, 2, 3];
             for x in nums {
                 nums.push(x);
             }
@@ -417,7 +417,7 @@ fn rejects_iterator_invalidation_and_immutability_violations() {
         "pop during for loop",
         r#"
         fun main() {
-            let mut nums = [1, 2, 3];
+            mut nums = [1, 2, 3];
             for x in nums {
                 nums.pop();
             }
@@ -490,7 +490,7 @@ fn asan_drop_flags_branches_loops_and_early_returns() {
 
         fun branch_and_early_return(cond: Bool, early: Bool) Int {
             let a = Tracker.new(100, "a-longer-than-twenty-three-byte-heap-string");
-            let mut b = Tracker.new(200, "b-longer-than-twenty-three-byte-heap-string");
+            mut b = Tracker.new(200, "b-longer-than-twenty-three-byte-heap-string");
             if early {
                 return a.id + b.id;
             }
@@ -504,7 +504,7 @@ fn asan_drop_flags_branches_loops_and_early_returns() {
 
         fun loop_break_move(stop_at: Int) {
             let held = Tracker.new(400, "held-longer-than-twenty-three-byte-heap-string");
-            let mut i = 0;
+            mut i = 0;
             while i < 4 {
                 let iter_item = Tracker.new(500 + i, "iter-longer-than-twenty-three-byte-heap-string");
                 if i == stop_at {
@@ -563,7 +563,7 @@ fn asan_nested_collections_temporaries_and_wildcard_match_drops() {
     let src = r#"
         fun make_res(ok: Bool) Result<List<String>, String> {
             if ok {
-                let mut xs = List<String>.new();
+                mut xs = List<String>.new();
                 xs.push("short");
                 xs.push("this is a heap allocated string inside a list!");
                 return Ok(move xs);
@@ -574,23 +574,23 @@ fn asan_nested_collections_temporaries_and_wildcard_match_drops() {
         fun main() {
             // Wildcard arm must drop unmatched Err(String) without leaking.
             match make_res(false) {
-                Ok(list) => println(list.len()),
-                Err(_) => println("ignored-err"),
+                case Ok(list) { println(list.len()); }
+                case Err(_) { println("ignored-err"); }
             }
 
             // Ok(list) moved into arm, cloned, mutated, and dropped.
             match make_res(true) {
-                Ok(mut list) => {
+                case Ok(mut list) {
                     let copy = list.clone();
                     list[1] = "another long heap string replacing previous entry!!";
                     println(copy.len());
                     println(list[1]);
-                },
-                _ => println("unreachable"),
+                }
+                case _ { println("unreachable"); }
             }
 
             // Temporary heap string concatenations in loops and conditions must not leak.
-            let mut i = 0;
+            mut i = 0;
             while (i < 3) && (("prefix-" + "suffix-over-23-bytes-long!").len() > 10) {
                 println("temp-" + "concatenation-over-twenty-three-bytes!");
                 i += 1;
@@ -655,7 +655,7 @@ fn runtime_panics_safely_on_out_of_bounds_index_and_swap() {
 
     let oob_neg = r#"
         fun main() {
-            let mut xs = [10, 20];
+            mut xs = [10, 20];
             xs.swap(-1, 0);
         }
     "#;
@@ -668,35 +668,35 @@ fn runtime_panics_safely_on_out_of_bounds_index_and_swap() {
 fn rejects_callback_escaping_capture_aliasing_and_capture_moves() {
     assert_compile_fails(
         "store callback literal in let",
-        "fun main() { let cb = || { println(1); }; }",
+        "fun main() { let cb = fun() { println(1); }; }",
         "cannot escape",
     );
     assert_compile_fails(
         "store callback in struct",
-        "struct Bad { f: |Int|, } fun main() {}",
-        "callback types (`|...|`)",
+        "struct Bad { f: fun(Int), } fun main() {}",
+        "callback types (`fun(...)`)",
     );
     assert_compile_fails(
         "store callback in List",
-        "fun main() { let xs = List<|Int|>.new(); }",
-        "callback types (`|...|`)",
+        "fun main() { let xs = List<fun(Int)>.new(); }",
+        "callback types (`fun(...)`)",
     );
     assert_compile_fails(
         "return callback type",
-        "fun bad() |Int| {} fun main() {}",
-        "callback types (`|...|`)",
+        "fun bad() fun(Int) {} fun main() {}",
+        "callback types (`fun(...)`)",
     );
     assert_compile_fails(
         "escape callback param via let",
-        "fun bad(cb: |Int|) { let x = cb; } fun main() {}",
+        "fun bad(cb: fun(Int)) { let x = cb; } fun main() {}",
         "cannot escape",
     );
     assert_compile_fails(
         "capture aliasing with List.with_pair_mut receiver",
         r#"
             fun main() {
-                let mut xs = [10, 20, 30];
-                xs.with_pair_mut(0, 1, |mut a, mut b| {
+                mut xs = [10, 20, 30];
+                xs.with_pair_mut(0, 1, fun(mut a, mut b) {
                     a += xs.len();
                 });
             }
@@ -706,10 +706,10 @@ fn rejects_callback_escaping_capture_aliasing_and_capture_moves() {
     assert_compile_fails(
         "capture aliasing with mut sibling arg",
         r#"
-            fun update(mut x: Int, cb: |mut Int|) { cb(mut x); }
+            fun update(mut x: Int, cb: fun(mut Int)) { cb(mut x); }
             fun main() {
-                let mut x = 1;
-                update(mut x, |mut a| { x += 1; a += 1; });
+                mut x = 1;
+                update(mut x, fun(mut a) { x += 1; a += 1; });
             }
         "#,
         "aliasing violation",
@@ -717,11 +717,11 @@ fn rejects_callback_escaping_capture_aliasing_and_capture_moves() {
     assert_compile_fails(
         "move captured non-Copy outer variable",
         r#"
-            fun call_once(cb: ||) { cb(); }
+            fun call_once(cb: fun()) { cb(); }
             fun eat(move s: String) {}
             fun main() {
                 let s = "heap-string-over-twenty-three-bytes!".clone();
-                call_once(|| {
+                call_once(fun() {
                     eat(move s);
                 });
             }
@@ -735,65 +735,65 @@ fn asan_scoped_callbacks_captures_forwarding_and_with_pair_mut() {
     let src = r#"
         struct Counter { total: Int, label: String, }
 
-        fun apply_int(mut x: Int, cb: |mut Int|) {
+        fun apply_int(mut x: Int, cb: fun(mut Int)) {
             cb(mut x);
         }
 
-        fun forward_apply(mut x: Int, cb: |mut Int|) {
+        fun forward_apply(mut x: Int, cb: fun(mut Int)) {
             apply_int(mut x, cb);
         }
 
-        fun map_sum(in xs: List<Int>, f: |Int| Int) Int {
-            let mut sum = 0;
+        fun map_sum(in xs: List<Int>, f: fun(Int) Int) Int {
+            mut sum = 0;
             for item in xs {
                 sum += f(item);
             }
             return sum;
         }
 
-        fun for_each<T>(in xs: List<T>, cb: |in T|) {
+        fun for_each<T>(in xs: List<T>, cb: fun(in T)) {
             for item in xs {
                 cb(item);
             }
         }
 
-        fun mutate_str(mut s: String, cb: |mut String|) {
+        fun mutate_str(mut s: String, cb: fun(mut String)) {
             cb(mut s);
         }
 
         fun main() {
-            let mut c = Counter { total: 10, label: "start-label-over-twenty-three-bytes" };
+            mut c = Counter { total: 10, label: "start-label-over-twenty-three-bytes" };
             let factor = 3;
-            forward_apply(mut c.total, |mut v| {
+            forward_apply(mut c.total, fun(mut v) {
                 v += factor * 2;
             });
             println(c.total);
 
             let nums = [1, 2, 3, 4];
-            let weighted = map_sum(nums, |n| {
+            let weighted = map_sum(nums, fun(n) {
                 return n * factor;
             });
             println(weighted);
 
-            let mut acc = 0;
-            for_each<Int>(nums, |n| {
+            mut acc = 0;
+            for_each<Int>(nums, fun(n) {
                 acc += n;
             });
             println(acc);
 
-            let mut msg = "initial-heap-string-over-twenty-three-bytes".clone();
-            mutate_str(mut msg, |mut s| {
+            mut msg = "initial-heap-string-over-twenty-three-bytes".clone();
+            mutate_str(mut msg, fun(mut s) {
                 s = "replaced-inside-callback-over-twenty-three-bytes";
             });
             println(msg);
 
-            let mut words = [
+            mut words = [
                 "alpha-heap-string-over-twenty-three-bytes!",
                 "beta-heap-string-over-twenty-three-bytes!!",
                 "gamma-heap-string-over-twenty-three-bytes!"
             ];
-            let mut ops = 0;
-            words.with_pair_mut(0, 2, |mut a, mut b| {
+            mut ops = 0;
+            words.with_pair_mut(0, 2, fun(mut a, mut b) {
                 let tmp = a.clone();
                 a = b.clone();
                 b = move tmp;
@@ -816,8 +816,8 @@ fn asan_scoped_callbacks_captures_forwarding_and_with_pair_mut() {
 fn runtime_panics_safely_on_with_pair_mut_same_index_and_oob() {
     let same_idx = r#"
         fun main() {
-            let mut xs = [10, 20, 30];
-            xs.with_pair_mut(1, 1, |mut a, mut b| {
+            mut xs = [10, 20, 30];
+            xs.with_pair_mut(1, 1, fun(mut a, mut b) {
                 a += 1;
                 b += 1;
             });
@@ -832,8 +832,8 @@ fn runtime_panics_safely_on_with_pair_mut_same_index_and_oob() {
 
     let oob_idx = r#"
         fun main() {
-            let mut xs = [10, 20];
-            xs.with_pair_mut(0, 5, |mut a, mut b| {
+            mut xs = [10, 20];
+            xs.with_pair_mut(0, 5, fun(mut a, mut b) {
                 a += b;
             });
         }
@@ -850,7 +850,7 @@ fn rejects_arena_escaping_and_non_trivial_drop_allocations() {
     assert_compile_fails(
         "bind Arena.new outside with",
         "fun main() { let a = Arena.new(); }",
-        "`Arena.new()` can only be used inside `with Arena.new() |arena| { ... }`",
+        "`Arena.new()` can only be used inside `with arena = Arena.new() { ... }`",
     );
     assert_compile_fails(
         "store Arena in struct",
@@ -874,14 +874,14 @@ fn rejects_arena_escaping_and_non_trivial_drop_allocations() {
     );
     assert_compile_fails(
         "clone Arena",
-        "fun main() { with Arena.new() |a| { let b = a.clone(); } }",
+        "fun main() { with a = Arena.new() { let b = a.clone(); } }",
         "type 'Arena' has no method 'clone'",
     );
     assert_compile_fails(
         "alloc String in Arena (not TrivialDrop)",
         r#"
             fun main() {
-                with Arena.new() |a| {
+                with a = Arena.new() {
                     let r = a.alloc("not trivial");
                 }
             }
@@ -893,7 +893,7 @@ fn rejects_arena_escaping_and_non_trivial_drop_allocations() {
         r#"
             struct HasStr { name: String, }
             fun main() {
-                with Arena.new() |a| {
+                with a = Arena.new() {
                     let r = a.alloc(HasStr { name: "hi" });
                 }
             }
@@ -908,7 +908,7 @@ fn rejects_arena_escaping_and_non_trivial_drop_allocations() {
                 fun drop(mut self) { println(self.id); }
             }
             fun main() {
-                with Arena.new() |a| {
+                with a = Arena.new() {
                     let r = a.alloc(Guarded { id: 1 });
                 }
             }
@@ -928,7 +928,7 @@ fn asan_span_arena_bulk_teardown_and_early_return_cleanup() {
         struct Node { val: Int, tag: Span, }
 
         fun early_return_from_with(cond: Bool) String {
-            with Arena.new() |scratch| {
+            with scratch = Arena.new() {
                 let s1 = scratch.alloc_str("long-arena-string-payload-over-twenty-three-bytes!!");
                 let s2 = scratch.alloc_str("second-entry-long-heap-payload-over-23-bytes!");
                 if cond {
@@ -940,10 +940,10 @@ fn asan_span_arena_bulk_teardown_and_early_return_cleanup() {
         }
 
         fun test_while_break_with() Int {
-            let mut sum = 0;
-            let mut step = 0;
+            mut sum = 0;
+            mut step = 0;
             while step < 3 {
-                with Arena.new() |scratch| {
+                with scratch = Arena.new() {
                     let r = scratch.alloc(Node { val: 10 + step, tag: Span.new(0, 1) });
                     sum += scratch.get(r).val;
                     if step == 1 {
@@ -966,15 +966,15 @@ fn asan_span_arena_bulk_teardown_and_early_return_cleanup() {
             println(early_return_from_with(false));
             println(test_while_break_with());
 
-            with Arena.new() |big| {
-                let mut refs = List<ArenaRef<Node>>.new();
-                let mut i = 0;
+            with big = Arena.new() {
+                mut refs = List<ArenaRef<Node>>.new();
+                mut i = 0;
                 while i < 400 {
                     let sp_i = big.alloc_str("item");
                     refs.push(big.alloc(Node { val: i, tag: sp_i }));
                     i += 1;
                 }
-                big.with_mut(refs[399], |mut n| {
+                big.with_mut(refs[399], fun(mut n) {
                     n.val += 1000;
                 });
                 big.set(refs[0], Node { val: 777, tag: Span.new(0, 4) });
@@ -1017,22 +1017,22 @@ fn runtime_panics_safely_on_span_oob_and_stale_arena_ref() {
     let stale_ref = r#"
         struct Point { x: Int, y: Int, }
         fun make_ref() ArenaRef<Point> {
-            with Arena.new() |a1| {
+            with a1 = Arena.new() {
                 return a1.alloc(Point { x: 1, y: 2 });
             }
             return ArenaRef_dummy();
         }
         fun ArenaRef_dummy() ArenaRef<Point> {
-            with Arena.new() |a| {
+            with a = Arena.new() {
                 return a.alloc(Point { x: 0, y: 0 });
             }
-            with Arena.new() |b| {
+            with b = Arena.new() {
                 return b.alloc(Point { x: 0, y: 0 });
             }
         }
         fun main() {
             let r = make_ref();
-            with Arena.new() |a2| {
+            with a2 = Arena.new() {
                 let p = a2.get(r);
                 println(p.x);
             }
@@ -1059,15 +1059,15 @@ fn rejects_invalid_map_keys_immutability_aliasing_and_moves() {
     );
     assert_compile_fails(
         "with_mut on immutable Map",
-        "fun main() { let m = Map<Int, Int>.new(); m.with_mut(1, |mut v| { v += 1; }); }",
+        "fun main() { let m = Map<Int, Int>.new(); m.with_mut(1, fun(mut v) { v += 1; }); }",
         "immutable binding",
     );
     assert_compile_fails(
         "aliasing inside Map.with callback",
         r#"
             fun main() {
-                let mut m = Map<Int, Int>.new();
-                m.with(1, |v| {
+                mut m = Map<Int, Int>.new();
+                m.with(1, fun(v) {
                     m.insert(2, v);
                 });
             }
@@ -1078,8 +1078,8 @@ fn rejects_invalid_map_keys_immutability_aliasing_and_moves() {
         "aliasing inside Map.with_mut callback",
         r#"
             fun main() {
-                let mut m = Map<Int, Int>.new();
-                m.with_mut(1, |mut v| {
+                mut m = Map<Int, Int>.new();
+                m.with_mut(1, fun(mut v) {
                     if m.contains(2) { v += 1; }
                 });
             }
@@ -1090,7 +1090,7 @@ fn rejects_invalid_map_keys_immutability_aliasing_and_moves() {
         "use-after-move of key passed to Map.insert",
         r#"
             fun main() {
-                let mut m = Map<String, Int>.new();
+                mut m = Map<String, Int>.new();
                 let k = "long-heap-key-string-over-twenty-three-bytes".clone();
                 m.insert(move k, 7);
                 println(k);
@@ -1111,7 +1111,7 @@ fn asan_flat_map_robin_hood_upsert_remove_and_clone() {
         }
 
         fun main() {
-            let mut m = Map<String, String>.new();
+            mut m = Map<String, String>.new();
             let k1 = "alpha-heap-map-key-over-twenty-three-bytes!".clone();
             let k2 = "beta-heap-map-key-over-twenty-three-bytes!!".clone();
             let k3 = "gamma-heap-map-key-over-twenty-three-bytes!".clone();
@@ -1120,29 +1120,29 @@ fn asan_flat_map_robin_hood_upsert_remove_and_clone() {
             // Overwrite k1 checks old key/val drops cleanly.
             m.insert(k1.clone(), "updated-alpha-value-over-twenty-three-bytes".clone());
 
-            m.upsert(k2.clone(), "default-beta-over-twenty-three-bytes!!".clone(), |mut v| {
+            m.upsert(k2.clone(), "default-beta-over-twenty-three-bytes!!".clone(), fun(mut v) {
                 v = "should-not-run-on-insert".clone();
             });
-            m.upsert(k2.clone(), "unused-default-over-twenty-three-bytes!!".clone(), |mut v| {
+            m.upsert(k2.clone(), "unused-default-over-twenty-three-bytes!!".clone(), fun(mut v) {
                 v = v + "-appended";
             });
 
-            m.with(k1, |v| { println(v); });
-            m.with(k2, |v| { println(v); });
+            m.with(k1, fun(v) { println(v); });
+            m.with(k2, fun(v) { println(v); });
 
             // Numeric Robin Hood stress with growths + backward-shift remove.
-            let mut nums = Map<Int, String>.new();
-            let mut i = 0;
+            mut nums = Map<Int, String>.new();
+            mut i = 0;
             while i < 64 {
                 nums.insert(i * 17, "value-over-twenty-three-bytes-for-heap-drop".clone());
                 i += 1;
             }
-            let mut j = 0;
+            mut j = 0;
             while j < 64 {
                 if j % 2 == 0 {
                     match nums.remove(j * 17) {
-                        Some(_) => {},
-                        None => println(-999),
+                        case Some(_) {}
+                        case None { println(-999); }
                     }
                 }
                 j += 1;
@@ -1151,15 +1151,15 @@ fn asan_flat_map_robin_hood_upsert_remove_and_clone() {
             println(nums.contains(17));
             println(nums.contains(34));
 
-            let mut cloned = nums.clone();
-            cloned.with_mut(17, |mut s| {
+            mut cloned = nums.clone();
+            cloned.with_mut(17, fun(mut s) {
                 s = "cloned-only-heap-mutation-over-twenty-three-bytes".clone();
             });
-            nums.with(17, |s| { println(s); });
-            cloned.with(17, |s| { println(s); });
+            nums.with(17, fun(s) { println(s); });
+            cloned.with(17, fun(s) { println(s); });
 
             // Also test Span keys and List<String> values.
-            let mut spans = Map<Span, List<String>>.new();
+            mut spans = Map<Span, List<String>>.new();
             let sp = Span.new(1, 3);
             spans.insert(sp, ["one-heap-elem-over-23-bytes!!", "two-heap-elem-over-23-bytes!!"]);
             println(spans.contains(Span.new(1, 3)));
@@ -1180,7 +1180,7 @@ fn rejects_pool_aliasing_for_borrows_and_moves() {
         "remove on Pool inside for loop",
         r#"
             fun main() {
-                let mut p = Pool<Int>.new();
+                mut p = Pool<Int>.new();
                 let h = p.insert(1);
                 for x in p {
                     p.remove(h);
@@ -1193,9 +1193,9 @@ fn rejects_pool_aliasing_for_borrows_and_moves() {
         "aliasing inside Pool.with callback",
         r#"
             fun main() {
-                let mut p = Pool<Int>.new();
+                mut p = Pool<Int>.new();
                 let h = p.insert(1);
-                p.with(h, |v| {
+                p.with(h, fun(v) {
                     p.insert(v);
                 });
             }
@@ -1207,7 +1207,7 @@ fn rejects_pool_aliasing_for_borrows_and_moves() {
         r#"
             fun eat(move s: String) {}
             fun main() {
-                let mut p = Pool<String>.new();
+                mut p = Pool<String>.new();
                 let h = p.insert("long-heap-pool-entry-over-twenty-three-bytes!".clone());
                 eat(move p[h]);
             }
@@ -1231,7 +1231,7 @@ fn asan_dense_pool_graph_for_mut_remove_and_clone() {
         }
 
         fun main() {
-            let mut pool = Pool<Node>.new();
+            mut pool = Pool<Node>.new();
             let a = pool.insert(Node {
                 value: 1,
                 tag: "node-a-heap-string-over-twenty-three-bytes!".clone(),
@@ -1252,24 +1252,24 @@ fn asan_dense_pool_graph_for_mut_remove_and_clone() {
                 n.value *= 10;
             }
 
-            pool.with_pair_mut(a, c, |mut na, mut nc| {
+            pool.with_pair_mut(a, c, fun(mut na, mut nc) {
                 na.value += 5;
                 nc.value += na.value;
             });
 
             // Map<Handle<Node>, Int> hashing + equality check.
-            let mut weights = Map<Handle<Node>, Int>.new();
+            mut weights = Map<Handle<Node>, Int>.new();
             weights.insert(a, 100);
             weights.insert(c, 300);
-            weights.with(c, |w| { println(w); });
+            weights.with(c, fun(w) { println(w); });
 
             // O(1) swap-remove `b` and drop its removed Node payload cleanly.
             match pool.remove(b) {
-                Some(removed) => {
+                case Some(removed) {
                     println(removed.value);
                     println(removed.tag);
-                },
-                None => println(-1),
+                }
+                case None { println(-1); }
             }
             println(pool.contains(b));
 
@@ -1284,11 +1284,11 @@ fn asan_dense_pool_graph_for_mut_remove_and_clone() {
             println(b == d);
 
             let cloned = pool.clone();
-            pool.with_mut(c, |mut nc| {
+            pool.with_mut(c, fun(mut nc) {
                 nc.tag = "mutated-original-c-over-twenty-three-bytes!!".clone();
             });
-            pool.with(c, |nc| { println(nc.value); println(nc.tag); });
-            cloned.with(c, |nc| { println(nc.tag); });
+            pool.with(c, fun(nc) { println(nc.value); println(nc.tag); });
+            cloned.with(c, fun(nc) { println(nc.tag); });
             println(pool[a].value);
         }
     "#;
@@ -1304,11 +1304,11 @@ fn asan_dense_pool_graph_for_mut_remove_and_clone() {
 fn runtime_panics_safely_on_stale_pool_handle_and_pair_mut() {
     let stale = r#"
         fun main() {
-            let mut p = Pool<Int>.new();
+            mut p = Pool<Int>.new();
             let h1 = p.insert(10);
             match p.remove(h1) {
-                Some(_) => {},
-                None => {},
+                case Some(_) {}
+                case None {}
             }
             let h2 = p.insert(20);
             // Slot reused with bumped generation; `h1` must still panic safely!
@@ -1322,9 +1322,9 @@ fn runtime_panics_safely_on_stale_pool_handle_and_pair_mut() {
 
     let same = r#"
         fun main() {
-            let mut p = Pool<Int>.new();
+            mut p = Pool<Int>.new();
             let h = p.insert(5);
-            p.with_pair_mut(h, h, |mut a, mut b| {
+            p.with_pair_mut(h, h, fun(mut a, mut b) {
                 a += b;
             });
         }
@@ -1340,7 +1340,7 @@ fn runtime_panics_safely_on_stale_pool_handle_and_pair_mut() {
 fn rejects_shared_invalid_mutations_non_copy_get_and_weak_direct_new() {
     assert_compile_fails(
         "with_mut on immutable Shared",
-        "fun main() { let s = Shared.new(10); s.with_mut(|mut v| { v += 1; }); }",
+        "fun main() { let s = Shared.new(10); s.with_mut(fun(mut v) { v += 1; }); }",
         "has no method 'with_mut'",
     );
     assert_compile_fails(
@@ -1371,7 +1371,7 @@ fn rejects_shared_invalid_mutations_non_copy_get_and_weak_direct_new() {
     );
     assert_compile_fails(
         "Shared<Arena> disallowed",
-        "fun main() { with Arena.new() |a| { let s = Shared<Arena>.new(a); } }",
+        "fun main() { with a = Arena.new() { let s = Shared<Arena>.new(a); } }",
         "cannot store scoped `Arena` inside `Shared`",
     );
 }
@@ -1406,10 +1406,10 @@ fn asan_shared_weak_refcounts_upgrade_downgrade_and_self_weak_drop() {
             let expired = make_expired_weak();
             println(expired.strong_count());
             match expired.upgrade() {
-                Some(alive) => {
-                    alive.with(|c| { println(c.title); });
-                },
-                None => println(-1),
+                case Some(alive) {
+                    alive.with(fun(c) { println(c.title); });
+                }
+                case None { println(-1); }
             }
 
             // 3. Live Shared<Config> with zero-clone .with(|c| ...), clone, downgrade & upgrade.
@@ -1423,14 +1423,14 @@ fn asan_shared_weak_refcounts_upgrade_downgrade_and_self_weak_drop() {
             println(cfg.weak_count());
 
             match weak_cfg.upgrade() {
-                Some(upgraded) => {
+                case Some(upgraded) {
                     println(cfg.strong_count());
-                    upgraded.with(|c| {
+                    upgraded.with(fun(c) {
                         println(c.title);
                         println(c.items.len());
                     });
-                },
-                None => println(-2),
+                }
+                case None { println(-2); }
             }
             println(cfg.strong_count());
             println(weak_cfg.weak_count());
@@ -1442,7 +1442,7 @@ fn asan_shared_weak_refcounts_upgrade_downgrade_and_self_weak_drop() {
                 self_weak: Some(weak_cfg.clone()),
             });
             println(weak_cfg.weak_count());
-            nested.with(|n| {
+            nested.with(fun(n) {
                 println(n.items.len());
             });
         }
@@ -1465,7 +1465,7 @@ fn asan_shared_weak_refcounts_upgrade_downgrade_and_self_weak_drop() {
         }
         fun main() {
             let c = Shared.new(Cycle { val: 42, next: None });
-            c.with(|node| { println(node.val); });
+            c.with(fun(node) { println(node.val); });
         }
     "#;
     let (_cyclic_c, cyclic_warnings) =
@@ -1481,9 +1481,9 @@ fn rejects_unsafe_concurrency_send_boundaries_clones_and_double_join() {
         "non-Send ArenaRef capture in spawn_thread",
         r#"
             fun main() {
-                with Arena.new() |a| {
+                with a = Arena.new() {
                     let r = a.alloc(10);
-                    let t = spawn_thread(|| {
+                    let t = spawn_thread(fun() {
                         println(1);
                         let _ = r;
                     });
@@ -1503,7 +1503,7 @@ fn rejects_unsafe_concurrency_send_boundaries_clones_and_double_join() {
         r#"
             fun main() {
                 let msg = "moved-to-thread-over-twenty-three-bytes!!".clone();
-                let t = spawn_thread(|| {
+                let t = spawn_thread(fun() {
                     println(msg);
                 });
                 println(msg);
@@ -1516,7 +1516,7 @@ fn rejects_unsafe_concurrency_send_boundaries_clones_and_double_join() {
         "double join on Thread",
         r#"
             fun main() {
-                let t = spawn_thread(|| { return 1; });
+                let t = spawn_thread(fun() { return 1; });
                 println(t.join());
                 println(t.join());
             }
@@ -1528,8 +1528,8 @@ fn rejects_unsafe_concurrency_send_boundaries_clones_and_double_join() {
         r#"
             fun main() {
                 let m = Mutex.new(1);
-                m.lock(|mut a| {
-                    m.lock(|mut b| { a += b; });
+                m.lock(fun(mut a) {
+                    m.lock(fun(mut b) { a += b; });
                 });
             }
         "#,
@@ -1553,18 +1553,18 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
         fun spawn_worker(in shared_cnt: Shared<Mutex<Int>>, in shared_rw: Shared<RwLock<Int>>, id: Int) Thread<Int> {
             let cnt = shared_cnt.clone();
             let rw = shared_rw.clone();
-            return spawn_thread(|| {
-                let mut i = 0;
+            return spawn_thread(fun() {
+                mut i = 0;
                 while i < 500 {
-                    cnt.with(|m| {
-                        m.lock(|mut v| { v += 1; });
+                    cnt.with(fun(m) {
+                        m.lock(fun(mut v) { v += 1; });
                     });
                     i += 1;
                 }
-                let mut j = 0;
+                mut j = 0;
                 while j < 50 {
-                    rw.with(|r| {
-                        r.write(|mut v| { v += 1; });
+                    rw.with(fun(r) {
+                        r.write(fun(mut v) { v += 1; });
                     });
                     j += 1;
                 }
@@ -1582,7 +1582,7 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
             let t4 = spawn_worker(counter, rw, 4);
 
             // Also verify unjoined Thread<String> cleans up safely without leaking.
-            let _unjoined = spawn_thread(|| {
+            let _unjoined = spawn_thread(fun() {
                 return "unjoined-thread-result-over-twenty-three-bytes!".clone();
             });
 
@@ -1592,9 +1592,9 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
             let s4 = t4.join();
             println(s1 + s2 + s3 + s4);
 
-            counter.with(|m| { println(m.get()); });
-            rw.with(|r| {
-                r.read(|v| { println(v); });
+            counter.with(fun(m) { println(m.get()); });
+            rw.with(fun(r) {
+                r.read(fun(v) { println(v); });
             });
         }
     "#;
@@ -1610,21 +1610,21 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
             let btx = bch.sender();
             let brx = bch.receiver();
 
-            let prod = spawn_thread(|| {
-                let mut k = 1;
+            let prod = spawn_thread(fun() {
+                mut k = 1;
                 while k <= 10 {
                     btx.send(k);
                     k += 1;
                 }
             });
 
-            let cons = spawn_thread(|| {
-                let mut total = 0;
-                let mut running = true;
+            let cons = spawn_thread(fun() {
+                mut total = 0;
+                mut running = true;
                 while running {
                     match brx.recv() {
-                        Some(v) => { total += v; },
-                        None => { running = false; },
+                        case Some(v) { total += v; }
+                        case None { running = false; }
                     }
                 }
                 return total;
@@ -1639,25 +1639,25 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
             let tx2 = tx1.clone();
             let rx = sch.receiver();
 
-            let p1 = spawn_thread(|| {
+            let p1 = spawn_thread(fun() {
                 tx1.send("msg-from-producer-1-heap-over-twenty-three-bytes!".clone());
                 tx1.send("msg-two-from-producer-1-over-twenty-three-bytes!!".clone());
             });
-            let p2 = spawn_thread(|| {
+            let p2 = spawn_thread(fun() {
                 tx2.send("msg-from-producer-2-heap-over-twenty-three-bytes!".clone());
                 tx2.send("msg-two-from-producer-2-over-twenty-three-bytes!!".clone());
             });
 
-            let mut count = 0;
-            let mut active = true;
+            mut count = 0;
+            mut active = true;
             while active {
                 match rx.recv() {
-                    Some(msg) => {
+                    case Some(msg) {
                         if msg.len() > 23 {
                             count += 1;
                         }
-                    },
-                    None => { active = false; },
+                    }
+                    case None { active = false; }
                 }
             }
             p1.join();
@@ -1698,44 +1698,44 @@ fn differential_o3_restrict_vs_no_restrict_and_niche_handle_layout() {
         }
 
         fun update_shared_counter(mut s: Shared<Mutex<Int>>, delta: Int) {
-            s.with(|m| { m.lock(|mut v| { v += delta; }); });
+            s.with(fun(m) { m.lock(fun(mut v) { v += delta; }); });
         }
 
         fun main() {
-            let mut p = Pair { a: 2, b: 3 };
-            let mut items = [10, 20, 30];
+            mut p = Pair { a: 2, b: 3 };
+            mut items = [10, 20, 30];
             accumulate(4, mut p, mut items);
             println(items[0]);
             println(items[2]);
 
-            let mut s = Shared.new(Mutex.new(100));
+            mut s = Shared.new(Mutex.new(100));
             update_shared_counter(mut s, 25);
-            s.with(|m| { println(m.get()); });
+            s.with(fun(m) { println(m.get()); });
 
             // Exercise Option<Handle<Node>> across literal Some/None, Map.remove, and Pool.with.
-            let mut pool = Pool<Node>.new();
+            mut pool = Pool<Node>.new();
             let h1 = pool.insert(Node { val: 7, next: None });
             let h2 = pool.insert(Node { val: 14, next: Some(h1) });
 
-            let mut lookup = Map<Int, Handle<Node>>.new();
+            mut lookup = Map<Int, Handle<Node>>.new();
             lookup.insert(1, h1);
             lookup.insert(2, h2);
 
             match lookup.remove(2) {
-                Some(h) => {
-                    pool.with(h, |node| {
+                case Some(h) {
+                    pool.with(h, fun(node) {
                         println(node.val);
                         match node.next {
-                            Some(prev) => println(pool[prev].val),
-                            None => println(-1),
+                            case Some(prev) { println(pool[prev].val); }
+                            case None { println(-1); }
                         }
                     });
-                },
-                None => println(-2),
+                }
+                case None { println(-2); }
             }
             match lookup.remove(99) {
-                Some(_) => println(-3),
-                None => println(0),
+                case Some(_) { println(-3); }
+                case None { println(0); }
             }
         }
     "#;
@@ -1791,7 +1791,7 @@ fn rejects_unsafe_ffi_file_arena_and_try_misuse() {
         r#"
             extern fun puts(s: CStr) CInt;
             fun main() {
-                "hi".with_cstr(|p| {
+                "hi".with_cstr(fun(p) {
                     puts(p);
                 });
             }
@@ -1813,7 +1813,7 @@ fn rejects_unsafe_ffi_file_arena_and_try_misuse() {
         r#"
             fun main() {
                 let p = Ptr.null();
-                let t = spawn_thread(|| {
+                let t = spawn_thread(fun() {
                     return p.is_null();
                 });
                 println(t.join());
@@ -1828,7 +1828,7 @@ fn rejects_unsafe_ffi_file_arena_and_try_misuse() {
                 f: File,
             }
             fun main() {
-                with Arena.new() |scratch| {
+                with scratch = Arena.new() {
                     let _r: ArenaRef<Holder> = scratch.alloc(Holder { f: File.open("x", "r")? });
                 }
             }
@@ -1890,12 +1890,12 @@ fn asan_string_byte_at_cstr_and_extern_ffi() {
 
             unsafe {
                 let num_str = "42";
-                num_str.with_cstr(|p| {
+                num_str.with_cstr(fun(p) {
                     println(atoi(p));
                 });
 
                 let big_num = "                         12345";
-                big_num.with_cstr(|p| {
+                big_num.with_cstr(fun(p) {
                     println(atoi(p));
                 });
 
@@ -1984,18 +1984,18 @@ fn asan_file_io_raii_drop_and_question_mark_cleanup() {
 
         fun roundtrip(in path: String) Result<Int, String> {{
             let _written = write_file(path, "line-one\nline-two-longer-than-twenty-three-bytes!\n")?;
-            let mut f = File.open(path, "r")?;
+            mut f = File.open(path, "r")?;
             match f.read_line() {{
-                Some(l1) => println(l1),
-                None => println("eof1"),
+                case Some(l1) {{ println(l1); }}
+                case None {{ println("eof1"); }}
             }}
             match f.read_line() {{
-                Some(l2) => println(l2),
-                None => println("eof2"),
+                case Some(l2) {{ println(l2); }}
+                case None {{ println("eof2"); }}
             }}
             f.close();
 
-            let mut f2 = File.open(path, "a")?;
+            mut f2 = File.open(path, "a")?;
             let _n = f2.write_str("appended\n")?;
             f2.flush();
             // f2 closed deterministically via RAII drop on scope exit!
@@ -2010,27 +2010,27 @@ fn asan_file_io_raii_drop_and_question_mark_cleanup() {
         fun main() {{
             let path = "{path_lit}";
             match roundtrip(path) {{
-                Ok(n) => println(n),
-                Err(e) => println(e),
+                case Ok(n) {{ println(n); }}
+                case Err(e) {{ println(e); }}
             }}
             match read_file(path) {{
-                Ok(all) => println(all.len()),
-                Err(e) => println(e),
+                case Ok(all) {{ println(all.len()); }}
+                case Err(e) {{ println(e); }}
             }}
             match try_cleanup_test(path) {{
-                Ok(v) => println(v),
-                Err(e) => println(e),
+                case Ok(v) {{ println(v); }}
+                case Err(e) {{ println(e); }}
             }}
 
-            let mut pool = Pool<Node>.new();
+            mut pool = Pool<Node>.new();
             let hn = pool.insert(Node {{ val: 55 }});
             match option_try_test(Some(hn), mut pool) {{
-                Some(v) => println(v),
-                None => println(-1),
+                case Some(v) {{ println(v); }}
+                case None {{ println(-1); }}
             }}
             match option_try_test(None, mut pool) {{
-                Some(v) => println(v),
-                None => println(-2),
+                case Some(v) {{ println(v); }}
+                case None {{ println(-2); }}
             }}
         }}
         "#
