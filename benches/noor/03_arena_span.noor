@@ -5,12 +5,12 @@ struct Tok {
 
 fun main() {
     let seed = "token-payload-benchmark-over-twenty-three-bytes-alpha-beta-gamma-delta";
-    let mut checksum = 0;
-    let mut iter = 0;
+    mut checksum = 0;
+    mut iter = 0;
     while iter < 4000 {
-        with Arena.new() |scratch| {
-            let mut toks = List<ArenaRef<Tok>>.new();
-            let mut j = 0;
+        with scratch = Arena.new() {
+            mut toks = List<ArenaRef<Tok>>.new();
+            mut j = 0;
             while j < 200 {
                 let sp = scratch.alloc_str(seed);
                 let r = scratch.alloc(Tok { kind: j % 7, span: sp });

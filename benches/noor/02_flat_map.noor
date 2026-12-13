@@ -1,27 +1,27 @@
 fun main() {
-    let mut m = Map<Int, Int>.new();
+    mut m = Map<Int, Int>.new();
     let n = 200000;
 
-    let mut i = 0;
+    mut i = 0;
     while i < n {
         m.insert(i, (i * 17 + 3) % 1000003);
         i += 1;
     }
 
-    let mut step = 0;
+    mut step = 0;
     while step < 2000000 {
         let k = (step * 7919) % n;
         let delta = (step % 13) + 1;
-        m.upsert(k, 0, |mut v| {
+        m.upsert(k, 0, fun(mut v) {
             v = (v + delta) % 1000003;
         });
         step += 1;
     }
 
-    let mut acc = 0;
-    let mut q = 0;
+    mut acc = 0;
+    mut q = 0;
     while q < n {
-        m.with(q, |v| {
+        m.with(q, fun(v) {
             acc = (acc + v) % 1000000007;
         });
         q += 1;

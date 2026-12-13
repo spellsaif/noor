@@ -1,6 +1,6 @@
 fun worker(in ch: Sender<String>, count: Int) {
     let base = "heap-allocated-string-chunk-over-twenty-three-bytes-";
-    let mut i = 0;
+    mut i = 0;
     while i < count {
         let s = base + "suffix-extra-padding-over-limit";
         ch.send(move s);
@@ -14,15 +14,15 @@ fun main() {
     let tx2 = tx1.clone();
     let rx = ch.receiver();
 
-    let p1 = spawn_thread(|| { worker(tx1, 150000); });
-    let p2 = spawn_thread(|| { worker(tx2, 150000); });
+    let p1 = spawn_thread(fun() { worker(tx1, 150000); });
+    let p2 = spawn_thread(fun() { worker(tx2, 150000); });
 
-    let mut bytes = 0;
-    let mut active = true;
+    mut bytes = 0;
+    mut active = true;
     while active {
         match rx.recv() {
-            Some(s) => { bytes += s.len(); },
-            None => { active = false; },
+            case Some(s) { bytes += s.len(); }
+            case None { active = false; }
         }
     }
     p1.join();
