@@ -2,11 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
 use crate::typecheck::{
-    ArenaRefId, CallbackSig, EnumId, HandleId, ListId, MapId, MonoArenaRefDef, MonoEnumDef,
-    MonoHandleDef, MonoListDef, MonoMapDef, MonoPoolDef, MonoSharedDef, MonoStructDef,
-    MonoWeakDef, PoolId, SharedId, StructId, Type, TypeDecl, TypedCallArg, TypedExpr,
-    TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm, TypedParam, TypedPattern,
-    TypedProgram, TypedStmt, WeakId,
+    ArenaRefId, CallbackSig, ChannelId, EnumId, HandleId, ListId, MapId, MonoArenaRefDef,
+    MonoChannelDef, MonoEnumDef, MonoHandleDef, MonoListDef, MonoMapDef, MonoMutexDef, MonoPoolDef,
+    MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoSharedDef, MonoStructDef, MonoThreadDef,
+    MonoWeakDef, MutexId, PoolId, ReceiverId, RwLockId, SenderId, SharedId, StructId, ThreadId,
+    Type, TypeDecl, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldInit, TypedFunction,
+    TypedMatchArm, TypedParam, TypedPattern, TypedProgram, TypedStmt, WeakId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -29,9 +30,35 @@ pub struct IrProgram {
     pub pools: Vec<MonoPoolDef>,
     pub shares: Vec<MonoSharedDef>,
     pub weaks: Vec<MonoWeakDef>,
+    pub mutexes: Vec<MonoMutexDef>,
+    pub rwlocks: Vec<MonoRwLockDef>,
+    pub threads: Vec<MonoThreadDef>,
+    pub channels: Vec<MonoChannelDef>,
+    pub senders: Vec<MonoSenderDef>,
+    pub receivers: Vec<MonoReceiverDef>,
     pub decl_order: Vec<TypeDecl>,
     pub callbacks: Vec<IrLiftedCallback>,
+    pub lifted_threads: Vec<IrLiftedThread>,
     pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrThreadCaptureArg {
+    pub field_name: String,
+    pub value: IrExpr,
+    pub ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrLiftedThread {
+    pub id: usize,
+    pub thread_id: ThreadId,
+    pub fn_c_name: String,
+    pub env_c_type: String,
+    pub return_type: Type,
+    pub captures: Vec<(String, String, Type)>,
+    pub body: Vec<IrStmt>,
+    pub param_drop_flags: Vec<(FlagKey, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -441,6 +468,77 @@ pub enum IrExprKind {
     WeakWeakCount {
         expr: Box<IrExpr>,
     },
+    MutexNew {
+        mutex_id: MutexId,
+        val: Box<IrExpr>,
+    },
+    MutexLock {
+        mutex: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    MutexGet {
+        expr: Box<IrExpr>,
+    },
+    RwLockNew {
+        rwlock_id: RwLockId,
+        val: Box<IrExpr>,
+    },
+    RwLockRead {
+        rwlock: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    RwLockWrite {
+        rwlock: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    RwLockGet {
+        expr: Box<IrExpr>,
+    },
+    SpawnThread {
+        lifted_id: usize,
+        thread_id: ThreadId,
+        captures: Vec<IrThreadCaptureArg>,
+    },
+    ThreadJoin {
+        thread: Box<IrExpr>,
+    },
+    ChannelNew {
+        channel_id: ChannelId,
+    },
+    ChannelBounded {
+        channel_id: ChannelId,
+        cap: Box<IrExpr>,
+    },
+    ChannelSender {
+        channel: Box<IrExpr>,
+        sender_id: SenderId,
+    },
+    ChannelReceiver {
+        channel: Box<IrExpr>,
+        receiver_id: ReceiverId,
+    },
+    ChannelSend {
+        channel: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    ChannelRecv {
+        channel: Box<IrExpr>,
+        option_enum: EnumId,
+    },
+    ChannelClose {
+        channel: Box<IrExpr>,
+    },
+    SenderSend {
+        sender: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    SenderClose {
+        sender: Box<IrExpr>,
+    },
+    ReceiverRecv {
+        receiver: Box<IrExpr>,
+        option_enum: EnumId,
+    },
     Clone {
         expr: Box<IrExpr>,
     },
@@ -482,6 +580,8 @@ struct LoopExitStates {
 pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
     let mut callbacks = Vec::new();
     let mut next_cb_id = 0usize;
+    let mut lifted_threads = Vec::new();
+    let mut next_thread_id = 0usize;
     let mut ir_functions = Vec::with_capacity(program.functions.len());
     for func in &program.functions {
         ir_functions.push(lower_function(
@@ -490,10 +590,13 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
             &program.enums,
             &mut callbacks,
             &mut next_cb_id,
+            &mut lifted_threads,
+            &mut next_thread_id,
         )?);
     }
 
     callbacks.sort_by_key(|c| c.id);
+    lifted_threads.sort_by_key(|t| t.id);
     Ok(IrProgram {
         structs: program.structs.clone(),
         enums: program.enums.clone(),
@@ -504,8 +607,15 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
         pools: program.pools.clone(),
         shares: program.shares.clone(),
         weaks: program.weaks.clone(),
+        mutexes: program.mutexes.clone(),
+        rwlocks: program.rwlocks.clone(),
+        threads: program.threads.clone(),
+        channels: program.channels.clone(),
+        senders: program.senders.clone(),
+        receivers: program.receivers.clone(),
         decl_order: program.decl_order.clone(),
         callbacks,
+        lifted_threads,
         functions: ir_functions,
     })
 }
@@ -516,6 +626,8 @@ fn lower_function(
     enums: &[MonoEnumDef],
     callbacks_out: &mut Vec<IrLiftedCallback>,
     next_cb_id: &mut usize,
+    lifted_threads_out: &mut Vec<IrLiftedThread>,
+    next_thread_id: &mut usize,
 ) -> Result<IrFunction, String> {
     let mut ctx = LowerCtx {
         func_name: &func.name,
@@ -523,6 +635,8 @@ fn lower_function(
         enums,
         callbacks_out,
         next_cb_id,
+        lifted_threads_out,
+        next_thread_id,
         callback_params: HashMap::new(),
         locals: Vec::new(),
         used_c_names: HashSet::new(),
@@ -610,6 +724,8 @@ struct LowerCtx<'a> {
     enums: &'a [MonoEnumDef],
     callbacks_out: &'a mut Vec<IrLiftedCallback>,
     next_cb_id: &'a mut usize,
+    lifted_threads_out: &'a mut Vec<IrLiftedThread>,
+    next_thread_id: &'a mut usize,
     callback_params: HashMap<String, String>,
     locals: Vec<LocalMeta>,
     used_c_names: HashSet<String>,
@@ -631,6 +747,12 @@ impl<'a> LowerCtx<'a> {
             | Type::Pool(_)
             | Type::Shared(_)
             | Type::Weak(_)
+            | Type::Mutex(_)
+            | Type::RwLock(_)
+            | Type::Thread(_)
+            | Type::Channel(_)
+            | Type::Sender(_)
+            | Type::Receiver(_)
             | Type::Arena => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
             Type::Enum(eid) => self.enums[eid.0].needs_drop,
@@ -2290,6 +2412,289 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::MutexNew { mutex_id, val } => {
+                let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::MutexNew {
+                    mutex_id: *mutex_id,
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::MutexLock { mutex, callback } => {
+                let ir_mtx = self.lower_expr(mutex, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::MutexLock {
+                    mutex: Box::new(ir_mtx),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::MutexGet { expr } => {
+                let ir_mtx = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::MutexGet {
+                    expr: Box::new(ir_mtx),
+                }
+            }
+
+            TypedExprKind::RwLockNew { rwlock_id, val } => {
+                let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::RwLockNew {
+                    rwlock_id: *rwlock_id,
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::RwLockRead { rwlock, callback } => {
+                let ir_rw = self.lower_expr(rwlock, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::RwLockRead {
+                    rwlock: Box::new(ir_rw),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::RwLockWrite { rwlock, callback } => {
+                let ir_rw = self.lower_expr(rwlock, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::RwLockWrite {
+                    rwlock: Box::new(ir_rw),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::RwLockGet { expr } => {
+                let ir_rw = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::RwLockGet {
+                    expr: Box::new(ir_rw),
+                }
+            }
+
+            TypedExprKind::SpawnThread {
+                thread_id,
+                captures,
+                body,
+                return_type,
+            } => {
+                let lifted_id = *self.next_thread_id;
+                *self.next_thread_id += 1;
+
+                let mut spawn_args = Vec::with_capacity(captures.len());
+                let mut lifted_caps = Vec::with_capacity(captures.len());
+                for (cap_idx, c) in captures.iter().enumerate() {
+                    let c_ty = c.ty.expect("spawn_thread capture has concrete value type");
+                    let outer_local = self
+                        .lookup_local(&c.name)
+                        .expect("captured variable in scope");
+                    if self.active_for_borrows.get(&outer_local).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot capture '{}' in `spawn_thread` while it is borrowed by a `for` loop",
+                            self.func_name, c.name
+                        ));
+                    }
+                    let meta_mut_param = self.locals[outer_local.0].is_mut_param;
+                    let syn_var = TypedExpr {
+                        kind: TypedExprKind::Var {
+                            name: c.name.clone(),
+                            is_mut_param: meta_mut_param,
+                        },
+                        ty: c_ty,
+                    };
+                    let ir_cap_val = self.lower_expr(
+                        &syn_var,
+                        !c_ty.is_copy(),
+                        pre,
+                        post_writes,
+                        temp_drops,
+                    )?;
+                    let field_name = format!("c_{}_{}", c.name, cap_idx);
+                    spawn_args.push(IrThreadCaptureArg {
+                        field_name: field_name.clone(),
+                        value: ir_cap_val,
+                        ty: c_ty,
+                    });
+                    lifted_caps.push((c.name.clone(), field_name, c_ty));
+                }
+
+                let fn_c_name = format!("__noor_thread_fn_{lifted_id}");
+                let env_c_type = format!("__noor_thread_env_t_{lifted_id}");
+
+                let mut th_body;
+                let mut th_param_drop_flags = Vec::new();
+                let mut th_capture_specs = Vec::with_capacity(lifted_caps.len());
+                {
+                    let mut th_ctx = LowerCtx {
+                        func_name: self.func_name,
+                        structs: self.structs,
+                        enums: self.enums,
+                        callbacks_out: self.callbacks_out,
+                        next_cb_id: self.next_cb_id,
+                        lifted_threads_out: self.lifted_threads_out,
+                        next_thread_id: self.next_thread_id,
+                        callback_params: HashMap::new(),
+                        locals: Vec::new(),
+                        used_c_names: HashSet::new(),
+                        scopes: vec![Vec::new()],
+                        name_scopes: vec![HashMap::new()],
+                        states: HashMap::new(),
+                        loop_stack: Vec::new(),
+                        active_for_borrows: HashMap::new(),
+                        temp_counter: 0,
+                        suppress_flag_writes: false,
+                    };
+
+                    let mut cap_local_ids = Vec::with_capacity(lifted_caps.len());
+                    for (orig_name, field_name, c_ty) in &lifted_caps {
+                        let id = th_ctx.alloc_local(orig_name.clone(), *c_ty, false, false);
+                        th_ctx.states.insert(id, InitState::Owned);
+                        let local_c_name = th_ctx.locals[id.0].c_name.clone();
+                        th_capture_specs.push((local_c_name, field_name.clone(), *c_ty));
+                        cap_local_ids.push(id);
+                    }
+
+                    let (lowered_body, terminated) = th_ctx.lower_block(body, false)?;
+                    th_body = lowered_body;
+                    if !terminated {
+                        let root_scope = th_ctx.scopes[0].clone();
+                        let drops = th_ctx.emit_drops_for_locals(&root_scope);
+                        th_body.extend(drops);
+                    }
+
+                    let mut active_flags: HashSet<String> = HashSet::new();
+                    collect_active_flags(&th_body, &mut active_flags);
+                    prune_unused_flags(&mut th_body, &active_flags);
+
+                    for id in cap_local_ids {
+                        for (fk, fname) in th_ctx.all_flag_decls_for_local(id) {
+                            if active_flags.contains(&fname) {
+                                th_param_drop_flags.push((fk, fname));
+                            }
+                        }
+                    }
+                    attach_let_and_arm_flags(&mut th_body, &th_ctx, &active_flags);
+                }
+
+                self.lifted_threads_out.push(IrLiftedThread {
+                    id: lifted_id,
+                    thread_id: *thread_id,
+                    fn_c_name,
+                    env_c_type,
+                    return_type: *return_type,
+                    captures: th_capture_specs,
+                    body: th_body,
+                    param_drop_flags: th_param_drop_flags,
+                });
+
+                is_owned_rvalue = true;
+                IrExprKind::SpawnThread {
+                    lifted_id,
+                    thread_id: *thread_id,
+                    captures: spawn_args,
+                }
+            }
+
+            TypedExprKind::ThreadJoin { thread } => {
+                let ir_thread = self.lower_expr(thread, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = !ty.is_copy();
+                IrExprKind::ThreadJoin {
+                    thread: Box::new(ir_thread),
+                }
+            }
+
+            TypedExprKind::ChannelNew { channel_id } => {
+                is_owned_rvalue = true;
+                IrExprKind::ChannelNew {
+                    channel_id: *channel_id,
+                }
+            }
+
+            TypedExprKind::ChannelBounded { channel_id, cap } => {
+                let ir_cap = self.lower_expr(cap, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::ChannelBounded {
+                    channel_id: *channel_id,
+                    cap: Box::new(ir_cap),
+                }
+            }
+
+            TypedExprKind::ChannelSender { channel, sender_id } => {
+                let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::ChannelSender {
+                    channel: Box::new(ir_ch),
+                    sender_id: *sender_id,
+                }
+            }
+
+            TypedExprKind::ChannelReceiver {
+                channel,
+                receiver_id,
+            } => {
+                let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::ChannelReceiver {
+                    channel: Box::new(ir_ch),
+                    receiver_id: *receiver_id,
+                }
+            }
+
+            TypedExprKind::ChannelSend { channel, val } => {
+                let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                IrExprKind::ChannelSend {
+                    channel: Box::new(ir_ch),
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::ChannelRecv {
+                channel,
+                option_enum,
+            } => {
+                let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::ChannelRecv {
+                    channel: Box::new(ir_ch),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::ChannelClose { channel } => {
+                let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ChannelClose {
+                    channel: Box::new(ir_ch),
+                }
+            }
+
+            TypedExprKind::SenderSend { sender, val } => {
+                let ir_tx = self.lower_expr(sender, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
+                IrExprKind::SenderSend {
+                    sender: Box::new(ir_tx),
+                    val: Box::new(ir_val),
+                }
+            }
+
+            TypedExprKind::SenderClose { sender } => {
+                let ir_tx = self.lower_expr(sender, false, pre, post_writes, temp_drops)?;
+                IrExprKind::SenderClose {
+                    sender: Box::new(ir_tx),
+                }
+            }
+
+            TypedExprKind::ReceiverRecv {
+                receiver,
+                option_enum,
+            } => {
+                let ir_rx = self.lower_expr(receiver, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::ReceiverRecv {
+                    receiver: Box::new(ir_rx),
+                    option_enum: *option_enum,
+                }
+            }
+
             TypedExprKind::Println { arg } => {
                 let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
                 IrExprKind::Println {
@@ -2441,6 +2846,8 @@ impl<'a> LowerCtx<'a> {
                         enums: self.enums,
                         callbacks_out: self.callbacks_out,
                         next_cb_id: self.next_cb_id,
+                        lifted_threads_out: self.lifted_threads_out,
+                        next_thread_id: self.next_thread_id,
                         callback_params: HashMap::new(),
                         locals: Vec::new(),
                         used_c_names: HashSet::new(),
