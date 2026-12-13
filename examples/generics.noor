@@ -1,0 +1,62 @@
+struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+    Point,
+}
+
+impl<A, B> Pair<A, B> {
+    fun new(first: A, second: B) Pair<A, B> {
+        return Pair<A, B> { first: first, second: second };
+    }
+
+    fun swap(in self) Pair<B, A> {
+        return Pair<B, A> { first: self.second, second: self.first };
+    }
+}
+
+fun area(s: Shape) Float {
+    match s {
+        Shape.Circle(r) => return 3.14 * r * r,
+        Shape.Rect(w, h) => return w * h,
+        Shape.Point => return 0.0,
+    }
+}
+
+fun safe_div(a: Int, b: Int) Result<Int, Int> {
+    if b == 0 {
+        return Err(-1);
+    }
+    return Ok(a / b);
+}
+
+fun find_positive(x: Int) Option<Int> {
+    if x > 0 {
+        return Some(x);
+    }
+    return None;
+}
+
+fun main() {
+    let p = Pair.new(10, true);
+    let swapped = p.swap();
+    println(swapped.first);
+    println(swapped.second);
+
+    println(area(Shape.Rect(4.0, 5.5)));
+    println(area(Shape.Point));
+
+    match safe_div(42, 2) {
+        Ok(val) => println(val),
+        Err(code) => println(code),
+    }
+
+    match find_positive(-5) {
+        Some(v) => println(v),
+        None => println(0),
+    }
+}
