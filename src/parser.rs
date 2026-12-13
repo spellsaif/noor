@@ -387,6 +387,7 @@ impl Parser {
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
+            TokenKind::For => self.parse_for_stmt(),
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Break => {
                 let span = self.span();
@@ -512,6 +513,28 @@ impl Parser {
         let cond = self.parse_expr_with_struct(false)?;
         let body = self.parse_block()?;
         Ok(Stmt::While { cond, body, span })
+    }
+
+    fn parse_for_stmt(&mut self) -> Result<Stmt, String> {
+        let span = self.span();
+        self.advance(); // consume `for`
+        let mutable = if self.peek().kind == TokenKind::Mut {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let (var_name, _) = self.expect_ident("loop variable name after 'for'")?;
+        self.expect(&TokenKind::In, "'in'")?;
+        let iter = self.parse_expr_with_struct(false)?;
+        let body = self.parse_block()?;
+        Ok(Stmt::For {
+            mutable,
+            var_name,
+            iter,
+            body,
+            span,
+        })
     }
 
     fn parse_match_stmt(&mut self) -> Result<Stmt, String> {
@@ -906,8 +929,22 @@ impl Parser {
     fn parse_postfix(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
         let (mut expr, mut pending_recv_type_args) = self.parse_primary(allow_struct_lit)?;
 
-        while self.peek().kind == TokenKind::Dot {
+        while matches!(self.peek().kind, TokenKind::Dot | TokenKind::LBracket) {
             let span = expr.span;
+            if self.peek().kind == TokenKind::LBracket {
+                pending_recv_type_args.clear();
+                self.advance(); // consume '['
+                let index = self.parse_expr()?;
+                self.expect(&TokenKind::RBracket, "']'")?;
+                expr = Expr {
+                    kind: ExprKind::Index {
+                        base: Box::new(expr),
+                        index: Box::new(index),
+                    },
+                    span,
+                };
+                continue;
+            }
             self.advance(); // consume '.'
             let (member, _) = self.expect_ident("field, variant, or method name after '.'")?;
 
@@ -996,6 +1033,36 @@ impl Parser {
                 Ok((
                     Expr {
                         kind: ExprKind::Bool(false),
+                        span,
+                    },
+                    Vec::new(),
+                ))
+            }
+            TokenKind::String(s) => {
+                self.advance();
+                Ok((
+                    Expr {
+                        kind: ExprKind::String(s),
+                        span,
+                    },
+                    Vec::new(),
+                ))
+            }
+            TokenKind::LBracket => {
+                self.advance(); // consume '['
+                let mut items = Vec::new();
+                while !matches!(self.peek().kind, TokenKind::RBracket | TokenKind::Eof) {
+                    items.push(self.parse_expr()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "']'")?;
+                Ok((
+                    Expr {
+                        kind: ExprKind::ListLit { items },
                         span,
                     },
                     Vec::new(),
