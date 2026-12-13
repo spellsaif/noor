@@ -1,0 +1,28 @@
+import "std/http";
+import "std/http" { Request, Response };
+
+fun handle(in req: Request) Response {
+    match req.path {
+        case "/" {
+            return Response.html(200, "<h1>Hello from Noor</h1>\n<p>Method: " + req.method.clone() + "</p>");
+        }
+        case "/health" {
+            return Response.json(200, "{\"ok\": true}");
+        }
+        case _ {
+            return Response.text(404, "Not found: " + req.path.clone());
+        }
+    }
+}
+
+fun main() {
+    println("Listening on http://127.0.0.1:8080");
+    match http.listen("127.0.0.1", 8080, fun(in req) {
+        return handle(req);
+    }) {
+        case Ok(_) {}
+        case Err(msg) {
+            println("Server error: " + msg);
+        }
+    }
+}

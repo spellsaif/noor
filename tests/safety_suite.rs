@@ -2054,6 +2054,13 @@ fn asan_multi_file_imports_and_program_args() {
     let cyc_a = dir.join("cyc_a.noor");
     let cyc_b = dir.join("cyc_b.noor");
 
+    let sub_dir = dir.join("extra");
+    fs::create_dir_all(&sub_dir).expect("create extra dir");
+    let extra_path = sub_dir.join("vec.noor");
+    let bad_bare_path = dir.join("bad_bare.noor");
+    let bad_sym_path = dir.join("bad_sym.noor");
+    let bad_val_path = dir.join("bad_val.noor");
+
     fs::write(
         &lib_path,
         r#"
@@ -2066,16 +2073,33 @@ fn asan_multi_file_imports_and_program_args() {
                 return self.x + self.y;
             }
         }
+        fun helper() Int {
+            return 100;
+        }
         "#,
     )
     .expect("write lib module");
     fs::write(
+        &extra_path,
+        r#"
+        fun helper() Int {
+            return 7;
+        }
+        "#,
+    )
+    .expect("write extra module");
+    fs::write(
         &entry_path,
         r#"
         import "math_lib.noor";
+        import "math_lib.noor" { Vec2 };
+        import "extra/vec.noor" as ev;
+
         fun main() {
-            let v = Vec2 { x: 11, y: 31 };
-            println(v.sum());
+            let v1 = math_lib.Vec2 { x: 11, y: 31 };
+            let v2 = Vec2 { x: 1, y: 2 };
+            println(v1.sum());
+            println(v2.sum() + math_lib.helper() + ev.helper());
             let argv = args();
             println(argv.len());
             if argv.len() >= 3 {
@@ -2087,6 +2111,22 @@ fn asan_multi_file_imports_and_program_args() {
     )
     .expect("write entry module");
 
+    fs::write(
+        &bad_bare_path,
+        "import \"math_lib.noor\";\nfun main() { let v = Vec2 { x: 1, y: 2 }; }\n",
+    )
+    .expect("write bad_bare");
+    fs::write(
+        &bad_sym_path,
+        "import \"math_lib.noor\" { Missing };\nfun main() {}\n",
+    )
+    .expect("write bad_sym");
+    fs::write(
+        &bad_val_path,
+        "import \"math_lib.noor\";\nfun main() { let x = math_lib; }\n",
+    )
+    .expect("write bad_val");
+
     fs::write(&cyc_a, "import \"cyc_b.noor\";\nfun main() {}\n").expect("write cyc_a");
     fs::write(&cyc_b, "import \"cyc_a.noor\";\n").expect("write cyc_b");
 
@@ -2094,6 +2134,21 @@ fn asan_multi_file_imports_and_program_args() {
     assert!(
         cyc_err.contains("import cycle"),
         "unexpected cycle error: {cyc_err}"
+    );
+    assert!(
+        noor::compile_file_to_c(&bad_bare_path)
+            .expect_err("namespace must isolate unimported Vec2")
+            .contains("unknown struct 'Vec2'")
+    );
+    assert!(
+        noor::compile_file_to_c(&bad_sym_path)
+            .expect_err("must reject missing imported symbol")
+            .contains("has no symbol 'Missing'")
+    );
+    assert!(
+        noor::compile_file_to_c(&bad_val_path)
+            .expect_err("must reject module namespace as value")
+            .contains("module namespace 'math_lib' cannot be used as a value")
     );
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile multi-file program");
@@ -2121,6 +2176,190 @@ fn asan_multi_file_imports_and_program_args() {
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(
         stdout,
-        "42\n3\nalpha-cli-arg-over-twenty-three-bytes!\nbeta\n"
+        "42\n110\n3\nalpha-cli-arg-over-twenty-three-bytes!\nbeta\n"
     );
+}
+
+#[test]
+fn asan_int_to_string_and_ptr_to_string_len() {
+    let src = r#"
+        extern fun malloc(size: CUsize) Ptr;
+        extern fun free(ptr: Ptr) Void;
+
+        fun main() {
+            println((0).to_string());
+            println((-42).to_string());
+            println((123456789).to_string());
+            let min_i = -9223372036854775807 - 1;
+            println(min_i.to_string());
+
+            unsafe {
+                let p = malloc(8);
+                p.offset(0).write_byte(65);
+                p.offset(1).write_byte(0);
+                p.offset(2).write_byte(66);
+                p.offset(3).write_byte(67);
+                let s = p.to_string_len(4);
+                println(s.len());
+                println(s.byte_at(2));
+                let empty = p.to_string_len(0);
+                println(empty.len());
+                free(p);
+            }
+        }
+    "#;
+    let stdout = run_asan_ok(src);
+    assert_eq!(stdout, "0\n-42\n123456789\n-9223372036854775808\n4\n66\n0\n");
+}
+
+#[test]
+fn asan_std_http_server_and_net_client_loopback() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_http_test_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp http dir");
+    let entry_path = dir.join("http_loopback.noor");
+
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/http";
+        import "std/http" { Request, Response };
+        import "std/net";
+
+        fun route_req(in req: Request) Response {
+            match req.path {
+                case "/hello" {
+                    mut hdr = "none";
+                    match req.header("x-custom") {
+                        case Some(v) { hdr = v; }
+                        case None {}
+                    }
+                    return Response.html(200, "<h1>" + req.query.clone() + ":" + hdr + "</h1>")
+                        .with_header("X-Powered-By", "Noor");
+                }
+                case "/echo" {
+                    return Response.json(200, req.body.clone());
+                }
+                case _ {
+                    return Response.text(404, "missing");
+                }
+            }
+        }
+
+        fun send_raw_http(port: Int, in raw_req: String) String {
+            match net.TcpStream.connect("127.0.0.1", port) {
+                case Ok(mut stream) {
+                    let _wr = stream.write_all(raw_req);
+                    mut out = "";
+                    while true {
+                        match stream.read_bytes(1024) {
+                            case Ok(chunk) {
+                                if chunk.len() == 0 {
+                                    break;
+                                }
+                                out = out + chunk;
+                            }
+                            case Err(_) {
+                                break;
+                            }
+                        }
+                    }
+                    stream.close();
+                    return out;
+                }
+                case Err(e) {
+                    return "CONNECT_ERR:" + e;
+                }
+            }
+        }
+
+        fun main() {
+            match http.Server.bind("127.0.0.1", 0) {
+                case Ok(mut srv) {
+                    match srv.local_port() {
+                        case Ok(port) {
+                            let client = spawn_thread(fun() {
+                                let r1 = send_raw_http(
+                                    port,
+                                    "GET /hello?lang=noor HTTP/1.1\r\nHost: localhost\r\nX-Custom: ok\r\n\r\n",
+                                );
+                                let r2 = send_raw_http(
+                                    port,
+                                    "POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 9\r\n\r\nnoor-body",
+                                );
+                                return r1 + "\n---\n" + r2;
+                            });
+
+                            let _a1 = srv.accept_once(fun(in req) { return route_req(req); });
+                            let _a2 = srv.accept_once(fun(in req) { return route_req(req); });
+                            srv.close();
+
+                            let combined = client.join();
+                            println(combined);
+                        }
+                        case Err(e) {
+                            println("port failed: " + e);
+                            srv.close();
+                        }
+                    }
+                }
+                case Err(e) {
+                    println("bind failed: " + e);
+                }
+            }
+        }
+        "#,
+    )
+    .expect("write http loopback test");
+
+    // Verify embedded stdlib resolution works from temp directory outside repo std/.
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/http loopback");
+    // Also verify `--stdlib` / LoadOptions disk loading resolves the repo `std/` cleanly.
+    let disk_prog = noor::load_program_from_file_with_options(
+        &entry_path,
+        &noor::module::LoadOptions {
+            stdlib_dir: Some(std::path::PathBuf::from("std")),
+        },
+    )
+    .expect("load std/http via explicit stdlib_dir");
+    assert!(disk_prog.functions.iter().any(|f| f.name == "main"));
+
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, &c_code).expect("write out.c");
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-lpthread",
+        ])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("clang compile http loopback");
+    assert!(
+        cc.status.success(),
+        "clang failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run http loopback");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(stdout.contains("HTTP/1.1 200 OK\r\n"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Content-Type: text/html; charset=utf-8\r\n"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("X-Powered-By: Noor\r\n"), "stdout:\n{stdout}");
+    assert!(stdout.contains("<h1>lang=noor:ok</h1>"), "stdout:\n{stdout}");
+    assert!(
+        stdout.contains("Content-Type: application/json; charset=utf-8\r\n"),
+        "stdout:\n{stdout}"
+    );
+    assert!(stdout.contains("Content-Length: 9\r\n"), "stdout:\n{stdout}");
+    assert!(stdout.contains("\r\n\r\nnoor-body"), "stdout:\n{stdout}");
 }
