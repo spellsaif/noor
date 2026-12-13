@@ -1,0 +1,364 @@
+# Noor
+
+**Noor** is a statically typed systems programming language with **Scoped Ownership** that compiles to clean, minimal-header C (via `tcc` for instant runs, or `clang`/`gcc -O3` for release builds).
+
+Its uniqueness comes from solving the systems-language triangle without compromises:
+- **Zero tracing GC pauses** — deterministic reverse-order `drop()` cleanup (even across `?` error returns and branches via drop flags).
+- **Zero `'a` lifetime annotations** — raw borrows (`in` / `mut`) are strictly scoped to a single function call and can never be stored or returned, making dangling pointers structurally impossible.
+- **Full general-purpose ergonomics** — unlike pure stack/no-heap languages, Noor keeps closures, destructors (`drop`), heap `String`s (with 24-byte SSO), and safe C FFI (`extern fun` inside `unsafe { ... }`).
+
+---
+
+## How Noor Compares
+
+| Design Choice | Tracing GC (`Go`) | Borrow Checker (`Rust`) | Stack-Only (`Goose`) | **Noor (Scoped Ownership)** |
+| --- | :---: | :---: | :---: | :---: |
+| **Garbage Collector** | Yes (runtime pauses) | No | No | **No** |
+| **Lifetime Annotations (`'a`)** | Not needed | Required for graphs/borrows | Not needed | **Not needed** |
+| **Closures & Destructors (`drop`)** | Closures yes, finalizers only | Yes | Banned | **Yes (scoped callbacks + RAII)** |
+| **Dynamic Heap Types (`String`, `File`)** | GC heap | Yes | Banned | **Yes (single ownership + 24B SSO)** |
+| **Graphs & Cyclic Trees** | GC pointers | `Rc<RefCell>` or third-party crates | Manual indices | **Built-in 3-array `Pool<T>`** |
+| **Compiler Aliasing Hints** | N/A | `&mut` -> `noalias` | Manual | **Verified C `restrict` on `mut`** |
+
+---
+
+## What Makes Noor Unique
+
+> **The Golden Rule:** Every value has a single owner. Functions borrow values downward (`in` for read-only, `mut` for exclusive write), never upward (`-> &T`). Because borrows cannot outlive the call frame, you get **Rust-level memory safety with Go-like readability**.
+
+To avoid `.clone()` overhead without returning raw references, Noor builds four primitives straight into the language:
+
+1. **Built-in 3-Array Dense `Pool<T>`** — Graphs, ASTs, and ECS entities live in packed `values[]` alongside generational `slots[]` and `dense_to_slot[]`. Linear `for mut node in graph` loops emit **zero generation checks**, `Option<Handle<T>>` packs into **8 bytes** (generation `0` reserved), and `with_pair_mut` mutates two distinct nodes without lifetimes.
+2. **Field-Sensitive Aliasing & Verified `restrict`** — Rather than checking only variable roots, Noor checks place paths (`user.profile.age` vs `user.settings.level`). Disjoint `mut` paths compile cleanly and emit C `T* restrict` for `-O3` vectorization (`--no-restrict` disables for verification).
+3. **Bump `Arena` + Offset-Only `Span`** — `with Arena.new() |scratch| { ... }` gives $O(1)$ bulk slab teardown constrained statically to `TrivialDrop` types. `Span { start: u32, len: u32 }` holds integer offsets—never pointers—eliminating dangling slice UAFs structurally.
+4. **Zero-Copy Concurrency & Audited FFI** — Owned values cross OS threads in $O(1)$ via `move` (`Send`-checked) over lock-free bounded **Vyukov MPMC `Channel<T>`** rings, while C libraries plug in through `extern fun` isolated inside explicit `unsafe { ... }` blocks.
+
+---
+
+## Quick Taste
+
+```noor
+struct Node {
+    value: Int,
+    next: Option<Handle<Node>>, // 8-byte niche-packed (gen 0 = None)
+}
+
+fun main() {
+    // Cyclic graphs without 'a lifetimes or GC
+    let mut graph: Pool<Node> = Pool.new();
+    let a = graph.insert(Node { value: 10, next: None });
+    let b = graph.insert(Node { value: 20, next: Some(a) });
+    let c = graph.insert(Node { value: 30, next: Some(b) });
+
+    for mut node in graph {
+        node.value *= 2; // packed values[] scan — zero generation checks
+    }
+
+    graph.with_pair_mut(a, c, |mut na, mut nc| {
+        na.value += 5;
+        nc.value += na.value;
+    });
+
+    graph.remove(b); // O(1) swap-remove + generation bump
+    println(graph.contains(b)); // false
+    println(graph[c].value);    // 85
+}
+```
+
+---
+
+## Language Guide (Basics to Advanced)
+
+### 1. Functions, Mutability, and Field-Disjoint Borrowing
+
+- Bindings are immutable (`let`) unless declared `mut`. Statements end with `;`.
+- Parameters default to `in` (read-only borrow). Use `mut` for exclusive mutable borrows (emitted as `restrict`) and `move` for ownership transfer.
+- Struct fields separate with `,`. Passing disjoint fields of the same struct (`mut user.profile.age, mut user.settings.level`) compiles; overlapping paths are rejected.
+
+```noor
+struct Profile {
+    age: Int,
+}
+
+struct User {
+    profile: Profile,
+    level: Int,
+}
+
+fun level_up(mut age: Int, mut level: Int) {
+    age += 1;
+    level += 2;
+}
+
+fun main() {
+    let mut u = User { profile: Profile { age: 20 }, level: 1 };
+    level_up(mut u.profile.age, mut u.level);
+    println(u.profile.age + u.level); // 24
+}
+```
+
+---
+
+### 2. Generics, Enums, `Result`/`Option`, and `?` Propagation
+
+Structs, `impl` blocks, and functions monomorphize cleanly with zero `void*` boxing. Postfix `?` propagates `Err` / `None` early while deterministically running reverse-order `drop()` calls for every live local.
+
+```noor
+enum Shape {
+    Circle(Float),
+    Rect(Float, Float),
+}
+
+fun area(s: Shape) Float {
+    match s {
+        Shape.Circle(r) => return 3.14 * r * r,
+        Shape.Rect(w, h) => return w * h,
+    }
+}
+
+fun half_even(n: Int) Result<Int, String> {
+    if n % 2 != 0 {
+        return Err("expected an even number".clone());
+    }
+    return Ok(n / 2);
+}
+
+fun double_half(n: Int) Result<Int, String> {
+    let h = half_even(n)?; // returns Err early if odd
+    return Ok(h * 3);
+}
+
+fun main() {
+    println(area(Shape.Rect(4.0, 5.5))); // 22
+    match double_half(10) {
+        Ok(v) => println(v),   // 15
+        Err(e) => println(e),
+    }
+}
+```
+
+---
+
+### 3. Deterministic `drop`, Drop Flags, and Partial Moves
+
+Non-`Copy` types drop in LIFO order. Conditional moves insert stack drop flags automatically, and individual struct fields can be moved out and re-initialized before the struct drops.
+
+```noor
+struct Guard {
+    id: Int,
+}
+
+impl Guard {
+    fun drop(mut self) {
+        println(-self.id);
+    }
+}
+
+fun take(move g: Guard) {
+    println(g.id);
+}
+
+fun main() {
+    let a = Guard { id: 10 };
+    if true {
+        take(move a); // drops inside `take`
+    } // drop flag skips `a` here
+    let b = Guard { id: 20 };
+    println(b.id);
+} // drops `b` (-20) cleanly
+```
+
+---
+
+### 4. Strings, Flat Maps, and Non-Escaping Callbacks
+
+- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, and scoped C-string conversion `with_cstr(|p| ...)`.
+- **`Map<K, V>`:** Flat Robin Hood hash map with 1-byte distance metadata (`dists[]`) and single-probe `with` / `with_mut` / `upsert` callbacks.
+- **Scoped Callbacks (`|x| { ... }`):** Non-escaping closures capture outer variables without `'a` lifetimes and power `with_pair_mut` on slices.
+
+```noor
+fun main() {
+    let mut counts: Map<String, Int> = Map.new();
+    for w in ["apple", "banana", "apple"] {
+        counts.upsert(w.clone(), 1, |mut c| { c += 1; });
+    }
+    counts.with("apple", |c| { println(c); }); // 2
+
+    let mut items = ["first", "mid", "last"];
+    items.with_pair_mut(0, 2, |mut a, mut b| {
+        let tmp = a.clone();
+        a = b.clone();
+        b = move tmp;
+    });
+    println(items[0]); // last
+}
+```
+
+---
+
+### 5. Bump `Arena` + `Span` (`O(1)` Parser & Scratch Memory)
+
+`with Arena.new() |scratch| { ... }` restricts stored values to `TrivialDrop` types and blocks `ArenaRef<T>` from escaping—freeing entire slabs in $O(1)$ at block exit.
+
+```noor
+struct TokenSpan {
+    kind: Int,
+    span: Span,
+}
+
+fun main() {
+    let raw = "let answer = 42;";
+    with Arena.new() |scratch| {
+        let mut toks = List<ArenaRef<TokenSpan>>.new();
+        let word = scratch.alloc_str(raw.slice(Span.new(4, 6)));
+        toks.push(scratch.alloc(TokenSpan { kind: 1, span: word }));
+
+        let t = scratch.get(toks[0]);
+        println(raw.byte_at(4));          // 97 ('a')
+        println(scratch.slice(t.span));   // answer
+    }
+}
+```
+
+---
+
+### 6. RAII File I/O, CLI Args, Modules, and C FFI (`extern` / `unsafe`)
+
+- **`File` & OS I/O:** `File.open`, `read_line`, `read_all`, `write_str`, `flush`, `close`, plus `read_file`, `write_file`, `read_line()` (`stdin`), and `args()`. `File` is `!Copy`, `!TrivialDrop` (rejected in `Arena`), and closes via `fclose` automatically on `drop` or `?` early return.
+- **C FFI:** `extern fun` declarations accept `Int`, `CInt`, `CUsize`, `Float`, `Bool`, `Ptr`, and `CStr`, and can only be invoked inside `unsafe { ... }` (link libraries with `--link <lib>`).
+- **Multi-file modules:** `import "module.noor";` resolves relative paths with cycle detection.
+
+```noor
+extern fun strlen(s: CStr) CUsize;
+
+fun read_first_line(in path: String) Result<String, String> {
+    write_file(path, "hello-from-noor\n")?;
+    let mut f = File.open(path, "r")?;
+    match f.read_line() {
+        Some(line) => return Ok(line), // `f` closes here via drop
+        None => return Ok("empty"),
+    }
+}
+
+fun main() {
+    let argv = args();
+    println(argv.len());
+
+    unsafe {
+        "noor-ffi".with_cstr(|p| {
+            println(strlen(p)); // 8
+        });
+    }
+
+    match read_first_line("/tmp/noor_readme_demo.txt") {
+        Ok(line) => println(line),
+        Err(e) => println(e),
+    }
+}
+```
+
+---
+
+### 7. Concurrency (`spawn_thread`, `Mutex`, `RwLock`, `Channel`) & `Shared`/`Weak`
+
+- **Single-owned values** move across threads in $O(1)$ (`Send`-checked; raw `Ptr` is `!Send`).
+- **Shared state** uses atomic `Shared<T>` / `Shared<Mutex<T>>` / `Shared<RwLock<T>>`, `Weak<T>`, and compile-time **Tarjan SCC cycle warnings**.
+- **`Channel<T>`** uses a cache-line-separated lock-free Vyukov MPMC ring.
+
+```noor
+fun main() {
+    let hits = Shared.new(Mutex.new(0));
+    let h = hits.clone();
+    let jobs = Channel<String>.bounded(4);
+    let tx = jobs.sender();
+    let rx = jobs.receiver();
+
+    let t = spawn_thread(|| {
+        h.with(|m| { m.lock(|mut n| { n += 1; }); });
+        tx.send("zero-copy-owned-message".clone());
+    });
+
+    match rx.recv() {
+        Some(msg) => println(msg),
+        None => {},
+    }
+    t.join();
+    hits.with(|m| { println(m.get()); }); // 1
+}
+```
+
+Browse all runnable examples in [`examples/`](./examples) (including [`examples/ffi_and_io.noor`](./examples/ffi_and_io.noor)).
+
+---
+
+## Performance Benchmarks
+
+Noor is benchmarked against equivalent C++ (`clang++ -O3`), Rust (`rustc -O`), and Go (`1.26`) implementations across `Pool<T>` graph traversals, flat `Map<K, V>`, bump `Arena`s, bounded lock-free `Channel<T>` pipelines, and allocators (`system`, `jemalloc`, `tcmalloc`, `mimalloc`).
+
+See [`benches/RESULTS.md`](./benches/RESULTS.md) for all measurements and analysis, or run locally:
+
+```bash
+./benches/run.sh
+```
+
+---
+
+## Quick Start & CLI
+
+### Prerequisites
+
+- **Rust** (`cargo`)
+- **C compiler:** `tcc`, `clang`, or `gcc` (with `-lpthread` for concurrent programs)
+- **Optional allocators:** `jemalloc`, `tcmalloc_minimal`, or `mimalloc` (supports `MI_OVERRIDE=OFF` via `mi_malloc`/`mi_realloc`/`mi_free`)
+
+### Usage
+
+```bash
+# Dev run (prefers tcc for instant iteration)
+cargo run -- run examples/hello.noor
+
+# Release build & run (-O3 via clang/gcc)
+cargo run --release -- run --release examples/pool_graph.noor
+
+# Link C libraries, select allocator, and forward CLI args
+cargo run --release -- run --release --allocator jemalloc --link m examples/ffi_and_io.noor -- arg1 arg2
+```
+
+```text
+noor run   [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor> [-- <args>...]
+noor build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor>
+noor [--tokens | --ast] <file.noor>
+```
+
+---
+
+## Compiler Layout & Tests
+
+```text
+noor/
+├── src/
+│   ├── lexer.rs        # Tokenizer & locations
+│   ├── ast.rs          # AST definitions
+│   ├── parser.rs       # Recursive-descent parser & generic disambiguation
+│   ├── lib.rs          # Recursive `import` resolver & library compilation APIs
+│   ├── typecheck.rs    # Monomorphization, place-aliasing, unsafe/Send & Tarjan SCC checks
+│   ├── ir.rs           # Ownership IR, partial moves, `?` cleanup, drop flags & LIFO drops
+│   ├── codegen.rs      # Minimal-header C codegen, verified restrict & runtime primitives
+│   └── main.rs         # CLI, allocator & linker driver
+├── tests/
+│   └── safety_suite.rs # Compile rejections, panics, ASan/UBSan, TSan & -O3 restrict tests
+├── examples/           # Runnable .noor examples
+└── benches/            # Cross-language benchmark suite (run.sh & RESULTS.md)
+```
+
+Run all compiler unit tests and ASan/UBSan/TSan safety checks:
+
+```bash
+cargo test
+```
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](./LICENSE).
