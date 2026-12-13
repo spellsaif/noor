@@ -13,13 +13,18 @@ pub struct StructId(pub usize);
 pub struct EnumId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ListId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
     Bool,
+    String,
     Void,
     Struct(StructId),
     Enum(EnumId),
+    List(ListId),
 }
 
 impl Type {
@@ -32,6 +37,15 @@ impl Type {
 pub enum TypeDecl {
     Struct(StructId),
     Enum(EnumId),
+    List(ListId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoListDef {
+    pub id: ListId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +84,7 @@ pub struct MonoVariantDef {
 pub struct TypedProgram {
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
+    pub lists: Vec<MonoListDef>,
     pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<TypedFunction>,
 }
@@ -112,6 +127,13 @@ pub enum TypedStmt {
     },
     While {
         cond: TypedExpr,
+        body: Vec<TypedStmt>,
+    },
+    For {
+        mutable: bool,
+        var_name: String,
+        elem_ty: Type,
+        iter: TypedExpr,
         body: Vec<TypedStmt>,
     },
     Match {
@@ -168,9 +190,44 @@ pub enum TypedExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
+    StringLit(String),
     Var {
         name: String,
         is_mut_param: bool,
+    },
+    ListNew {
+        list_id: ListId,
+    },
+    ListLit {
+        list_id: ListId,
+        items: Vec<TypedExpr>,
+    },
+    Index {
+        base: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    StringConcat {
+        left: Box<TypedExpr>,
+        right: Box<TypedExpr>,
+    },
+    StringLen {
+        expr: Box<TypedExpr>,
+    },
+    ListLen {
+        expr: Box<TypedExpr>,
+    },
+    ListPush {
+        list: Box<TypedExpr>,
+        item: Box<TypedExpr>,
+    },
+    ListPop {
+        list: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
+    ListSwap {
+        list: Box<TypedExpr>,
+        i: Box<TypedExpr>,
+        j: Box<TypedExpr>,
     },
     FieldAccess {
         base: Box<TypedExpr>,
@@ -226,9 +283,15 @@ struct VarInfo {
 }
 
 #[derive(Clone, PartialEq, Eq)]
+enum PlaceSegment {
+    Field(String),
+    Index,
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct PlacePath {
     root: String,
-    fields: Vec<String>,
+    segments: Vec<PlaceSegment>,
 }
 
 struct PlaceArg {
@@ -402,9 +465,11 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         impl_entries: &impl_entries,
         mono_structs: Vec::new(),
         mono_enums: Vec::new(),
+        mono_lists: Vec::new(),
         mono_functions: Vec::new(),
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
+        list_cache: HashMap::new(),
         func_cache: HashMap::new(),
         method_cache: HashMap::new(),
         depth: 0,
@@ -484,12 +549,14 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                 });
                 mono.mono_enums[eid.0].needs_drop = has_custom || variant_drop;
             }
+            TypeDecl::List(_) => {}
         }
     }
 
     Ok(TypedProgram {
         structs: mono.mono_structs,
         enums: mono.mono_enums,
+        lists: mono.mono_lists,
         decl_order,
         functions: mono.mono_functions,
     })
@@ -497,6 +564,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
 
 fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -> bool {
     match ty {
+        Type::String | Type::List(_) => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,
         Type::Enum(eid) => enums[eid.0].needs_drop,
         _ => false,
@@ -568,7 +636,7 @@ fn builtin_enums() -> Vec<EnumDef> {
 }
 
 fn is_reserved_type(name: &str) -> bool {
-    matches!(name, "Int" | "Float" | "Bool" | "Void")
+    matches!(name, "Int" | "Float" | "Bool" | "String" | "List" | "Void")
 }
 
 fn validate_generic_params(params: &[GenericParam]) -> Result<(), String> {
@@ -608,10 +676,12 @@ struct MonoCtx<'a> {
 
     mono_structs: Vec<MonoStructDef>,
     mono_enums: Vec<MonoEnumDef>,
+    mono_lists: Vec<MonoListDef>,
     mono_functions: Vec<TypedFunction>,
 
     struct_cache: HashMap<(String, Vec<Type>), StructId>,
     enum_cache: HashMap<(String, Vec<Type>), EnumId>,
+    list_cache: HashMap<Type, ListId>,
     func_cache: HashMap<(String, Vec<Type>), FuncSig>,
     method_cache: HashMap<(TargetTypeKey, String, Vec<Type>), FuncSig>,
     depth: usize,
@@ -623,9 +693,11 @@ impl<'a> MonoCtx<'a> {
             Type::Int => "Int".to_string(),
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
+            Type::String => "String".to_string(),
             Type::Void => "Void".to_string(),
             Type::Struct(id) => self.mono_structs[id.0].display_name.clone(),
             Type::Enum(id) => self.mono_enums[id.0].display_name.clone(),
+            Type::List(id) => self.mono_lists[id.0].display_name.clone(),
         }
     }
 
@@ -639,9 +711,11 @@ impl<'a> MonoCtx<'a> {
                     Type::Int => "Int".to_string(),
                     Type::Float => "Float".to_string(),
                     Type::Bool => "Bool".to_string(),
+                    Type::String => "String".to_string(),
                     Type::Void => "Void".to_string(),
                     Type::Struct(id) => self.mono_structs[id.0].c_name.clone(),
                     Type::Enum(id) => self.mono_enums[id.0].c_name.clone(),
+                    Type::List(id) => self.mono_lists[id.0].c_name.clone(),
                 })
                 .collect::<Vec<_>>()
                 .join("_");
@@ -695,6 +769,23 @@ impl<'a> MonoCtx<'a> {
                     return Err(err(ty_ref.span, "'Bool' does not take type arguments"));
                 }
                 Ok(Type::Bool)
+            }
+            "String" => {
+                if !ty_ref.args.is_empty() {
+                    return Err(err(ty_ref.span, "'String' does not take type arguments"));
+                }
+                Ok(Type::String)
+            }
+            "List" => {
+                if ty_ref.args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'List' expects 1 type argument, found {}", ty_ref.args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&ty_ref.args[0], type_env)?;
+                let lid = self.instantiate_list(elem_ty);
+                Ok(Type::List(lid))
             }
             "Void" => Err(err(
                 ty_ref.span,
@@ -785,6 +876,23 @@ impl<'a> MonoCtx<'a> {
 
         self.mono_structs[id.0].fields = fields;
         Ok(id)
+    }
+
+    fn instantiate_list(&mut self, elem_ty: Type) -> ListId {
+        if let Some(&id) = self.list_cache.get(&elem_ty) {
+            return id;
+        }
+        let id = ListId(self.mono_lists.len());
+        let c_name = format!("List{}", self.mangle_suffix(&[elem_ty]));
+        let display_name = self.display_with_args("List", &[elem_ty]);
+        self.mono_lists.push(MonoListDef {
+            id,
+            c_name,
+            display_name,
+            elem_ty,
+        });
+        self.list_cache.insert(elem_ty, id);
+        id
     }
 
     fn instantiate_enum(
@@ -1158,6 +1266,7 @@ impl<'a> MonoCtx<'a> {
         enum Node {
             Struct(usize),
             Enum(usize),
+            List(usize),
         }
 
         fn dfs(
@@ -1171,8 +1280,9 @@ impl<'a> MonoCtx<'a> {
                 Visit::Done => return Ok(()),
                 Visit::Visiting => {
                     let name = match node {
-                        Node::Struct(i) => &structs[i].display_name,
-                        Node::Enum(i) => &enums[i].display_name,
+                        Node::Struct(i) => structs[i].display_name.as_str(),
+                        Node::Enum(i) => enums[i].display_name.as_str(),
+                        Node::List(_) => "List",
                     };
                     return Err(format!(
                         "recursive type definition '{name}' has infinite size by value"
@@ -1188,6 +1298,7 @@ impl<'a> MonoCtx<'a> {
                         match f.ty {
                             Type::Struct(sid) => dfs(Node::Struct(sid.0), structs, enums, state, order)?,
                             Type::Enum(eid) => dfs(Node::Enum(eid.0), structs, enums, state, order)?,
+                            Type::List(lid) => dfs(Node::List(lid.0), structs, enums, state, order)?,
                             _ => {}
                         }
                     }
@@ -1204,6 +1315,9 @@ impl<'a> MonoCtx<'a> {
                                 Type::Enum(eid) => {
                                     dfs(Node::Enum(eid.0), structs, enums, state, order)?
                                 }
+                                Type::List(lid) => {
+                                    dfs(Node::List(lid.0), structs, enums, state, order)?
+                                }
                                 _ => {}
                             }
                         }
@@ -1211,12 +1325,28 @@ impl<'a> MonoCtx<'a> {
                     state.insert(node, Visit::Done);
                     order.push(TypeDecl::Enum(EnumId(i)));
                 }
+                Node::List(i) => {
+                    // List<T> holds a heap pointer `T*`, so it has no value-size cycle with `T`.
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::List(ListId(i)));
+                }
             }
             Ok(())
         }
 
         let mut state = HashMap::new();
-        let mut order = Vec::with_capacity(self.mono_structs.len() + self.mono_enums.len());
+        let mut order = Vec::with_capacity(
+            self.mono_structs.len() + self.mono_enums.len() + self.mono_lists.len(),
+        );
+        for i in 0..self.mono_lists.len() {
+            dfs(
+                Node::List(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
         for i in 0..self.mono_structs.len() {
             dfs(
                 Node::Struct(i),
@@ -1266,7 +1396,17 @@ impl<'a> MonoCtx<'a> {
         }
 
         match (pattern.name.as_str(), concrete) {
-            ("Int", Type::Int) | ("Float", Type::Float) | ("Bool", Type::Bool) => Ok(()),
+            ("Int", Type::Int)
+            | ("Float", Type::Float)
+            | ("Bool", Type::Bool)
+            | ("String", Type::String) => Ok(()),
+            ("List", Type::List(lid)) => {
+                if pattern.args.len() == 1 {
+                    let elem_ty = self.mono_lists[lid.0].elem_ty;
+                    self.unify_type_ref(&pattern.args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
             (name, Type::Struct(sid)) if self.struct_defs.contains_key(name) => {
                 let (raw_name, conc_args) = self
                     .struct_cache
@@ -1614,6 +1754,68 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ))
             }
 
+            Stmt::For {
+                mutable,
+                var_name,
+                iter,
+                body,
+                span,
+            } => {
+                let typed_iter = self.check_expr(iter, None)?;
+                let Type::List(lid) = typed_iter.ty else {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "`for` loop requires List<T>, found {}",
+                            self.mono.format_type(typed_iter.ty)
+                        ),
+                    ));
+                };
+                if *mutable {
+                    let place = extract_place(iter).ok_or_else(|| {
+                        err(*span, "`for mut` requires a mutable List place expression")
+                    })?;
+                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
+                        err(*span, &format!("undefined variable '{}'", place.root))
+                    })?;
+                    if !root_info.mutable {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "cannot iterate `for mut` over immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                }
+                let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
+
+                self.scopes.push(HashMap::new());
+                self.insert_var(
+                    var_name.clone(),
+                    VarInfo {
+                        ty: elem_ty,
+                        mutable: *mutable,
+                        is_mut_param: *mutable,
+                    },
+                );
+                self.loop_depth += 1;
+                let (typed_body, _) = self.check_block(body, false)?;
+                self.loop_depth -= 1;
+                self.scopes.pop();
+
+                Ok((
+                    TypedStmt::For {
+                        mutable: *mutable,
+                        var_name: var_name.clone(),
+                        elem_ty,
+                        iter: typed_iter,
+                        body: typed_body,
+                    },
+                    false,
+                ))
+            }
+
             Stmt::Match { expr, arms, span } => self.check_match(expr, arms, *span),
 
             Stmt::Break { span } => {
@@ -1945,6 +2147,98 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 kind: TypedExprKind::Bool(*b),
                 ty: Type::Bool,
             }),
+            ExprKind::String(s) => Ok(TypedExpr {
+                kind: TypedExprKind::StringLit(s.clone()),
+                ty: Type::String,
+            }),
+            ExprKind::ListLit { items } => {
+                let expected_elem = match expected {
+                    Some(Type::List(lid)) => Some(self.mono.mono_lists[lid.0].elem_ty),
+                    _ => None,
+                };
+                if items.is_empty() {
+                    let elem_ty = expected_elem.ok_or_else(|| {
+                        err(
+                            expr.span,
+                            "cannot infer element type of empty list `[]`; annotate type `List<T>` or use `List<T>.new()`",
+                        )
+                    })?;
+                    let lid = self.mono.instantiate_list(elem_ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListLit {
+                            list_id: lid,
+                            items: Vec::new(),
+                        },
+                        ty: Type::List(lid),
+                    });
+                }
+                let first = self.check_expr(&items[0], expected_elem)?;
+                let elem_ty = expected_elem.unwrap_or(first.ty);
+                if first.ty != elem_ty {
+                    return Err(err(
+                        items[0].span,
+                        &format!(
+                            "list element expected {}, found {}",
+                            self.mono.format_type(elem_ty),
+                            self.mono.format_type(first.ty)
+                        ),
+                    ));
+                }
+                let mut typed_items = Vec::with_capacity(items.len());
+                typed_items.push(first);
+                for item in &items[1..] {
+                    let ti = self.check_expr(item, Some(elem_ty))?;
+                    if ti.ty != elem_ty {
+                        return Err(err(
+                            item.span,
+                            &format!(
+                                "list element expected {}, found {}",
+                                self.mono.format_type(elem_ty),
+                                self.mono.format_type(ti.ty)
+                            ),
+                        ));
+                    }
+                    typed_items.push(ti);
+                }
+                let lid = self.mono.instantiate_list(elem_ty);
+                Ok(TypedExpr {
+                    kind: TypedExprKind::ListLit {
+                        list_id: lid,
+                        items: typed_items,
+                    },
+                    ty: Type::List(lid),
+                })
+            }
+            ExprKind::Index { base, index } => {
+                let typed_base = self.check_expr(base, None)?;
+                let Type::List(lid) = typed_base.ty else {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "cannot index non-List type {}",
+                            self.mono.format_type(typed_base.ty)
+                        ),
+                    ));
+                };
+                let typed_idx = self.check_expr(index, Some(Type::Int))?;
+                if typed_idx.ty != Type::Int {
+                    return Err(err(
+                        index.span,
+                        &format!(
+                            "list index must be Int, found {}",
+                            self.mono.format_type(typed_idx.ty)
+                        ),
+                    ));
+                }
+                let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Index {
+                        base: Box::new(typed_base),
+                        index: Box::new(typed_idx),
+                    },
+                    ty: elem_ty,
+                })
+            }
             ExprKind::Var(name) => {
                 if let Some(info) = self.lookup_var(name) {
                     return Ok(TypedExpr {
@@ -2110,6 +2404,16 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     ));
                 }
 
+                if *op == BinaryOp::Add && tl.ty == Type::String {
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringConcat {
+                            left: Box::new(tl),
+                            right: Box::new(tr),
+                        },
+                        ty: Type::String,
+                    });
+                }
+
                 let result_ty = match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                         if !matches!(tl.ty, Type::Int | Type::Float) {
@@ -2145,7 +2449,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Type::Bool
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {
-                        if !matches!(tl.ty, Type::Int | Type::Float | Type::Bool) {
+                        if !matches!(tl.ty, Type::Int | Type::Float | Type::Bool | Type::String) {
                             return Err(err(
                                 expr.span,
                                 &format!(
@@ -2495,11 +2799,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ));
             }
             let typed_arg = self.check_expr(&args[0].expr, None)?;
-            if !matches!(typed_arg.ty, Type::Int | Type::Float | Type::Bool) {
+            if !matches!(
+                typed_arg.ty,
+                Type::Int | Type::Float | Type::Bool | Type::String
+            ) {
                 return Err(err(
                     args[0].span,
                     &format!(
-                        "`println` supports Int, Float, or Bool, found {}",
+                        "`println` supports Int, Float, Bool, or String, found {}",
                         self.mono.format_type(typed_arg.ty)
                     ),
                 ));
@@ -2630,9 +2937,42 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         expected: Option<Type>,
         span: Span,
     ) -> Result<TypedExpr, String> {
-        // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`).
+        // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`, `List<T>.new`).
         if let ExprKind::Var(name) = &receiver.kind {
             if self.lookup_var(name).is_none() {
+                if name == "List" {
+                    if method != "new" || !method_type_args.is_empty() || !args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`List` only supports `List<T>.new()` as an associated constructor",
+                        ));
+                    }
+                    let elem_ty = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "'List' expects 1 type argument, found {}",
+                                    receiver_type_args.len()
+                                ),
+                            ));
+                        }
+                        self.mono.resolve_type_ref(&receiver_type_args[0], self.type_env)?
+                    } else if let Some(Type::List(lid)) = expected {
+                        self.mono.mono_lists[lid.0].elem_ty
+                    } else {
+                        return Err(err(
+                            span,
+                            "cannot infer element type for `List.new()`; use `List<T>.new()`",
+                        ));
+                    };
+                    let lid = self.mono.instantiate_list(elem_ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListNew { list_id: lid },
+                        ty: Type::List(lid),
+                    });
+                }
+
                 if self.mono.enum_defs.contains_key(name) {
                     let is_variant = self.mono.enum_defs[name]
                         .variants
@@ -2708,6 +3048,190 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         let typed_receiver = self.check_expr(receiver, None)?;
         let target_ty = typed_receiver.ty;
         let target_name = self.mono.format_type(target_ty);
+
+        // Built-in `String` methods.
+        if target_ty == Type::String && method_type_args.is_empty() {
+            match method {
+                "len" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`String.len` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringLen {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`String.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type 'String' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `List<T>` methods.
+        if let Type::List(lid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(
+                    span,
+                    &format!("`List.{method}` does not take generic type arguments"),
+                ));
+            }
+            let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
+            match method {
+                "len" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`List.len` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListLen {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`List.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "push" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`List.push` requires a mutable List binding")
+                    })?;
+                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
+                        err(receiver.span, &format!("undefined variable '{}'", place.root))
+                    })?;
+                    if !root_info.mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `List.push` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    let self_place = PlaceArg {
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.push"),
+                        &[(ParamMode::Move, "item".to_string(), elem_ty)],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let item = typed_args.pop().unwrap().expr;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListPush {
+                            list: Box::new(typed_receiver),
+                            item: Box::new(item),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "pop" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`List.pop` expects 0 arguments"));
+                    }
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`List.pop` requires a mutable List binding")
+                    })?;
+                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
+                        err(receiver.span, &format!("undefined variable '{}'", place.root))
+                    })?;
+                    if !root_info.mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `List.pop` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListPop {
+                            list: Box::new(typed_receiver),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "swap" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`List.swap` requires a mutable List binding")
+                    })?;
+                    let root_info = self.lookup_var(&place.root).ok_or_else(|| {
+                        err(receiver.span, &format!("undefined variable '{}'", place.root))
+                    })?;
+                    if !root_info.mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `List.swap` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    let self_place = PlaceArg {
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.swap"),
+                        &[
+                            (ParamMode::In, "i".to_string(), Type::Int),
+                            (ParamMode::In, "j".to_string(), Type::Int),
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let j = typed_args.pop().unwrap().expr;
+                    let i = typed_args.pop().unwrap().expr;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListSwap {
+                            list: Box::new(typed_receiver),
+                            i: Box::new(i),
+                            j: Box::new(j),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
 
         let mut resolved_m_args = Vec::with_capacity(method_type_args.len());
         for ta in method_type_args {
@@ -3132,16 +3656,21 @@ fn pattern_is_irrefutable(pat: &TypedPattern) -> bool {
     matches!(pat, TypedPattern::Wildcard | TypedPattern::Binding { .. })
 }
 
-/// Extracts a field-sensitive place path (`root.field_a.field_b`) from an expression.
+/// Extracts a field- and index-sensitive place path (`root.field_a[i].field_b`) from an expression.
 fn extract_place(expr: &Expr) -> Option<PlacePath> {
     match &expr.kind {
         ExprKind::Var(name) => Some(PlacePath {
             root: name.clone(),
-            fields: Vec::new(),
+            segments: Vec::new(),
         }),
         ExprKind::FieldAccess { base, field } => {
             let mut parent = extract_place(base)?;
-            parent.fields.push(field.clone());
+            parent.segments.push(PlaceSegment::Field(field.clone()));
+            Some(parent)
+        }
+        ExprKind::Index { base, .. } => {
+            let mut parent = extract_place(base)?;
+            parent.segments.push(PlaceSegment::Index);
             Some(parent)
         }
         _ => None,
@@ -3150,8 +3679,20 @@ fn extract_place(expr: &Expr) -> Option<PlacePath> {
 
 fn format_place_or_expr(expr: &Expr) -> String {
     match extract_place(expr) {
-        Some(p) if p.fields.is_empty() => p.root,
-        Some(p) => format!("{}.{}", p.root, p.fields.join(".")),
+        Some(p) if p.segments.is_empty() => p.root,
+        Some(p) => {
+            let mut out = p.root;
+            for seg in p.segments {
+                match seg {
+                    PlaceSegment::Field(f) => {
+                        out.push('.');
+                        out.push_str(&f);
+                    }
+                    PlaceSegment::Index => out.push_str("[_]"),
+                }
+            }
+            out
+        }
         None => "<expr>".to_string(),
     }
 }
@@ -3160,8 +3701,19 @@ fn places_overlap(a: &PlacePath, b: &PlacePath) -> bool {
     if a.root != b.root {
         return false;
     }
-    let min_len = a.fields.len().min(b.fields.len());
-    a.fields[..min_len] == b.fields[..min_len]
+    let min_len = a.segments.len().min(b.segments.len());
+    for (sa, sb) in a.segments[..min_len].iter().zip(b.segments[..min_len].iter()) {
+        match (sa, sb) {
+            (PlaceSegment::Field(fa), PlaceSegment::Field(fb)) => {
+                if fa != fb {
+                    return false;
+                }
+            }
+            // Indexed collection elements on the same prefix are treated as potentially aliased.
+            _ => {}
+        }
+    }
+    true
 }
 
 fn check_place_aliasing(args: &[PlaceArg]) -> Result<(), String> {
@@ -3328,9 +3880,9 @@ mod tests {
     #[test]
     fn rejects_recursive_value_enum() {
         let src = r#"
-            enum List { Cons(Int, List), Nil, }
+            enum IntList { Cons(Int, IntList), Nil, }
             fun main() {
-                let x = List.Nil;
+                let x = IntList.Nil;
             }
         "#;
         let err = check_src(src).unwrap_err();
@@ -3344,5 +3896,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("not all control paths return a value"));
+    }
+
+    #[test]
+    fn rejects_same_root_indexed_mut_aliasing_but_allows_disjoint_list_fields() {
+        let bad = r#"
+            fun swap_ints(mut a: Int, mut b: Int) {}
+            fun main() {
+                let mut data = [1, 2, 3];
+                swap_ints(mut data[0], mut data[1]);
+            }
+        "#;
+        let err = check_src(bad).unwrap_err();
+        assert!(err.contains("aliasing violation"));
+
+        let ok = r#"
+            struct Holder { a: List<Int>, b: List<Int>, }
+            fun swap_ints(mut a: Int, mut b: Int) {}
+            fun main() {
+                let mut h = Holder { a: [1, 2], b: [3, 4] };
+                swap_ints(mut h.a[0], mut h.b[0]);
+            }
+        "#;
+        assert!(check_src(ok).is_ok());
     }
 }
