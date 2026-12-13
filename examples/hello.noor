@@ -1,1 +1,5 @@
-7
+fun main() {
+    println(7);
+    println(true);
+    println(3.14);
+}

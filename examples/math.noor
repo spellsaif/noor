@@ -1,3 +1,25 @@
-// calculate final score
-let score = 10 + 2 * 3
-score == 16
+// Calculate final score and iterate with `mut` and `while`
+fun sum(in x: Int, mut y: Int) Int {
+    y += x;
+    return y;
+}
+
+fun fib(n: Int) Int {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fun main() {
+    let mut score = 10 + 2 * 3;
+    let total = sum(4, mut score);
+    println(total);
+    println(score == 20);
+
+    let mut i = 0;
+    while i < 7 {
+        println(fib(i));
+        i += 1;
+    }
+}
