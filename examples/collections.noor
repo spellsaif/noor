@@ -1,0 +1,38 @@
+fun main() {
+    // 1. 24-byte SSO Strings: inline (<= 23 bytes) and heap (> 23 bytes)
+    let short_str = "noor sso";
+    let long_str = "this string is definitely longer than twenty-three bytes!";
+    let joined = short_str + " + " + long_str;
+    println(short_str);
+    println(short_str.len());
+    println(joined);
+    println(joined.len());
+    println(short_str == "noor sso");
+
+    // 2. Monomorphized List<Int> + `for mut` counted-loop lowering
+    let mut nums = [10, 20, 30];
+    nums.push(40);
+    nums.swap(0, 3);
+    for mut n in nums {
+        n += 1;
+    }
+    for n in nums {
+        println(n);
+    }
+
+    // 3. Owned List<String> with `move`, `.pop()`, and `.clone()`
+    let mut words = List<String>.new();
+    let w1 = "alpha";
+    let w2 = "a heap allocated string that exceeds twenty-three bytes";
+    words.push(move w1);
+    words.push(w2.clone());
+    words[1] = "replaced";
+    println(w2);
+    println(words.len());
+
+    match words.pop() {
+        Some(top) => println(top),
+        None => println("empty"),
+    }
+    println(words[0]);
+}
