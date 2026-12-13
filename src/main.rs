@@ -1,5 +1,6 @@
 mod ast;
 mod codegen;
+mod ir;
 mod lexer;
 mod parser;
 mod typecheck;
@@ -113,8 +114,11 @@ fn run_cli() -> Result<u8, String> {
     // Stage 3: Type Checker (AST -> TypedProgram)
     let typed = typecheck::check(&program)?;
 
-    // Stage 4: Codegen (TypedProgram -> minimal C)
-    let c_code = codegen::emit_program(&typed);
+    // Stage 4: Lowered Ownership IR & Drop Insertion
+    let ir = ir::lower_and_check(&typed)?;
+
+    // Stage 5: Codegen (IrProgram -> minimal C)
+    let c_code = codegen::emit_program(&ir);
 
     fs::create_dir_all("build")
         .map_err(|e| format!("Could not create 'build' directory: {e}"))?;
