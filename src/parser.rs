@@ -1,7 +1,7 @@
 use crate::{
     ast::{
-        AssignOp, BinaryOp, Block, CallArg, Expr, ExprKind, Function, Param, ParamMode, Program,
-        Span, Stmt, TypeRef, UnaryOp,
+        AssignOp, BinaryOp, Block, CallArg, Expr, ExprKind, FieldDef, Function, ImplBlock, Param,
+        ParamMode, Program, Span, Stmt, StructDef, StructFieldInit, TypeRef, UnaryOp,
     },
     lexer::{Token, TokenKind},
 };
@@ -24,12 +24,6 @@ impl Parser {
     fn peek(&self) -> &Token {
         self.tokens
             .get(self.pos)
-            .unwrap_or_else(|| self.tokens.last().expect("token stream always ends with Eof"))
-    }
-
-    fn peek_next(&self) -> &Token {
-        self.tokens
-            .get(self.pos + 1)
             .unwrap_or_else(|| self.tokens.last().expect("token stream always ends with Eof"))
     }
 
@@ -82,11 +76,84 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, String> {
+        let mut structs = Vec::new();
+        let mut impls = Vec::new();
         let mut functions = Vec::new();
+
         while self.peek().kind != TokenKind::Eof {
-            functions.push(self.parse_function()?);
+            match self.peek().kind {
+                TokenKind::Struct => structs.push(self.parse_struct_def()?),
+                TokenKind::Impl => impls.push(self.parse_impl_block()?),
+                TokenKind::Fun => functions.push(self.parse_function()?),
+                ref other => {
+                    let tok = self.peek();
+                    return Err(format!(
+                        "line {}, col {}: expected top-level 'struct', 'impl', or 'fun', found {:?}",
+                        tok.line, tok.col, other
+                    ));
+                }
+            }
         }
-        Ok(Program { functions })
+
+        Ok(Program {
+            structs,
+            impls,
+            functions,
+        })
+    }
+
+    fn parse_struct_def(&mut self) -> Result<StructDef, String> {
+        let kw = self.expect(&TokenKind::Struct, "'struct'")?;
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        let (name, _) = self.expect_ident("struct name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+
+        let mut fields = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let field_span = self.span();
+            let (field_name, _) = self.expect_ident("field name")?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let ty = self.parse_type_ref()?;
+            fields.push(FieldDef {
+                name: field_name,
+                ty,
+                span: field_span,
+            });
+
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(StructDef { name, fields, span })
+    }
+
+    fn parse_impl_block(&mut self) -> Result<ImplBlock, String> {
+        let kw = self.expect(&TokenKind::Impl, "'impl'")?;
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        let (target, _) = self.expect_ident("struct name after 'impl'")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+
+        let mut methods = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            methods.push(self.parse_function()?);
+        }
+
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(ImplBlock {
+            target,
+            methods,
+            span,
+        })
     }
 
     fn parse_function(&mut self) -> Result<Function, String> {
@@ -144,13 +211,25 @@ impl Parser {
             _ => ParamMode::In,
         };
 
+        if self.peek().kind == TokenKind::SelfKw {
+            self.advance();
+            return Ok(Param {
+                mode,
+                name: "self".to_string(),
+                is_self: true,
+                ty: None,
+                span,
+            });
+        }
+
         let (name, _) = self.expect_ident("parameter name")?;
         self.expect(&TokenKind::Colon, "':'")?;
         let ty = self.parse_type_ref()?;
         Ok(Param {
             mode,
             name,
-            ty,
+            is_self: false,
+            ty: Some(ty),
             span,
         })
     }
@@ -188,18 +267,29 @@ impl Parser {
                 self.expect(&TokenKind::Semicolon, "';' after 'continue'")?;
                 Ok(Stmt::Continue { span })
             }
-            TokenKind::Ident(_) if self.peek_assign_op().is_some() => self.parse_assign_stmt(),
             _ => {
                 let span = self.span();
                 let expr = self.parse_expr()?;
-                self.expect(&TokenKind::Semicolon, "';'")?;
-                Ok(Stmt::Expr { expr, span })
+                if let Some(op) = self.current_assign_op() {
+                    self.advance();
+                    let value = self.parse_expr()?;
+                    self.expect(&TokenKind::Semicolon, "';'")?;
+                    Ok(Stmt::Assign {
+                        target: expr,
+                        op,
+                        value,
+                        span,
+                    })
+                } else {
+                    self.expect(&TokenKind::Semicolon, "';'")?;
+                    Ok(Stmt::Expr { expr, span })
+                }
             }
         }
     }
 
-    fn peek_assign_op(&self) -> Option<AssignOp> {
-        match self.peek_next().kind {
+    fn current_assign_op(&self) -> Option<AssignOp> {
+        match self.peek().kind {
             TokenKind::Equal => Some(AssignOp::Assign),
             TokenKind::PlusEqual => Some(AssignOp::AddAssign),
             TokenKind::MinusEqual => Some(AssignOp::SubAssign),
@@ -243,20 +333,6 @@ impl Parser {
         })
     }
 
-    fn parse_assign_stmt(&mut self) -> Result<Stmt, String> {
-        let op = self.peek_assign_op().expect("checked by caller");
-        let (name, span) = self.expect_ident("variable name")?;
-        self.advance(); // consume assignment operator
-        let value = self.parse_expr()?;
-        self.expect(&TokenKind::Semicolon, "';'")?;
-        Ok(Stmt::Assign {
-            name,
-            op,
-            value,
-            span,
-        })
-    }
-
     fn parse_return_stmt(&mut self) -> Result<Stmt, String> {
         let span = self.span();
         self.advance(); // consume `return`
@@ -272,7 +348,7 @@ impl Parser {
     fn parse_if_stmt(&mut self) -> Result<Stmt, String> {
         let span = self.span();
         self.advance(); // consume `if`
-        let cond = self.parse_expr()?;
+        let cond = self.parse_expr_with_struct(false)?;
         let then_block = self.parse_block()?;
 
         let else_block = if self.peek().kind == TokenKind::Else {
@@ -300,22 +376,26 @@ impl Parser {
     fn parse_while_stmt(&mut self) -> Result<Stmt, String> {
         let span = self.span();
         self.advance(); // consume `while`
-        let cond = self.parse_expr()?;
+        let cond = self.parse_expr_with_struct(false)?;
         let body = self.parse_block()?;
         Ok(Stmt::While { cond, body, span })
     }
 
     fn parse_expr(&mut self) -> Result<Expr, String> {
-        self.parse_or()
+        self.parse_expr_with_struct(true)
     }
 
-    fn parse_or(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_and()?;
+    fn parse_expr_with_struct(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        self.parse_or(allow_struct_lit)
+    }
+
+    fn parse_or(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_and(allow_struct_lit)?;
 
         while self.peek().kind == TokenKind::OrOr {
             let span = left.span;
             self.advance();
-            let right = self.parse_and()?;
+            let right = self.parse_and(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -329,13 +409,13 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_and(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_equality()?;
+    fn parse_and(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_equality(allow_struct_lit)?;
 
         while self.peek().kind == TokenKind::AndAnd {
             let span = left.span;
             self.advance();
-            let right = self.parse_equality()?;
+            let right = self.parse_equality(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -349,8 +429,8 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_equality(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_comparison()?;
+    fn parse_equality(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_comparison(allow_struct_lit)?;
 
         while matches!(self.peek().kind, TokenKind::EqualEqual | TokenKind::BangEqual) {
             let span = left.span;
@@ -359,7 +439,7 @@ impl Parser {
                 TokenKind::BangEqual => BinaryOp::Neq,
                 _ => unreachable!(),
             };
-            let right = self.parse_comparison()?;
+            let right = self.parse_comparison(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -373,8 +453,8 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_comparison(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_term()?;
+    fn parse_comparison(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_term(allow_struct_lit)?;
 
         while matches!(
             self.peek().kind,
@@ -388,7 +468,7 @@ impl Parser {
                 TokenKind::GreaterEqual => BinaryOp::Gte,
                 _ => unreachable!(),
             };
-            let right = self.parse_term()?;
+            let right = self.parse_term(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -402,8 +482,8 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_term(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_factor()?;
+    fn parse_term(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_factor(allow_struct_lit)?;
 
         while matches!(self.peek().kind, TokenKind::Plus | TokenKind::Minus) {
             let span = left.span;
@@ -412,7 +492,7 @@ impl Parser {
                 TokenKind::Minus => BinaryOp::Sub,
                 _ => unreachable!(),
             };
-            let right = self.parse_factor()?;
+            let right = self.parse_factor(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -426,8 +506,8 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_factor(&mut self) -> Result<Expr, String> {
-        let mut left = self.parse_unary()?;
+    fn parse_factor(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_unary(allow_struct_lit)?;
 
         while matches!(
             self.peek().kind,
@@ -440,7 +520,7 @@ impl Parser {
                 TokenKind::Percent => BinaryOp::Mod,
                 _ => unreachable!(),
             };
-            let right = self.parse_unary()?;
+            let right = self.parse_unary(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -454,7 +534,7 @@ impl Parser {
         Ok(left)
     }
 
-    fn parse_unary(&mut self) -> Result<Expr, String> {
+    fn parse_unary(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
         if matches!(self.peek().kind, TokenKind::Minus | TokenKind::Bang) {
             let span = self.span();
             let op = match self.advance().kind {
@@ -462,7 +542,7 @@ impl Parser {
                 TokenKind::Bang => UnaryOp::Not,
                 _ => unreachable!(),
             };
-            let expr = self.parse_unary()?;
+            let expr = self.parse_unary(allow_struct_lit)?;
             return Ok(Expr {
                 kind: ExprKind::Unary {
                     op,
@@ -472,10 +552,41 @@ impl Parser {
             });
         }
 
-        self.parse_primary()
+        self.parse_postfix(allow_struct_lit)
     }
 
-    fn parse_primary(&mut self) -> Result<Expr, String> {
+    fn parse_postfix(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut expr = self.parse_primary(allow_struct_lit)?;
+
+        while self.peek().kind == TokenKind::Dot {
+            let span = expr.span;
+            self.advance(); // consume '.'
+            let (member, _) = self.expect_ident("field or method name after '.'")?;
+            if self.peek().kind == TokenKind::LParen {
+                let args = self.parse_call_args()?;
+                expr = Expr {
+                    kind: ExprKind::MethodCall {
+                        receiver: Box::new(expr),
+                        method: member,
+                        args,
+                    },
+                    span,
+                };
+            } else {
+                expr = Expr {
+                    kind: ExprKind::FieldAccess {
+                        base: Box::new(expr),
+                        field: member,
+                    },
+                    span,
+                };
+            }
+        }
+
+        Ok(expr)
+    }
+
+    fn parse_primary(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
         let tok = self.peek().clone();
         let span = Span {
             line: tok.line,
@@ -510,10 +621,23 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::SelfKw => {
+                self.advance();
+                Ok(Expr {
+                    kind: ExprKind::Var("self".to_string()),
+                    span,
+                })
+            }
             TokenKind::Ident(name) => {
                 self.advance();
                 if self.peek().kind == TokenKind::LParen {
-                    self.parse_call(name, span)
+                    let args = self.parse_call_args()?;
+                    Ok(Expr {
+                        kind: ExprKind::Call { callee: name, args },
+                        span,
+                    })
+                } else if allow_struct_lit && self.peek().kind == TokenKind::LBrace {
+                    self.parse_struct_lit(name, span)
                 } else {
                     Ok(Expr {
                         kind: ExprKind::Var(name),
@@ -523,7 +647,7 @@ impl Parser {
             }
             TokenKind::LParen => {
                 self.advance();
-                let inner = self.parse_expr()?;
+                let inner = self.parse_expr_with_struct(true)?;
                 self.expect(&TokenKind::RParen, "')'")?;
                 Ok(inner)
             }
@@ -534,7 +658,7 @@ impl Parser {
         }
     }
 
-    fn parse_call(&mut self, callee: String, span: Span) -> Result<Expr, String> {
+    fn parse_call_args(&mut self) -> Result<Vec<CallArg>, String> {
         self.expect(&TokenKind::LParen, "'('")?;
         let mut args = Vec::new();
         if self.peek().kind != TokenKind::RParen {
@@ -564,8 +688,31 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen, "')'")?;
+        Ok(args)
+    }
+
+    fn parse_struct_lit(&mut self, name: String, span: Span) -> Result<Expr, String> {
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let field_span = self.span();
+            let (field_name, _) = self.expect_ident("field name")?;
+            self.expect(&TokenKind::Colon, "':'")?;
+            let value = self.parse_expr()?;
+            fields.push(StructFieldInit {
+                name: field_name,
+                value,
+                span: field_span,
+            });
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(Expr {
-            kind: ExprKind::Call { callee, args },
+            kind: ExprKind::StructLit { name, fields },
             span,
         })
     }
@@ -594,6 +741,40 @@ mod tests {
         assert_eq!(f.params[1].mode, ParamMode::Mut);
         assert_eq!(f.return_type.as_ref().unwrap().name, "Int");
         assert_eq!(f.body.statements.len(), 2);
+    }
+
+    #[test]
+    fn parses_structs_impls_and_field_assignments() {
+        let program = parse_str(
+            r#"
+            struct Point {
+                x: Int,
+                y: Int,
+            }
+
+            impl Point {
+                fun origin() Point {
+                    return Point { x: 0, y: 0, };
+                }
+
+                fun shift(mut self, dx: Int) {
+                    self.x += dx;
+                }
+            }
+
+            fun main() {
+                let mut p = Point.origin();
+                if p.x == 0 {
+                    p.shift(5);
+                }
+            }
+            "#,
+        );
+        assert_eq!(program.structs.len(), 1);
+        assert_eq!(program.structs[0].fields.len(), 2);
+        assert_eq!(program.impls.len(), 1);
+        assert_eq!(program.impls[0].methods.len(), 2);
+        assert!(program.impls[0].methods[1].params[0].is_self);
     }
 
     #[test]
