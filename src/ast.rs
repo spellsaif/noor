@@ -124,6 +124,13 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    For {
+        mutable: bool,
+        var_name: String,
+        iter: Expr,
+        body: Block,
+        span: Span,
+    },
     Match {
         expr: Expr,
         arms: Vec<MatchArm>,
@@ -210,10 +217,18 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
+    String(String),
     Var(String),
+    ListLit {
+        items: Vec<Expr>,
+    },
     FieldAccess {
         base: Box<Expr>,
         field: String,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
     },
     StructLit {
         name: String,
