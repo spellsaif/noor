@@ -42,6 +42,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "extern void *realloc(void *ptr, noor_usize size);").unwrap();
         writeln!(out, "extern void free(void *ptr);").unwrap();
         writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
+        writeln!(out, "extern void *memset(void *dst, int c, noor_usize n);").unwrap();
         writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
         writeln!(out, "extern int fflush(void *stream);").unwrap();
         writeln!(out, "extern void abort(void);").unwrap();
@@ -126,6 +127,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     for c in &program.channels {
         let s = &program.senders[c.sender_id.0];
         let r = &program.receivers[c.receiver_id.0];
+        writeln!(out, "typedef struct noor_{0}_Cell noor_{0}_Cell;", c.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0}_State noor_{0}_State;", c.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", c.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", s.c_name, c.c_name).unwrap();
@@ -183,13 +185,15 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                 let key_c = c_type(m.key_ty, program);
                 let val_c = c_type(m.val_ty, program);
                 writeln!(out, "struct noor_{}_Slot {{", m.c_name).unwrap();
-                writeln!(out, "    unsigned long long hash;").unwrap();
-                writeln!(out, "    unsigned int dist;").unwrap();
+                if map_stores_hash(m.key_ty) {
+                    writeln!(out, "    unsigned long long hash;").unwrap();
+                }
                 writeln!(out, "    {key_c} key;").unwrap();
                 writeln!(out, "    {val_c} val;").unwrap();
                 writeln!(out, "}};").unwrap();
                 writeln!(out, "struct noor_{} {{", m.c_name).unwrap();
                 writeln!(out, "    noor_{}_Slot *slots;", m.c_name).unwrap();
+                writeln!(out, "    unsigned char *dists;").unwrap();
                 writeln!(out, "    long long len;").unwrap();
                 writeln!(out, "    long long cap;").unwrap();
                 writeln!(out, "}};").unwrap();
@@ -265,7 +269,21 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
     for c in &program.channels {
         let elem_c = c_type(c.elem_ty, program);
+        writeln!(out, "struct noor_{}_Cell {{", c.c_name).unwrap();
+        writeln!(out, "    long long seq;").unwrap();
+        writeln!(out, "    {elem_c} val;").unwrap();
+        writeln!(out, "}};").unwrap();
         writeln!(out, "struct noor_{}_State {{", c.c_name).unwrap();
+        writeln!(out, "    long long enq_pos;").unwrap();
+        writeln!(out, "    char _pad1[56];").unwrap();
+        writeln!(out, "    long long deq_pos;").unwrap();
+        writeln!(out, "    char _pad2[56];").unwrap();
+        writeln!(out, "    noor_{}_Cell *cells;", c.c_name).unwrap();
+        writeln!(out, "    unsigned long long mask;").unwrap();
+        writeln!(out, "    _Bool is_pow2;").unwrap();
+        writeln!(out, "    long long wait_recv;").unwrap();
+        writeln!(out, "    long long wait_send;").unwrap();
+        writeln!(out, "    int closed_flag;").unwrap();
         writeln!(out, "    pthread_mutex_t mtx;").unwrap();
         writeln!(out, "    pthread_cond_t not_empty;").unwrap();
         writeln!(out, "    pthread_cond_t not_full;").unwrap();
@@ -608,10 +626,12 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
 
 fn emit_panic_macro_and_fn(out: &mut String) {
     writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
+    writeln!(out, "#define NOOR_LIKELY(x) __builtin_expect(!!(x), 1)").unwrap();
     writeln!(out, "#define NOOR_UNLIKELY(x) __builtin_expect(!!(x), 0)").unwrap();
     writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
     writeln!(out, "__attribute__((cold, noreturn))").unwrap();
     writeln!(out, "#else").unwrap();
+    writeln!(out, "#define NOOR_LIKELY(x) (x)").unwrap();
     writeln!(out, "#define NOOR_UNLIKELY(x) (x)").unwrap();
     writeln!(out, "#define NOOR_UNUSED").unwrap();
     writeln!(out, "#endif").unwrap();
@@ -1949,6 +1969,10 @@ fn emit_list_clone_helper(out: &mut String, l: &MonoListDef, program: &IrProgram
     writeln!(out).unwrap();
 }
 
+fn map_stores_hash(key_ty: Type) -> bool {
+    matches!(key_ty, Type::String)
+}
+
 fn emit_map_drop_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
     let mc = &m.c_name;
     writeln!(
@@ -1961,7 +1985,7 @@ fn emit_map_drop_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
     let drop_v = type_needs_drop(m.val_ty, program);
     if drop_k || drop_v {
         writeln!(out, "    for (long long i = 0LL; i < v->cap; i++) {{").unwrap();
-        writeln!(out, "        if (v->slots[i].dist != 0U) {{").unwrap();
+        writeln!(out, "        if (v->dists[i] != 0U) {{").unwrap();
         if drop_k {
             let hk = drop_fn_name(m.key_ty, program);
             writeln!(out, "            {hk}(&v->slots[i].key);").unwrap();
@@ -1974,19 +1998,21 @@ fn emit_map_drop_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
         writeln!(out, "    }}").unwrap();
     }
     writeln!(out, "    free(v->slots);").unwrap();
-    writeln!(out, "    v->slots = 0; v->len = 0LL; v->cap = 0LL;").unwrap();
+    writeln!(out, "    free(v->dists);").unwrap();
+    writeln!(out, "    v->slots = 0; v->dists = 0; v->len = 0LL; v->cap = 0LL;").unwrap();
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 }
 
 fn emit_map_clone_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
     let mc = &m.c_name;
+    let stores_hash = map_stores_hash(m.key_ty);
     writeln!(
         out,
         "NOOR_UNUSED static inline noor_{mc} noor_clone_{mc}(noor_{mc} v) {{"
     )
     .unwrap();
-    writeln!(out, "    noor_{mc} out = {{ 0, v.len, v.cap }};").unwrap();
+    writeln!(out, "    noor_{mc} out = {{ 0, 0, v.len, v.cap }};").unwrap();
     writeln!(out, "    if (v.cap > 0LL) {{").unwrap();
     writeln!(
         out,
@@ -1995,27 +2021,46 @@ fn emit_map_clone_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) 
     .unwrap();
     writeln!(
         out,
-        "        if (NOOR_UNLIKELY(!out.slots)) noor_panic(\"out of memory\");"
+        "        out.dists = (unsigned char *)malloc((noor_usize)v.cap);"
     )
     .unwrap();
-    writeln!(out, "        for (long long i = 0LL; i < v.cap; i++) {{").unwrap();
-    writeln!(out, "            out.slots[i].dist = v.slots[i].dist;").unwrap();
-    writeln!(out, "            if (v.slots[i].dist != 0U) {{").unwrap();
-    writeln!(out, "                out.slots[i].hash = v.slots[i].hash;").unwrap();
-    if type_needs_clone_helper(m.key_ty) {
-        let ck = clone_fn_name(m.key_ty, program);
-        writeln!(out, "                out.slots[i].key = {ck}(v.slots[i].key);").unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!out.slots || !out.dists)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        memcpy(out.dists, v.dists, (noor_usize)v.cap);"
+    )
+    .unwrap();
+    if !type_needs_clone_helper(m.key_ty) && !type_needs_clone_helper(m.val_ty) {
+        writeln!(
+            out,
+            "        memcpy(out.slots, v.slots, (noor_usize)v.cap * sizeof(noor_{mc}_Slot));"
+        )
+        .unwrap();
     } else {
-        writeln!(out, "                out.slots[i].key = v.slots[i].key;").unwrap();
+        writeln!(out, "        for (long long i = 0LL; i < v.cap; i++) {{").unwrap();
+        writeln!(out, "            if (v.dists[i] != 0U) {{").unwrap();
+        if stores_hash {
+            writeln!(out, "                out.slots[i].hash = v.slots[i].hash;").unwrap();
+        }
+        if type_needs_clone_helper(m.key_ty) {
+            let ck = clone_fn_name(m.key_ty, program);
+            writeln!(out, "                out.slots[i].key = {ck}(v.slots[i].key);").unwrap();
+        } else {
+            writeln!(out, "                out.slots[i].key = v.slots[i].key;").unwrap();
+        }
+        if type_needs_clone_helper(m.val_ty) {
+            let cv = clone_fn_name(m.val_ty, program);
+            writeln!(out, "                out.slots[i].val = {cv}(v.slots[i].val);").unwrap();
+        } else {
+            writeln!(out, "                out.slots[i].val = v.slots[i].val;").unwrap();
+        }
+        writeln!(out, "            }}").unwrap();
+        writeln!(out, "        }}").unwrap();
     }
-    if type_needs_clone_helper(m.val_ty) {
-        let cv = clone_fn_name(m.val_ty, program);
-        writeln!(out, "                out.slots[i].val = {cv}(v.slots[i].val);").unwrap();
-    } else {
-        writeln!(out, "                out.slots[i].val = v.slots[i].val;").unwrap();
-    }
-    writeln!(out, "            }}").unwrap();
-    writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "    return out;").unwrap();
     writeln!(out, "}}").unwrap();
@@ -2259,11 +2304,23 @@ fn emit_channel_free_and_drop_helper(out: &mut String, c: &MonoChannelDef, progr
     writeln!(out, "NOOR_UNUSED static inline void noor_chan_free_{cc}(noor_{cc}_State *st) {{").unwrap();
     if type_needs_drop(c.elem_ty, program) {
         let h = drop_fn_name(c.elem_ty, program);
-        writeln!(out, "    for (long long i = 0LL; i < st->len; i++) {{").unwrap();
-        writeln!(out, "        long long idx = (st->head + i) % st->cap;").unwrap();
-        writeln!(out, "        {h}(&st->buf[idx]);").unwrap();
+        writeln!(out, "    if (st->cap_limit > 0LL) {{").unwrap();
+        writeln!(out, "        long long d = __atomic_load_n(&st->deq_pos, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "        long long e = __atomic_load_n(&st->enq_pos, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "        for (long long pos = d; pos < e; pos++) {{").unwrap();
+        writeln!(out, "            long long slot = st->is_pow2 ? (pos & (long long)st->mask) : (pos % st->cap);").unwrap();
+        writeln!(out, "            if (__atomic_load_n(&st->cells[slot].seq, __ATOMIC_RELAXED) == pos + 1LL) {{").unwrap();
+        writeln!(out, "                {h}(&st->cells[slot].val);").unwrap();
+        writeln!(out, "            }}").unwrap();
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }} else {{").unwrap();
+        writeln!(out, "        for (long long i = 0LL; i < st->len; i++) {{").unwrap();
+        writeln!(out, "            long long idx = (st->head + i) % st->cap;").unwrap();
+        writeln!(out, "            {h}(&st->buf[idx]);").unwrap();
+        writeln!(out, "        }}").unwrap();
         writeln!(out, "    }}").unwrap();
     }
+    writeln!(out, "    free(st->cells);").unwrap();
     writeln!(out, "    free(st->buf);").unwrap();
     writeln!(out, "    pthread_cond_destroy(&st->not_empty);").unwrap();
     writeln!(out, "    pthread_cond_destroy(&st->not_full);").unwrap();
@@ -2294,6 +2351,7 @@ fn emit_sender_drop_helper(out: &mut String, s: &MonoSenderDef, program: &IrProg
     writeln!(out, "    st->sender_count -= 1LL;").unwrap();
     writeln!(out, "    if (st->sender_count <= 0LL) {{").unwrap();
     writeln!(out, "        st->closed = 1;").unwrap();
+    writeln!(out, "        __atomic_store_n(&st->closed_flag, 1, __ATOMIC_RELEASE);").unwrap();
     writeln!(out, "        pthread_cond_broadcast(&st->not_empty);").unwrap();
     writeln!(out, "        pthread_cond_broadcast(&st->not_full);").unwrap();
     writeln!(out, "    }}").unwrap();
@@ -2472,6 +2530,7 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
     let val_c = c_type(m.val_ty, program);
     let drop_k = type_needs_drop(m.key_ty, program);
     let drop_v = type_needs_drop(m.val_ty, program);
+    let stores_hash = map_stores_hash(m.key_ty);
 
     writeln!(
         out,
@@ -2480,11 +2539,12 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
     .unwrap();
     match m.key_ty {
         Type::Int => {
-            writeln!(out, "    unsigned long long x = (unsigned long long)(*k);").unwrap();
-            writeln!(out, "    x += 0x9e3779b97f4a7c15ULL;").unwrap();
-            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
-            writeln!(out, "    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;").unwrap();
-            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+            writeln!(
+                out,
+                "    unsigned long long x = (unsigned long long)(*k) * 11400714819323198485ULL;"
+            )
+            .unwrap();
+            writeln!(out, "    return x ^ (x >> 29);").unwrap();
         }
         Type::Bool => {
             writeln!(
@@ -2507,31 +2567,26 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         Type::Span => {
             writeln!(
                 out,
-                "    unsigned long long x = (((unsigned long long)k->start) << 32) | (unsigned long long)k->len;"
+                "    unsigned long long x = ((((unsigned long long)k->start) << 32) | (unsigned long long)k->len) * 11400714819323198485ULL;"
             )
             .unwrap();
-            writeln!(out, "    x += 0x9e3779b97f4a7c15ULL;").unwrap();
-            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
-            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+            writeln!(out, "    return x ^ (x >> 29);").unwrap();
         }
         Type::ArenaRef(_) => {
             writeln!(
                 out,
-                "    unsigned long long x = k->gen ^ ((((unsigned long long)k->chunk) << 32) | (unsigned long long)k->off);"
+                "    unsigned long long x = (k->gen ^ ((((unsigned long long)k->chunk) << 32) | (unsigned long long)k->off)) * 11400714819323198485ULL;"
             )
             .unwrap();
-            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
-            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+            writeln!(out, "    return x ^ (x >> 29);").unwrap();
         }
         Type::Handle(_) => {
             writeln!(
                 out,
-                "    unsigned long long x = (((unsigned long long)k->idx) << 32) | (unsigned long long)k->gen;"
+                "    unsigned long long x = ((((unsigned long long)k->idx) << 32) | (unsigned long long)k->gen) * 11400714819323198485ULL;"
             )
             .unwrap();
-            writeln!(out, "    x += 0x9e3779b97f4a7c15ULL;").unwrap();
-            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
-            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+            writeln!(out, "    return x ^ (x >> 29);").unwrap();
         }
         _ => unreachable!("hashable key check rejects non-hashable types"),
     }
@@ -2562,7 +2617,7 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
 
     writeln!(
         out,
-        "NOOR_UNUSED static inline noor_{mc} noor_map_new_{mc}(void) {{ return (noor_{mc}){{ 0, 0LL, 0LL }}; }}"
+        "NOOR_UNUSED static inline noor_{mc} noor_map_new_{mc}(void) {{ return (noor_{mc}){{ 0, 0, 0LL, 0LL }}; }}"
     )
     .unwrap();
 
@@ -2573,71 +2628,88 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
     .unwrap();
     writeln!(
         out,
-        "    long long old_cap = m->cap; noor_{mc}_Slot *old = m->slots;"
+        "    long long old_cap = m->cap; noor_{mc}_Slot *old = m->slots; unsigned char *old_d = m->dists;"
     )
     .unwrap();
     writeln!(
         out,
-        "    long long new_cap = (old_cap == 0LL) ? 8LL : (old_cap * 2LL);"
+        "    long long new_cap = (old_cap == 0LL) ? 16LL : (old_cap * 2LL);"
+    )
+    .unwrap();
+    writeln!(out, "    while (1) {{").unwrap();
+    writeln!(
+        out,
+        "        noor_{mc}_Slot *ns = (noor_{mc}_Slot *)malloc((noor_usize)new_cap * sizeof(noor_{mc}_Slot));"
     )
     .unwrap();
     writeln!(
         out,
-        "    noor_{mc}_Slot *ns = (noor_{mc}_Slot *)malloc((noor_usize)new_cap * sizeof(noor_{mc}_Slot));"
+        "        unsigned char *nd = (unsigned char *)malloc((noor_usize)new_cap);"
     )
     .unwrap();
     writeln!(
         out,
-        "    if (NOOR_UNLIKELY(!ns)) noor_panic(\"out of memory\");"
+        "        if (NOOR_UNLIKELY(!ns || !nd)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(out, "        memset(nd, 0, (noor_usize)new_cap);").unwrap();
+    writeln!(
+        out,
+        "        unsigned long long mask = (unsigned long long)(new_cap - 1LL);"
+    )
+    .unwrap();
+    writeln!(out, "        _Bool overflow = 0;").unwrap();
+    writeln!(out, "        for (long long i = 0LL; i < old_cap; i++) {{").unwrap();
+    writeln!(out, "            if (old_d[i] == 0U) continue;").unwrap();
+    if stores_hash {
+        writeln!(
+            out,
+            "            unsigned long long h = old[i].hash; unsigned int d = 1U; {key_c} ck = old[i].key; {val_c} cv = old[i].val;"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "            unsigned long long h = noor_map_hash_{mc}(&old[i].key); unsigned int d = 1U; {key_c} ck = old[i].key; {val_c} cv = old[i].val;"
+        )
+        .unwrap();
+    }
+    writeln!(out, "            unsigned long long idx = h & mask;").unwrap();
+    writeln!(out, "            while (1) {{").unwrap();
+    writeln!(out, "                if (nd[idx] == 0U) {{").unwrap();
+    if stores_hash {
+        writeln!(out, "                    ns[idx].hash = h;").unwrap();
+    }
+    writeln!(
+        out,
+        "                    nd[idx] = (unsigned char)d; ns[idx].key = ck; ns[idx].val = cv; break;"
+    )
+    .unwrap();
+    writeln!(out, "                }}").unwrap();
+    writeln!(out, "                if (nd[idx] < d) {{").unwrap();
+    if stores_hash {
+        writeln!(out, "                    unsigned long long th = ns[idx].hash; ns[idx].hash = h; h = th;").unwrap();
+    }
+    writeln!(
+        out,
+        "                    unsigned int td = nd[idx]; {key_c} tk = ns[idx].key; {val_c} tv = ns[idx].val;"
     )
     .unwrap();
     writeln!(
         out,
-        "    for (long long i = 0LL; i < new_cap; i++) ns[i].dist = 0U;"
+        "                    nd[idx] = (unsigned char)d; ns[idx].key = ck; ns[idx].val = cv;"
     )
     .unwrap();
-    writeln!(
-        out,
-        "    unsigned long long mask = (unsigned long long)(new_cap - 1LL);"
-    )
-    .unwrap();
-    writeln!(out, "    for (long long i = 0LL; i < old_cap; i++) {{").unwrap();
-    writeln!(out, "        if (old[i].dist == 0U) continue;").unwrap();
-    writeln!(
-        out,
-        "        unsigned long long h = old[i].hash; unsigned int d = 1U; {key_c} ck = old[i].key; {val_c} cv = old[i].val;"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "        unsigned long long idx = h & mask;"
-    )
-    .unwrap();
-    writeln!(out, "        while (1) {{").unwrap();
-    writeln!(out, "            if (ns[idx].dist == 0U) {{").unwrap();
-    writeln!(
-        out,
-        "                ns[idx].hash = h; ns[idx].dist = d; ns[idx].key = ck; ns[idx].val = cv; break;"
-    )
-    .unwrap();
+    writeln!(out, "                    d = td; ck = tk; cv = tv;").unwrap();
+    writeln!(out, "                }}").unwrap();
+    writeln!(out, "                idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "                if (NOOR_UNLIKELY(d >= 254U)) {{ overflow = 1; break; }}").unwrap();
     writeln!(out, "            }}").unwrap();
-    writeln!(out, "            if (ns[idx].dist < d) {{").unwrap();
-    writeln!(
-        out,
-        "                unsigned long long th = ns[idx].hash; unsigned int td = ns[idx].dist; {key_c} tk = ns[idx].key; {val_c} tv = ns[idx].val;"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "                ns[idx].hash = h; ns[idx].dist = d; ns[idx].key = ck; ns[idx].val = cv;"
-    )
-    .unwrap();
-    writeln!(out, "                h = th; d = td; ck = tk; cv = tv;").unwrap();
-    writeln!(out, "            }}").unwrap();
-    writeln!(out, "            idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "            if (overflow) break;").unwrap();
     writeln!(out, "        }}").unwrap();
+    writeln!(out, "        if (!overflow) {{ free(old); free(old_d); m->slots = ns; m->dists = nd; m->cap = new_cap; return; }}").unwrap();
+    writeln!(out, "        free(ns); free(nd); new_cap *= 2LL;").unwrap();
     writeln!(out, "    }}").unwrap();
-    writeln!(out, "    free(old); m->slots = ns; m->cap = new_cap;").unwrap();
     writeln!(out, "}}").unwrap();
 
     writeln!(
@@ -2645,7 +2717,7 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         "NOOR_UNUSED static inline long long noor_map_find_{mc}(const noor_{mc} *m, const {key_c} *key) {{"
     )
     .unwrap();
-    writeln!(out, "    if (m->len == 0LL) return -1LL;").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(m->len == 0LL)) return -1LL;").unwrap();
     writeln!(
         out,
         "    unsigned long long h = noor_map_hash_{mc}(key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
@@ -2656,15 +2728,15 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         "    unsigned long long idx = h & mask; unsigned int d = 1U;"
     )
     .unwrap();
+    writeln!(out, "    const unsigned char *dists = m->dists;").unwrap();
+    writeln!(out, "    const noor_{mc}_Slot *slots = m->slots;").unwrap();
     writeln!(out, "    while (1) {{").unwrap();
+    writeln!(out, "        unsigned char sd = dists[idx];").unwrap();
+    writeln!(out, "        if (sd == 0U || sd < d) return -1LL;").unwrap();
+    let hash_cond = if stores_hash { "slots[idx].hash == h && " } else { "" };
     writeln!(
         out,
-        "        if (m->slots[idx].dist == 0U || m->slots[idx].dist < d) return -1LL;"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "        if (m->slots[idx].hash == h && noor_map_eq_{mc}(&m->slots[idx].key, key)) return (long long)idx;"
+        "        if ({hash_cond}noor_map_eq_{mc}(&slots[idx].key, key)) return (long long)idx;"
     )
     .unwrap();
     writeln!(out, "        idx = (idx + 1ULL) & mask; d++;").unwrap();
@@ -2686,12 +2758,13 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
     .unwrap();
     writeln!(
         out,
-        "    if (m->cap == 0LL || (m->len + 1LL) * 10LL > m->cap * 8LL) noor_map_grow_{mc}(m);"
+        "    if (NOOR_UNLIKELY(m->cap == 0LL || (m->len + 1LL) * 10LL > m->cap * 7LL)) noor_map_grow_{mc}(m);"
     )
     .unwrap();
+    writeln!(out, "retry_insert:").unwrap();
     writeln!(
         out,
-        "    unsigned long long h = noor_map_hash_{mc}(&key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
+        "    ; unsigned long long h = noor_map_hash_{mc}(&key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
     )
     .unwrap();
     writeln!(
@@ -2699,17 +2772,22 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         "    unsigned long long idx = h & mask; unsigned int d = 1U; {key_c} ck = key; {val_c} cv = val;"
     )
     .unwrap();
+    writeln!(out, "    unsigned char *dists = m->dists; noor_{mc}_Slot *slots = m->slots;").unwrap();
     writeln!(out, "    while (1) {{").unwrap();
-    writeln!(out, "        if (m->slots[idx].dist == 0U) {{").unwrap();
+    writeln!(out, "        unsigned char sd = dists[idx];").unwrap();
+    writeln!(out, "        if (sd == 0U) {{").unwrap();
+    if stores_hash {
+        writeln!(out, "            slots[idx].hash = h;").unwrap();
+    }
     writeln!(
         out,
-        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv; m->len++; return;"
+        "            dists[idx] = (unsigned char)d; slots[idx].key = ck; slots[idx].val = cv; m->len++; return;"
     )
     .unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(
         out,
-        "        if (m->slots[idx].hash == h && noor_map_eq_{mc}(&m->slots[idx].key, &ck)) {{"
+        "        if ({hash_cond}noor_map_eq_{mc}(&slots[idx].key, &ck)) {{"
     )
     .unwrap();
     if drop_k {
@@ -2718,24 +2796,28 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
     }
     if drop_v {
         let hv = drop_fn_name(m.val_ty, program);
-        writeln!(out, "            {hv}(&m->slots[idx].val);").unwrap();
+        writeln!(out, "            {hv}(&slots[idx].val);").unwrap();
     }
-    writeln!(out, "            m->slots[idx].val = cv; return;").unwrap();
+    writeln!(out, "            slots[idx].val = cv; return;").unwrap();
     writeln!(out, "        }}").unwrap();
-    writeln!(out, "        if (m->slots[idx].dist < d) {{").unwrap();
+    writeln!(out, "        if (sd < d) {{").unwrap();
+    if stores_hash {
+        writeln!(out, "            unsigned long long th = slots[idx].hash; slots[idx].hash = h; h = th;").unwrap();
+    }
     writeln!(
         out,
-        "            unsigned long long th = m->slots[idx].hash; unsigned int td = m->slots[idx].dist; {key_c} tk = m->slots[idx].key; {val_c} tv = m->slots[idx].val;"
+        "            unsigned int td = sd; {key_c} tk = slots[idx].key; {val_c} tv = slots[idx].val;"
     )
     .unwrap();
     writeln!(
         out,
-        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv;"
+        "            dists[idx] = (unsigned char)d; slots[idx].key = ck; slots[idx].val = cv;"
     )
     .unwrap();
-    writeln!(out, "            h = th; d = td; ck = tk; cv = tv;").unwrap();
+    writeln!(out, "            d = td; ck = tk; cv = tv;").unwrap();
     writeln!(out, "        }}").unwrap();
     writeln!(out, "        idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(d >= 254U)) {{ key = ck; val = cv; noor_map_grow_{mc}(m); goto retry_insert; }}").unwrap();
     writeln!(out, "    }}").unwrap();
     writeln!(out, "}}").unwrap();
 
@@ -2770,63 +2852,29 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         "NOOR_UNUSED static inline void noor_map_upsert_{mc}(noor_{mc} *m, {key_c} key, {val_c} def_val, void *__env, void (*__cb)(void *, {val_c} *)) {{"
     )
     .unwrap();
-    writeln!(
-        out,
-        "    if (m->cap == 0LL || (m->len + 1LL) * 10LL > m->cap * 8LL) noor_map_grow_{mc}(m);"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    unsigned long long h = noor_map_hash_{mc}(&key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "    unsigned long long idx = h & mask; unsigned int d = 1U; {key_c} ck = key; {val_c} cv = def_val;"
-    )
-    .unwrap();
-    writeln!(out, "    while (1) {{").unwrap();
-    writeln!(out, "        if (m->slots[idx].dist == 0U) {{").unwrap();
-    writeln!(
-        out,
-        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv; m->len++; return;"
-    )
-    .unwrap();
-    writeln!(out, "        }}").unwrap();
-    writeln!(
-        out,
-        "        if (m->slots[idx].hash == h && noor_map_eq_{mc}(&m->slots[idx].key, &ck)) {{"
-    )
-    .unwrap();
+    writeln!(out, "    if (NOOR_LIKELY(m->len > 0LL)) {{").unwrap();
+    writeln!(out, "        unsigned long long h = noor_map_hash_{mc}(&key);").unwrap();
+    writeln!(out, "        unsigned long long mask = (unsigned long long)(m->cap - 1LL);").unwrap();
+    writeln!(out, "        unsigned long long idx = h & mask; unsigned int d = 1U;").unwrap();
+    writeln!(out, "        const unsigned char *dists = m->dists; noor_{mc}_Slot *slots = m->slots;").unwrap();
+    writeln!(out, "        while (1) {{").unwrap();
+    writeln!(out, "            unsigned char sd = dists[idx];").unwrap();
+    writeln!(out, "            if (sd == 0U || sd < d) break;").unwrap();
+    writeln!(out, "            if ({hash_cond}noor_map_eq_{mc}(&slots[idx].key, &key)) {{").unwrap();
     if drop_k {
         let hk = drop_fn_name(m.key_ty, program);
-        writeln!(out, "            {hk}(&ck);").unwrap();
+        writeln!(out, "                {hk}(&key);").unwrap();
     }
     if drop_v {
         let hv = drop_fn_name(m.val_ty, program);
-        writeln!(out, "            {hv}(&cv);").unwrap();
+        writeln!(out, "                {hv}(&def_val);").unwrap();
     }
-    writeln!(
-        out,
-        "            __cb(__env, &m->slots[idx].val); return;"
-    )
-    .unwrap();
+    writeln!(out, "                __cb(__env, &slots[idx].val); return;").unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "            idx = (idx + 1ULL) & mask; d++;").unwrap();
     writeln!(out, "        }}").unwrap();
-    writeln!(out, "        if (m->slots[idx].dist < d) {{").unwrap();
-    writeln!(
-        out,
-        "            unsigned long long th = m->slots[idx].hash; unsigned int td = m->slots[idx].dist; {key_c} tk = m->slots[idx].key; {val_c} tv = m->slots[idx].val;"
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv;"
-    )
-    .unwrap();
-    writeln!(out, "            h = th; d = td; ck = tk; cv = tv;").unwrap();
-    writeln!(out, "        }}").unwrap();
-    writeln!(out, "        idx = (idx + 1ULL) & mask; d++;").unwrap();
     writeln!(out, "    }}").unwrap();
+    writeln!(out, "    noor_map_insert_{mc}(m, key, def_val);").unwrap();
     writeln!(out, "}}").unwrap();
 
     if let Some(opt_eid) = find_map_remove_enum(m.id, program) {
@@ -2850,8 +2898,8 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         writeln!(out, "    m->len--;").unwrap();
         writeln!(out, "    while (1) {{").unwrap();
         writeln!(out, "        unsigned long long next = (idx + 1ULL) & mask;").unwrap();
-        writeln!(out, "        if (m->slots[next].dist <= 1U) {{ m->slots[idx].dist = 0U; break; }}").unwrap();
-        writeln!(out, "        m->slots[idx] = m->slots[next]; m->slots[idx].dist--; idx = next;").unwrap();
+        writeln!(out, "        if (m->dists[next] <= 1U) {{ m->dists[idx] = 0U; break; }}").unwrap();
+        writeln!(out, "        m->slots[idx] = m->slots[next]; m->dists[idx] = (unsigned char)(m->dists[next] - 1U); idx = next;").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
@@ -3503,11 +3551,24 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
     writeln!(out, "    pthread_mutex_init(&st->mtx, 0);").unwrap();
     writeln!(out, "    pthread_cond_init(&st->not_empty, 0);").unwrap();
     writeln!(out, "    pthread_cond_init(&st->not_full, 0);").unwrap();
-    writeln!(out, "    long long init_cap = (cap_limit > 0LL) ? cap_limit : 16LL;").unwrap();
-    writeln!(out, "    st->buf = ({elem_c} *)malloc((noor_usize)init_cap * sizeof({elem_c}));").unwrap();
-    writeln!(out, "    if (NOOR_UNLIKELY(!st->buf)) noor_panic(\"out of memory\");").unwrap();
-    writeln!(out, "    st->cap = init_cap; st->head = 0LL; st->len = 0LL; st->cap_limit = cap_limit;").unwrap();
-    writeln!(out, "    st->refs = 1LL; st->sender_count = 0LL; st->closed = 0;").unwrap();
+    writeln!(out, "    st->enq_pos = 0LL; st->deq_pos = 0LL;").unwrap();
+    writeln!(out, "    st->wait_recv = 0LL; st->wait_send = 0LL; st->closed_flag = 0;").unwrap();
+    writeln!(out, "    st->refs = 1LL; st->sender_count = 0LL; st->closed = 0; st->cap_limit = cap_limit;").unwrap();
+    writeln!(out, "    if (cap_limit > 0LL) {{").unwrap();
+    writeln!(out, "        st->buf = 0; st->head = 0LL; st->len = 0LL; st->cap = cap_limit;").unwrap();
+    writeln!(out, "        unsigned long long uc = (unsigned long long)cap_limit;").unwrap();
+    writeln!(out, "        st->is_pow2 = ((uc & (uc - 1ULL)) == 0ULL);").unwrap();
+    writeln!(out, "        st->mask = uc - 1ULL;").unwrap();
+    writeln!(out, "        st->cells = (noor_{cc}_Cell *)malloc((noor_usize)cap_limit * sizeof(noor_{cc}_Cell));").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!st->cells)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        for (long long i = 0LL; i < cap_limit; i++) __atomic_store_n(&st->cells[i].seq, i, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "    }} else {{").unwrap();
+    writeln!(out, "        st->cells = 0; st->is_pow2 = 0; st->mask = 0ULL;").unwrap();
+    writeln!(out, "        long long init_cap = 16LL;").unwrap();
+    writeln!(out, "        st->buf = ({elem_c} *)malloc((noor_usize)init_cap * sizeof({elem_c}));").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!st->buf)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        st->cap = init_cap; st->head = 0LL; st->len = 0LL;").unwrap();
+    writeln!(out, "    }}").unwrap();
     writeln!(out, "    return (noor_{cc}){{ st }};").unwrap();
     writeln!(out, "}}").unwrap();
 
@@ -3528,16 +3589,56 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
     writeln!(out, "NOOR_UNUSED static inline void noor_chan_close_{cc}(noor_{cc}_State *st) {{").unwrap();
     writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
     writeln!(out, "    st->closed = 1;").unwrap();
+    writeln!(out, "    __atomic_store_n(&st->closed_flag, 1, __ATOMIC_RELEASE);").unwrap();
     writeln!(out, "    pthread_cond_broadcast(&st->not_empty);").unwrap();
     writeln!(out, "    pthread_cond_broadcast(&st->not_full);").unwrap();
     writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
     writeln!(out, "}}").unwrap();
 
     writeln!(out, "NOOR_UNUSED static inline void noor_chan_send_{cc}(noor_{cc}_State *st, {elem_c} val) {{").unwrap();
-    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
-    writeln!(out, "    while (st->cap_limit > 0LL && st->len == st->cap_limit && !st->closed) {{").unwrap();
-    writeln!(out, "        pthread_cond_wait(&st->not_full, &st->mtx);").unwrap();
+    writeln!(out, "    if (st->cap_limit > 0LL) {{").unwrap();
+    writeln!(out, "        long long spins = 0LL;").unwrap();
+    writeln!(out, "        for (;;) {{").unwrap();
+    writeln!(out, "            if (NOOR_UNLIKELY(__atomic_load_n(&st->closed_flag, __ATOMIC_ACQUIRE) != 0)) {{").unwrap();
+    if type_needs_drop(c.elem_ty, program) {
+        let h = drop_fn_name(c.elem_ty, program);
+        writeln!(out, "                {h}(&val);").unwrap();
+    }
+    writeln!(out, "                return;").unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "            long long pos = __atomic_load_n(&st->enq_pos, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "            long long slot = st->is_pow2 ? (pos & (long long)st->mask) : (pos % st->cap);").unwrap();
+    writeln!(out, "            long long seq = __atomic_load_n(&st->cells[slot].seq, __ATOMIC_ACQUIRE);").unwrap();
+    writeln!(out, "            long long diff = seq - pos;").unwrap();
+    writeln!(out, "            if (diff == 0LL) {{").unwrap();
+    writeln!(out, "                if (__atomic_compare_exchange_n(&st->enq_pos, &pos, pos + 1LL, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {{").unwrap();
+    writeln!(out, "                    st->cells[slot].val = val;").unwrap();
+    writeln!(out, "                    __atomic_store_n(&st->cells[slot].seq, pos + 1LL, __ATOMIC_RELEASE);").unwrap();
+    writeln!(out, "                    __atomic_thread_fence(__ATOMIC_SEQ_CST);").unwrap();
+    writeln!(out, "                    if (NOOR_UNLIKELY(__atomic_load_n(&st->wait_recv, __ATOMIC_RELAXED) > 0LL)) {{").unwrap();
+    writeln!(out, "                        pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "                        pthread_cond_signal(&st->not_empty);").unwrap();
+    writeln!(out, "                        pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "                    }}").unwrap();
+    writeln!(out, "                    return;").unwrap();
+    writeln!(out, "                }}").unwrap();
+    writeln!(out, "            }} else if (diff < 0LL) {{").unwrap();
+    writeln!(out, "                if (spins < 64LL) {{ spins++; continue; }}").unwrap();
+    writeln!(out, "                pthread_mutex_lock(&st->mtx);").unwrap();
+    writeln!(out, "                __atomic_fetch_add(&st->wait_send, 1LL, __ATOMIC_SEQ_CST);").unwrap();
+    writeln!(out, "                while (__atomic_load_n(&st->closed_flag, __ATOMIC_ACQUIRE) == 0) {{").unwrap();
+    writeln!(out, "                    long long p2 = __atomic_load_n(&st->enq_pos, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "                    long long s2 = st->is_pow2 ? (p2 & (long long)st->mask) : (p2 % st->cap);").unwrap();
+    writeln!(out, "                    if (__atomic_load_n(&st->cells[s2].seq, __ATOMIC_ACQUIRE) == p2) break;").unwrap();
+    writeln!(out, "                    pthread_cond_wait(&st->not_full, &st->mtx);").unwrap();
+    writeln!(out, "                }}").unwrap();
+    writeln!(out, "                __atomic_fetch_sub(&st->wait_send, 1LL, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "                pthread_mutex_unlock(&st->mtx);").unwrap();
+    writeln!(out, "                spins = 0LL;").unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "        }}").unwrap();
     writeln!(out, "    }}").unwrap();
+    writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
     writeln!(out, "    if (st->closed) {{").unwrap();
     writeln!(out, "        pthread_mutex_unlock(&st->mtx);").unwrap();
     if type_needs_drop(c.elem_ty, program) {
@@ -3557,7 +3658,7 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
     writeln!(out, "    }}").unwrap();
     writeln!(out, "    long long tail = (st->head + st->len) % st->cap;").unwrap();
     writeln!(out, "    st->buf[tail] = val; st->len += 1LL;").unwrap();
-    writeln!(out, "    pthread_cond_signal(&st->not_empty);").unwrap();
+    writeln!(out, "    if (st->wait_recv > 0LL) pthread_cond_signal(&st->not_empty);").unwrap();
     writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
     writeln!(out, "}}").unwrap();
 
@@ -3566,10 +3667,52 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
         let none_c = emit_option_none_c(opt_eid, program);
         let some_c = emit_option_some_c(opt_eid, "out", program);
         writeln!(out, "NOOR_UNUSED static inline noor_{opt_c} noor_chan_recv_{cc}(noor_{cc}_State *st) {{").unwrap();
+        writeln!(out, "    if (st->cap_limit > 0LL) {{").unwrap();
+        writeln!(out, "        long long spins = 0LL;").unwrap();
+        writeln!(out, "        for (;;) {{").unwrap();
+        writeln!(out, "            long long pos = __atomic_load_n(&st->deq_pos, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "            long long slot = st->is_pow2 ? (pos & (long long)st->mask) : (pos % st->cap);").unwrap();
+        writeln!(out, "            long long seq = __atomic_load_n(&st->cells[slot].seq, __ATOMIC_ACQUIRE);").unwrap();
+        writeln!(out, "            long long diff = seq - (pos + 1LL);").unwrap();
+        writeln!(out, "            if (diff == 0LL) {{").unwrap();
+        writeln!(out, "                if (__atomic_compare_exchange_n(&st->deq_pos, &pos, pos + 1LL, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {{").unwrap();
+        writeln!(out, "                    {elem_c} out = st->cells[slot].val;").unwrap();
+        writeln!(out, "                    __atomic_store_n(&st->cells[slot].seq, pos + st->cap, __ATOMIC_RELEASE);").unwrap();
+        writeln!(out, "                    __atomic_thread_fence(__ATOMIC_SEQ_CST);").unwrap();
+        writeln!(out, "                    if (NOOR_UNLIKELY(__atomic_load_n(&st->wait_send, __ATOMIC_RELAXED) > 0LL)) {{").unwrap();
+        writeln!(out, "                        pthread_mutex_lock(&st->mtx);").unwrap();
+        writeln!(out, "                        pthread_cond_signal(&st->not_full);").unwrap();
+        writeln!(out, "                        pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "                    }}").unwrap();
+        writeln!(out, "                    return {some_c};").unwrap();
+        writeln!(out, "                }}").unwrap();
+        writeln!(out, "            }} else if (diff < 0LL) {{").unwrap();
+        writeln!(out, "                if (spins < 64LL) {{ spins++; continue; }}").unwrap();
+        writeln!(out, "                pthread_mutex_lock(&st->mtx);").unwrap();
+        writeln!(out, "                __atomic_fetch_add(&st->wait_recv, 1LL, __ATOMIC_SEQ_CST);").unwrap();
+        writeln!(out, "                for (;;) {{").unwrap();
+        writeln!(out, "                    long long p2 = __atomic_load_n(&st->deq_pos, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "                    long long s2 = st->is_pow2 ? (p2 & (long long)st->mask) : (p2 % st->cap);").unwrap();
+        writeln!(out, "                    if (__atomic_load_n(&st->cells[s2].seq, __ATOMIC_ACQUIRE) == p2 + 1LL) break;").unwrap();
+        writeln!(out, "                    if (__atomic_load_n(&st->closed_flag, __ATOMIC_ACQUIRE) != 0 && p2 == __atomic_load_n(&st->enq_pos, __ATOMIC_ACQUIRE)) {{").unwrap();
+        writeln!(out, "                        __atomic_fetch_sub(&st->wait_recv, 1LL, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "                        pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "                        return {none_c};").unwrap();
+        writeln!(out, "                    }}").unwrap();
+        writeln!(out, "                    pthread_cond_wait(&st->not_empty, &st->mtx);").unwrap();
+        writeln!(out, "                }}").unwrap();
+        writeln!(out, "                __atomic_fetch_sub(&st->wait_recv, 1LL, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "                pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "                spins = 0LL;").unwrap();
+        writeln!(out, "            }}").unwrap();
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}").unwrap();
         writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+        writeln!(out, "    st->wait_recv += 1LL;").unwrap();
         writeln!(out, "    while (st->len == 0LL && !st->closed) {{").unwrap();
         writeln!(out, "        pthread_cond_wait(&st->not_empty, &st->mtx);").unwrap();
         writeln!(out, "    }}").unwrap();
+        writeln!(out, "    st->wait_recv -= 1LL;").unwrap();
         writeln!(out, "    if (st->len == 0LL) {{").unwrap();
         writeln!(out, "        pthread_mutex_unlock(&st->mtx);").unwrap();
         writeln!(out, "        return {none_c};").unwrap();
@@ -3577,7 +3720,6 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
         writeln!(out, "    {elem_c} out = st->buf[st->head];").unwrap();
         writeln!(out, "    st->head = (st->head + 1LL) % st->cap;").unwrap();
         writeln!(out, "    st->len -= 1LL;").unwrap();
-        writeln!(out, "    pthread_cond_signal(&st->not_full);").unwrap();
         writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
         writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
