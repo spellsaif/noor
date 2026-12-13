@@ -60,6 +60,7 @@ pub struct ImplBlock {
 pub enum ParamMode {
     In,
     Mut,
+    Move,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,9 +178,16 @@ pub enum AssignOp {
     ModAssign,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgMode {
+    In,
+    Mut,
+    Move,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallArg {
-    pub is_mut: bool,
+    pub mode: ArgMode,
     pub expr: Expr,
     pub span: Span,
 }
@@ -214,6 +222,9 @@ pub enum ExprKind {
     },
     Unary {
         op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Move {
         expr: Box<Expr>,
     },
     Binary {
