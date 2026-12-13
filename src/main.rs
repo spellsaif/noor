@@ -2,15 +2,23 @@ mod ast;
 mod codegen;
 mod lexer;
 mod parser;
+mod typecheck;
 
 use std::env;
 use std::fs;
 use std::io;
 use std::process::{Command, ExitCode};
 
+enum Mode {
+    Tokens,
+    Ast,
+    Build { release: bool, cc: Option<String> },
+    Run { release: bool, cc: Option<String> },
+}
+
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    match run_cli() {
+        Ok(code) => ExitCode::from(code),
         Err(message) => {
             eprintln!("noorc error: {message}");
             ExitCode::FAILURE
@@ -18,61 +26,146 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), String> {
-    let args: Vec<String> = env::args().collect();
-
-    // Parse CLI flags: [--tokens | --ast] <file.noor>
-    let (mode, input_path) = match args.as_slice() {
-        [_, flag, path] if flag == "--tokens" => ("tokens", path.as_str()),
-        [_, flag, path] if flag == "--ast" => ("ast", path.as_str()),
-        [_, path] => ("compile", path.as_str()),
-        _ => {
-            return Err(format!("Usage: {} [--tokens | --ast] <file.noor>", args[0]));
-        }
+fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
+    let usage = || {
+        format!(
+            "Usage:\n  {0} run [--release] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
+            args[0]
+        )
     };
 
+    if args.len() < 2 {
+        return Err(usage());
+    }
+
+    let mut idx = 1;
+    let mut subcmd = "build";
+    if matches!(args[idx].as_str(), "run" | "build") {
+        subcmd = args[idx].as_str();
+        idx += 1;
+    }
+
+    let mut inspect_mode: Option<&str> = None;
+    let mut release = false;
+    let mut cc: Option<String> = None;
+    let mut input_path: Option<String> = None;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--tokens" => inspect_mode = Some("tokens"),
+            "--ast" => inspect_mode = Some("ast"),
+            "--release" => release = true,
+            "--cc" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected compiler name after '--cc'".to_string());
+                }
+                cc = Some(args[idx].clone());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag '{flag}'\n{}", usage()));
+            }
+            path => {
+                if input_path.is_some() {
+                    return Err(usage());
+                }
+                input_path = Some(path.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    let path = input_path.ok_or_else(usage)?;
+    let mode = match inspect_mode {
+        Some("tokens") => Mode::Tokens,
+        Some("ast") => Mode::Ast,
+        _ if subcmd == "run" => Mode::Run { release, cc },
+        _ => Mode::Build { release, cc },
+    };
+
+    Ok((mode, path))
+}
+
+fn run_cli() -> Result<u8, String> {
+    let args: Vec<String> = env::args().collect();
+    let (mode, input_path) = parse_cli(&args)?;
+
     // Stage 0: Read source file
-    let source = fs::read_to_string(input_path)
+    let source = fs::read_to_string(&input_path)
         .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
 
     // Stage 1: Lexer (text -> tokens)
     let tokens = lexer::tokenize(&source)?;
-    if mode == "tokens" {
+    if matches!(mode, Mode::Tokens) {
         for token in &tokens {
             println!("{:>3}:{:<3} {:?}", token.line, token.col, token.kind);
         }
-        return Ok(());
+        return Ok(0);
     }
 
     // Stage 2: Parser (tokens -> AST)
     let program = parser::parse(tokens)?;
-    if mode == "ast" {
+    if matches!(mode, Mode::Ast) {
         println!("{program:#?}");
-        return Ok(());
+        return Ok(0);
     }
 
-    // Stage 3: Codegen (AST -> C)
-    let c_code = codegen::emit_program(&program);
+    // Stage 3: Type Checker (AST -> TypedProgram)
+    let typed = typecheck::check(&program)?;
+
+    // Stage 4: Codegen (TypedProgram -> minimal C)
+    let c_code = codegen::emit_program(&typed);
 
     fs::create_dir_all("build")
         .map_err(|e| format!("Could not create 'build' directory: {e}"))?;
     let c_path = "build/out.c";
-    fs::write(c_path, c_code)
-        .map_err(|e| format!("Could not write '{c_path}': {e}"))?;
+    fs::write(c_path, c_code).map_err(|e| format!("Could not write '{c_path}': {e}"))?;
 
-    // Stage 4: C Compiler (C -> native executable)
+    // Stage 5: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
-    compile_c(c_path, &bin_path)?;
+    let (release, cc_override, should_run) = match mode {
+        Mode::Build { release, cc } => (release, cc, false),
+        Mode::Run { release, cc } => (release, cc, true),
+        _ => unreachable!(),
+    };
+
+    compile_c(c_path, &bin_path, release, should_run, cc_override.as_deref())?;
+
+    if should_run {
+        let status = Command::new(&bin_path)
+            .status()
+            .map_err(|e| format!("Failed to run '{bin_path}': {e}"))?;
+        let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
+        return Ok(code);
+    }
 
     println!("Compiled '{input_path}' -> '{bin_path}'");
-    Ok(())
+    Ok(0)
 }
 
-fn compile_c(c_path: &str, bin_path: &str) -> Result<(), String> {
-    let compilers = ["clang", "gcc"];
+fn compile_c(
+    c_path: &str,
+    bin_path: &str,
+    release: bool,
+    prefer_tcc: bool,
+    cc_override: Option<&str>,
+) -> Result<(), String> {
+    let candidates: Vec<&str> = if let Some(cc) = cc_override {
+        vec![cc]
+    } else if prefer_tcc && !release {
+        vec!["tcc", "clang", "gcc"]
+    } else {
+        vec!["clang", "gcc", "tcc"]
+    };
 
-    for compiler in compilers {
-        match Command::new(compiler).args([c_path, "-o", bin_path]).output() {
+    for compiler in candidates {
+        let mut cmd = Command::new(compiler);
+        cmd.arg(c_path).args(["-o", bin_path]);
+        if release && compiler != "tcc" {
+            cmd.arg("-O3");
+        }
+
+        match cmd.output() {
             Ok(output) if output.status.success() => return Ok(()),
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -83,5 +176,5 @@ fn compile_c(c_path: &str, bin_path: &str) -> Result<(), String> {
         }
     }
 
-    Err("No C compiler found. Install 'clang' or 'gcc' and make sure it is on your PATH.".to_string())
+    Err("No C compiler found. Install 'tcc', 'clang', or 'gcc' and make sure it is on your PATH.".to_string())
 }
