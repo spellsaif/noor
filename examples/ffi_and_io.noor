@@ -1,0 +1,51 @@
+extern fun puts(s: CStr) CInt;
+extern fun strlen(s: CStr) CUsize;
+
+fun inspect_bytes(in text: String) Int {
+    let mut digits = 0;
+    let mut i = 0;
+    while i < text.len() {
+        let b = text.byte_at(i);
+        if b >= 48 && b <= 57 {
+            digits += 1;
+        }
+        i += 1;
+    }
+    return digits;
+}
+
+fun process_config(in path: String) Result<Int, String> {
+    write_file(path, "port=8080\nworkers=4\n")?;
+    let mut f = File.open(path, "r")?;
+    let mut total_digits = 0;
+
+    let mut reading = true;
+    while reading {
+        match f.read_line() {
+            Some(line) => {
+                total_digits += inspect_bytes(line);
+            },
+            None => {
+                reading = false;
+            },
+        }
+    }
+    return Ok(total_digits);
+}
+
+fun main() {
+    let cli = args();
+    println(cli.len());
+
+    unsafe {
+        "noor-c-ffi-hello".with_cstr(|p| {
+            puts(p);
+            println(strlen(p));
+        });
+    }
+
+    match process_config("/tmp/noor_example_config.txt") {
+        Ok(digits) => println(digits),
+        Err(err) => println(err),
+    }
+}

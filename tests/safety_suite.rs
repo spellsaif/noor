@@ -1783,3 +1783,344 @@ fn differential_o3_restrict_vs_no_restrict_and_niche_handle_layout() {
     assert_eq!(out_no_restrict, expected);
     assert_eq!(run_asan_ok(src), expected);
 }
+
+#[test]
+fn rejects_unsafe_ffi_file_arena_and_try_misuse() {
+    assert_compile_fails(
+        "extern call outside unsafe",
+        r#"
+            extern fun puts(s: CStr) CInt;
+            fun main() {
+                "hi".with_cstr(|p| {
+                    puts(p);
+                });
+            }
+        "#,
+        "requires an `unsafe { ... }` block",
+    );
+    assert_compile_fails(
+        "Ptr dereference outside unsafe",
+        r#"
+            fun main() {
+                let p = Ptr.null();
+                println(p.read_byte());
+            }
+        "#,
+        "requires an `unsafe { ... }` block",
+    );
+    assert_compile_fails(
+        "Ptr is not Send across threads",
+        r#"
+            fun main() {
+                let p = Ptr.null();
+                let t = spawn_thread(|| {
+                    return p.is_null();
+                });
+                println(t.join());
+            }
+        "#,
+        "non-Send",
+    );
+    assert_compile_fails(
+        "File rejected inside Arena (not TrivialDrop)",
+        r#"
+            struct Holder {
+                f: File,
+            }
+            fun main() {
+                with Arena.new() |scratch| {
+                    let _r: ArenaRef<Holder> = scratch.alloc(Holder { f: File.open("x", "r")? });
+                }
+            }
+        "#,
+        "TrivialDrop",
+    );
+    assert_compile_fails(
+        "File.close on immutable binding rejected",
+        r#"
+            fun test() Result<Int, String> {
+                let f = File.open("x", "r")?;
+                f.close();
+                return Ok(1);
+            }
+            fun main() {}
+        "#,
+        "immutable binding",
+    );
+    assert_compile_fails(
+        "cloning File rejected",
+        r#"
+            fun bad(in f: File) {
+                let _c = f.clone();
+            }
+            fun main() {}
+        "#,
+        "cannot clone `File`",
+    );
+    assert_compile_fails(
+        "? on mismatched Result error type",
+        r#"
+            fun inner() Result<Int, Int> {
+                return Err(7);
+            }
+            fun outer() Result<Int, String> {
+                let v = inner()?;
+                return Ok(v);
+            }
+            fun main() {}
+        "#,
+        "error type mismatch",
+    );
+}
+
+#[test]
+fn asan_string_byte_at_cstr_and_extern_ffi() {
+    let src = r#"
+        extern fun atoi(s: CStr) CInt;
+        extern fun malloc(n: CUsize) Ptr;
+        extern fun free(p: Ptr);
+
+        fun main() {
+            let sso = "ABC";
+            println(sso.byte_at(0));
+            println(sso.byte_at(2));
+
+            let heap = "012345678901234567890123Z";
+            println(heap.byte_at(24));
+
+            unsafe {
+                let num_str = "42";
+                num_str.with_cstr(|p| {
+                    println(atoi(p));
+                });
+
+                let big_num = "                         12345";
+                big_num.with_cstr(|p| {
+                    println(atoi(p));
+                });
+
+                let buf = malloc(16);
+                let p1 = buf.offset(0);
+                p1.write_byte(78);
+                buf.offset(1).write_byte(111);
+                buf.offset(2).write_byte(111);
+                buf.offset(3).write_byte(114);
+                buf.offset(4).write_byte(0);
+                println(buf.to_string());
+
+                let int_slot = buf.offset(8);
+                int_slot.write_int(987654321);
+                println(int_slot.read_int());
+                free(buf);
+            }
+            println(Ptr.null().is_null());
+        }
+    "#;
+    let stdout = run_asan_ok(src);
+    assert_eq!(stdout, "65\n67\n90\n42\n12345\nNoor\n987654321\ntrue\n");
+
+    let out1 = compile_and_run_asan(
+        r#"
+            fun main() {
+                let s = "abc";
+                println(s.byte_at(3));
+            }
+        "#,
+    );
+    assert!(!out1.status.success());
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("noor panic: String.byte_at index out of bounds"));
+
+    let out2 = compile_and_run_asan(
+        r#"
+            fun main() {
+                let p = Ptr.null();
+                unsafe {
+                    println(p.read_byte());
+                }
+            }
+        "#,
+    );
+    assert!(!out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("noor panic: null pointer dereference"));
+}
+
+#[test]
+fn asan_file_io_raii_drop_and_question_mark_cleanup() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let tmp_file = std::env::temp_dir().join(format!("noor_io_test_{}_{id}.txt", std::process::id()));
+    let path_lit = tmp_file.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"
+        struct Node {{
+            val: Int,
+        }}
+
+        struct DropTrace {{
+            code: Int,
+        }}
+
+        impl DropTrace {{
+            fun drop(mut self) {{
+                println(self.code);
+            }}
+        }}
+
+        fun fail_open() Result<Int, String> {{
+            return Err("boom-missing-resource-over-23-bytes".clone());
+        }}
+
+        fun take_and_fail(move s: String, _x: Int) Result<Int, String> {{
+            return Err("unused-err".clone());
+        }}
+
+        fun try_cleanup_test(in ok_path: String) Result<Int, String> {{
+            let _t1 = DropTrace {{ code: 777 }};
+            let _f = File.open(ok_path, "r")?;
+            let owned_arg = "in-flight-owned-heap-string-over-23-bytes".clone();
+            let _unused = take_and_fail(move owned_arg, fail_open()?);
+            return Ok(1);
+        }}
+
+        fun roundtrip(in path: String) Result<Int, String> {{
+            let _written = write_file(path, "line-one\nline-two-longer-than-twenty-three-bytes!\n")?;
+            let mut f = File.open(path, "r")?;
+            match f.read_line() {{
+                Some(l1) => println(l1),
+                None => println("eof1"),
+            }}
+            match f.read_line() {{
+                Some(l2) => println(l2),
+                None => println("eof2"),
+            }}
+            f.close();
+
+            let mut f2 = File.open(path, "a")?;
+            let _n = f2.write_str("appended\n")?;
+            f2.flush();
+            // f2 closed deterministically via RAII drop on scope exit!
+            return Ok(99);
+        }}
+
+        fun option_try_test(h: Option<Handle<Node>>, mut p: Pool<Node>) Option<Int> {{
+            let handle = h?;
+            return Some(p[handle].val);
+        }}
+
+        fun main() {{
+            let path = "{path_lit}";
+            match roundtrip(path) {{
+                Ok(n) => println(n),
+                Err(e) => println(e),
+            }}
+            match read_file(path) {{
+                Ok(all) => println(all.len()),
+                Err(e) => println(e),
+            }}
+            match try_cleanup_test(path) {{
+                Ok(v) => println(v),
+                Err(e) => println(e),
+            }}
+
+            let mut pool = Pool<Node>.new();
+            let hn = pool.insert(Node {{ val: 55 }});
+            match option_try_test(Some(hn), mut pool) {{
+                Some(v) => println(v),
+                None => println(-1),
+            }}
+            match option_try_test(None, mut pool) {{
+                Some(v) => println(v),
+                None => println(-2),
+            }}
+        }}
+        "#
+    );
+
+    let stdout = run_asan_ok(&src);
+    let _ = fs::remove_file(&tmp_file);
+    assert_eq!(
+        stdout,
+        "line-one\nline-two-longer-than-twenty-three-bytes!\n99\n59\n777\nboom-missing-resource-over-23-bytes\n55\n-2\n"
+    );
+}
+
+#[test]
+fn asan_multi_file_imports_and_program_args() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_mod_test_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp module dir");
+    let lib_path = dir.join("math_lib.noor");
+    let entry_path = dir.join("main.noor");
+    let cyc_a = dir.join("cyc_a.noor");
+    let cyc_b = dir.join("cyc_b.noor");
+
+    fs::write(
+        &lib_path,
+        r#"
+        struct Vec2 {
+            x: Int,
+            y: Int,
+        }
+        impl Vec2 {
+            fun sum(in self) Int {
+                return self.x + self.y;
+            }
+        }
+        "#,
+    )
+    .expect("write lib module");
+    fs::write(
+        &entry_path,
+        r#"
+        import "math_lib.noor";
+        fun main() {
+            let v = Vec2 { x: 11, y: 31 };
+            println(v.sum());
+            let argv = args();
+            println(argv.len());
+            if argv.len() >= 3 {
+                println(argv[1]);
+                println(argv[2]);
+            }
+        }
+        "#,
+    )
+    .expect("write entry module");
+
+    fs::write(&cyc_a, "import \"cyc_b.noor\";\nfun main() {}\n").expect("write cyc_a");
+    fs::write(&cyc_b, "import \"cyc_a.noor\";\n").expect("write cyc_b");
+
+    let cyc_err = noor::compile_file_to_c(&cyc_a).expect_err("must detect import cycle");
+    assert!(
+        cyc_err.contains("import cycle"),
+        "unexpected cycle error: {cyc_err}"
+    );
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile multi-file program");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, &c_code).expect("write out.c");
+    let cc = Command::new("clang")
+        .args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-O1"])
+        .arg(&c_path)
+        .arg("-o")
+        .arg(&bin_path)
+        .output()
+        .expect("clang compile");
+    assert!(
+        cc.status.success(),
+        "clang failed:\n{}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path)
+        .args(["alpha-cli-arg-over-twenty-three-bytes!", "beta"])
+        .output()
+        .expect("run multi-file binary");
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        stdout,
+        "42\n3\nalpha-cli-arg-over-twenty-three-bytes!\nbeta\n"
+    );
+}
