@@ -7,13 +7,21 @@ pub struct Span {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub impls: Vec<ImplBlock>,
     pub functions: Vec<Function>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenericParam {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDef {
     pub name: String,
+    pub generic_params: Vec<GenericParam>,
     pub fields: Vec<FieldDef>,
     pub span: Span,
 }
@@ -25,9 +33,25 @@ pub struct FieldDef {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumDef {
+    pub name: String,
+    pub generic_params: Vec<GenericParam>,
+    pub variants: Vec<VariantDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantDef {
+    pub name: String,
+    pub fields: Vec<TypeRef>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplBlock {
-    pub target: String,
+    pub generic_params: Vec<GenericParam>,
+    pub target: TypeRef,
     pub methods: Vec<Function>,
     pub span: Span,
 }
@@ -41,6 +65,7 @@ pub enum ParamMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeRef {
     pub name: String,
+    pub args: Vec<TypeRef>,
     pub span: Span,
 }
 
@@ -56,6 +81,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
+    pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeRef>,
     pub body: Block,
@@ -97,6 +123,11 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Match {
+        expr: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -106,6 +137,33 @@ pub enum Stmt {
     Expr {
         expr: Expr,
         span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Binding(String),
+    Int(i64),
+    Bool(bool),
+    Variant {
+        enum_name: Option<String>,
+        type_args: Vec<TypeRef>,
+        variant: String,
+        bindings: Vec<Pattern>,
     },
 }
 
@@ -151,6 +209,7 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
+        type_args: Vec<TypeRef>,
         fields: Vec<StructFieldInit>,
     },
     Unary {
@@ -164,11 +223,14 @@ pub enum ExprKind {
     },
     Call {
         callee: String,
+        type_args: Vec<TypeRef>,
         args: Vec<CallArg>,
     },
     MethodCall {
         receiver: Box<Expr>,
+        receiver_type_args: Vec<TypeRef>,
         method: String,
+        type_args: Vec<TypeRef>,
         args: Vec<CallArg>,
     },
 }
