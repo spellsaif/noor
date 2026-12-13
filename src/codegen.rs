@@ -12,8 +12,23 @@ use crate::typecheck::{
     MonoStructDef, MonoThreadDef, MonoWeakDef, PoolId, Type, TypeDecl, WeakId,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodegenOptions {
+    pub emit_restrict: bool,
+}
+
+impl Default for CodegenOptions {
+    fn default() -> Self {
+        Self { emit_restrict: true }
+    }
+}
+
 /// Generates minimal-header C code (forward declarations only) from lowered ownership IR.
 pub fn emit_program(program: &IrProgram) -> String {
+    emit_program_with_options(program, CodegenOptions::default())
+}
+
+pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> String {
     let mut out = String::new();
 
     if uses_pthread(program) {
@@ -289,8 +304,12 @@ pub fn emit_program(program: &IrProgram) -> String {
                     }
                     IrCaptureKind::Callback { sig } => {
                         writeln!(out, "    void *{}__env;", cap.field_name).unwrap();
-                        let fn_decl =
-                            emit_cb_fn_ptr_decl(&format!("{}__fn", cap.field_name), sig, program);
+                        let fn_decl = emit_cb_fn_ptr_decl(
+                            &format!("{}__fn", cap.field_name),
+                            sig,
+                            program,
+                            opts,
+                        );
                         writeln!(out, "    {fn_decl};").unwrap();
                     }
                 }
@@ -302,10 +321,10 @@ pub fn emit_program(program: &IrProgram) -> String {
 
     // Forward declarations for all user functions, callbacks, and thread entrypoints.
     for func in &program.functions {
-        writeln!(out, "{};", emit_signature(func, program)).unwrap();
+        writeln!(out, "{};", emit_signature(func, program, opts)).unwrap();
     }
     for cb in &program.callbacks {
-        writeln!(out, "{};", emit_callback_signature(cb, program)).unwrap();
+        writeln!(out, "{};", emit_callback_signature(cb, program, opts)).unwrap();
     }
     for th in &program.lifted_threads {
         writeln!(out, "static void *{}(void *__raw);", th.fn_c_name).unwrap();
@@ -553,7 +572,7 @@ pub fn emit_program(program: &IrProgram) -> String {
 
     // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.
     for cb in &program.callbacks {
-        emit_callback_def(&mut out, cb, program);
+        emit_callback_def(&mut out, cb, program, opts);
         writeln!(out).unwrap();
     }
     for th in &program.lifted_threads {
@@ -563,7 +582,7 @@ pub fn emit_program(program: &IrProgram) -> String {
 
     // Function and method definitions.
     for func in &program.functions {
-        emit_function(&mut out, func, program);
+        emit_function(&mut out, func, program, opts);
         writeln!(out).unwrap();
     }
 
@@ -1583,7 +1602,58 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     set
 }
 
+fn is_handle_niche_option(e: &MonoEnumDef) -> Option<Type> {
+    if e.drop_fn.is_none()
+        && e.c_name.starts_with("Option__")
+        && e.variants.len() == 2
+        && e.variants[0].name == "Some"
+        && e.variants[0].fields.len() == 1
+        && matches!(e.variants[0].fields[0], Type::Handle(_))
+        && e.variants[1].name == "None"
+        && e.variants[1].fields.is_empty()
+    {
+        Some(e.variants[0].fields[0])
+    } else {
+        None
+    }
+}
+
+fn emit_option_none_c(opt_eid: EnumId, program: &IrProgram) -> String {
+    let e = &program.enums[opt_eid.0];
+    let opt_c = &e.c_name;
+    if is_handle_niche_option(e).is_some() {
+        format!("((noor_{opt_c}){{ .idx = 0U, .gen = 0U }})")
+    } else {
+        format!("((noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }})")
+    }
+}
+
+fn emit_option_some_c(opt_eid: EnumId, val_c: &str, program: &IrProgram) -> String {
+    let e = &program.enums[opt_eid.0];
+    let opt_c = &e.c_name;
+    if let Some(handle_ty) = is_handle_niche_option(e) {
+        let h_c_ty = c_type(handle_ty, program);
+        format!(
+            "(__extension__ ({{ {h_c_ty} __nh = ({val_c}); ((noor_{opt_c}){{ .idx = __nh.idx, .gen = __nh.gen }}); }}))"
+        )
+    } else {
+        format!(
+            "((noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = {val_c} }} }} }})"
+        )
+    }
+}
+
 fn emit_enum_def(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
+    if is_handle_niche_option(e).is_some() {
+        // Niche optimization: generation 0 marks `None`, keeping `Option<Handle<T>>` 8 bytes.
+        writeln!(out, "struct noor_{} {{", e.c_name).unwrap();
+        writeln!(out, "    unsigned int idx;").unwrap();
+        writeln!(out, "    unsigned int gen;").unwrap();
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+        return;
+    }
+
     writeln!(out, "typedef enum {{").unwrap();
     for (idx, v) in e.variants.iter().enumerate() {
         let comma = if idx + 1 < e.variants.len() { "," } else { "" };
@@ -1713,6 +1783,9 @@ fn emit_struct_drop_helper(out: &mut String, s: &MonoStructDef, program: &IrProg
 }
 
 fn emit_enum_drop_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
+    if is_handle_niche_option(e).is_some() {
+        return;
+    }
     writeln!(
         out,
         "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v) {{",
@@ -1799,6 +1872,12 @@ fn emit_enum_clone_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram
         e.c_name
     )
     .unwrap();
+    if is_handle_niche_option(e).is_some() {
+        writeln!(out, "    return v;").unwrap();
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+        return;
+    }
     let clone_variants: Vec<_> = e
         .variants
         .iter()
@@ -2369,24 +2448,18 @@ fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, program: &IrProg
     let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
     if let Some(opt_eid) = pop_opt {
         let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "l->data[l->len]", program);
         writeln!(
             out,
             "NOOR_UNUSED static inline noor_{opt_c} noor_list_pop_{lc}(noor_{lc} *l) {{"
         )
         .unwrap();
         writeln!(out, "    if (l->len == 0LL) {{").unwrap();
-        writeln!(
-            out,
-            "        return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
-        )
-        .unwrap();
+        writeln!(out, "        return {none_c};").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "    l->len--;").unwrap();
-        writeln!(
-            out,
-            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = l->data[l->len] }} }} }};"
-        )
-        .unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
     }
 
@@ -2758,17 +2831,15 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
 
     if let Some(opt_eid) = find_map_remove_enum(m.id, program) {
         let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "out_val", program);
         writeln!(
             out,
             "NOOR_UNUSED static inline noor_{opt_c} noor_map_remove_{mc}(noor_{mc} *m, {key_c} key) {{"
         )
         .unwrap();
         writeln!(out, "    long long found = noor_map_find_{mc}(m, &key);").unwrap();
-        writeln!(
-            out,
-            "    if (found < 0LL) return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
-        )
-        .unwrap();
+        writeln!(out, "    if (found < 0LL) return {none_c};").unwrap();
         writeln!(out, "    unsigned long long idx = (unsigned long long)found;").unwrap();
         writeln!(out, "    unsigned long long mask = (unsigned long long)(m->cap - 1LL);").unwrap();
         writeln!(out, "    {val_c} out_val = m->slots[idx].val;").unwrap();
@@ -2782,11 +2853,7 @@ fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgra
         writeln!(out, "        if (m->slots[next].dist <= 1U) {{ m->slots[idx].dist = 0U; break; }}").unwrap();
         writeln!(out, "        m->slots[idx] = m->slots[next]; m->slots[idx].dist--; idx = next;").unwrap();
         writeln!(out, "    }}").unwrap();
-        writeln!(
-            out,
-            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = out_val }} }} }};"
-        )
-        .unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
     }
 
@@ -3038,16 +3105,14 @@ fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, program: &IrProg
 
     if let Some(opt_eid) = find_pool_remove_enum(p.id, program) {
         let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "out_val", program);
         writeln!(
             out,
             "NOOR_UNUSED static inline noor_{opt_c} noor_pool_remove_{pc}(noor_{pc} *p, noor_{hc} h) {{"
         )
         .unwrap();
-        writeln!(
-            out,
-            "    if (!noor_pool_contains_{pc}(p, h)) return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
-        )
-        .unwrap();
+        writeln!(out, "    if (!noor_pool_contains_{pc}(p, h)) return {none_c};").unwrap();
         writeln!(out, "    unsigned int d = p->slots[h.idx].dense_idx;").unwrap();
         writeln!(out, "    {elem_c} out_val = p->values[d];").unwrap();
         writeln!(out, "    unsigned int last = (unsigned int)(--p->len);").unwrap();
@@ -3063,11 +3128,7 @@ fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, program: &IrProg
             "    p->slots[h.idx].dense_idx = p->free_head; p->free_head = h.idx;"
         )
         .unwrap();
-        writeln!(
-            out,
-            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = out_val }} }} }};"
-        )
-        .unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
     }
 
@@ -3502,6 +3563,8 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
 
     if let Some(opt_eid) = find_channel_recv_enum(c.id, program) {
         let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "out", program);
         writeln!(out, "NOOR_UNUSED static inline noor_{opt_c} noor_chan_recv_{cc}(noor_{cc}_State *st) {{").unwrap();
         writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
         writeln!(out, "    while (st->len == 0LL && !st->closed) {{").unwrap();
@@ -3509,14 +3572,14 @@ fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &
         writeln!(out, "    }}").unwrap();
         writeln!(out, "    if (st->len == 0LL) {{").unwrap();
         writeln!(out, "        pthread_mutex_unlock(&st->mtx);").unwrap();
-        writeln!(out, "        return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};").unwrap();
+        writeln!(out, "        return {none_c};").unwrap();
         writeln!(out, "    }}").unwrap();
         writeln!(out, "    {elem_c} out = st->buf[st->head];").unwrap();
         writeln!(out, "    st->head = (st->head + 1LL) % st->cap;").unwrap();
         writeln!(out, "    st->len -= 1LL;").unwrap();
         writeln!(out, "    pthread_cond_signal(&st->not_full);").unwrap();
         writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
-        writeln!(out, "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = out }} }} }};").unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
     }
     writeln!(out).unwrap();
@@ -3820,20 +3883,82 @@ fn c_type(ty: Type, program: &IrProgram) -> String {
     }
 }
 
-fn emit_cb_fn_ptr_decl(var_name: &str, sig: &CallbackSig, program: &IrProgram) -> String {
+fn type_contains_shared(ty: Type, program: &IrProgram) -> bool {
+    fn check(ty: Type, program: &IrProgram, visiting: &mut HashSet<Type>) -> bool {
+        match ty {
+            Type::Shared(_) => true,
+            Type::Struct(sid) => {
+                if !visiting.insert(ty) {
+                    return false;
+                }
+                program.structs[sid.0]
+                    .fields
+                    .iter()
+                    .any(|f| check(f.ty, program, visiting))
+            }
+            Type::Enum(eid) => {
+                if !visiting.insert(ty) {
+                    return false;
+                }
+                program.enums[eid.0]
+                    .variants
+                    .iter()
+                    .any(|v| v.fields.iter().any(|&f| check(f, program, visiting)))
+            }
+            Type::List(lid) => check(program.lists[lid.0].elem_ty, program, visiting),
+            Type::Map(mid) => {
+                let m = &program.maps[mid.0];
+                check(m.key_ty, program, visiting) || check(m.val_ty, program, visiting)
+            }
+            Type::Pool(pid) => check(program.pools[pid.0].elem_ty, program, visiting),
+            Type::Mutex(mid) => check(program.mutexes[mid.0].elem_ty, program, visiting),
+            Type::RwLock(rid) => check(program.rwlocks[rid.0].elem_ty, program, visiting),
+            Type::Weak(wid) => check(program.weaks[wid.0].elem_ty, program, visiting),
+            Type::Thread(tid) => check(program.threads[tid.0].ret_ty, program, visiting),
+            Type::Channel(cid) => check(program.channels[cid.0].elem_ty, program, visiting),
+            Type::Sender(sid) => check(program.senders[sid.0].elem_ty, program, visiting),
+            Type::Receiver(rid) => check(program.receivers[rid.0].elem_ty, program, visiting),
+            _ => false,
+        }
+    }
+    let mut visiting = HashSet::new();
+    check(ty, program, &mut visiting)
+}
+
+fn mut_ptr_qual(ty: Type, program: &IrProgram, opts: CodegenOptions) -> &'static str {
+    if opts.emit_restrict && !type_contains_shared(ty, program) {
+        "restrict "
+    } else {
+        ""
+    }
+}
+
+fn emit_cb_fn_ptr_decl(
+    var_name: &str,
+    sig: &CallbackSig,
+    program: &IrProgram,
+    opts: CodegenOptions,
+) -> String {
     let ret = c_type(sig.return_type, program);
     let mut param_types = vec!["void *".to_string()];
     for p in &sig.params {
         let base = c_type(p.ty, program);
         match p.mode {
             ParamMode::In | ParamMode::Move => param_types.push(base),
-            ParamMode::Mut => param_types.push(format!("{base} *")),
+            ParamMode::Mut => {
+                let qual = mut_ptr_qual(p.ty, program, opts);
+                param_types.push(format!("{base} *{qual}").trim_end().to_string());
+            }
         }
     }
     format!("{ret} (*{var_name})({})", param_types.join(", "))
 }
 
-fn emit_callback_signature(cb: &IrLiftedCallback, program: &IrProgram) -> String {
+fn emit_callback_signature(
+    cb: &IrLiftedCallback,
+    program: &IrProgram,
+    opts: CodegenOptions,
+) -> String {
     let ret = c_type(cb.return_type, program);
     let mut params = vec!["void *__raw_env".to_string()];
     for p in &cb.params {
@@ -3841,7 +3966,10 @@ fn emit_callback_signature(cb: &IrLiftedCallback, program: &IrProgram) -> String
             let base = c_type(*ty, program);
             match mode {
                 ParamMode::In | ParamMode::Move => params.push(format!("{base} {c_name}")),
-                ParamMode::Mut => params.push(format!("{base} *{c_name}")),
+                ParamMode::Mut => {
+                    let qual = mut_ptr_qual(*ty, program, opts);
+                    params.push(format!("{base} *{qual}{c_name}"));
+                }
             }
         }
     }
@@ -3852,9 +3980,14 @@ fn emit_callback_signature(cb: &IrLiftedCallback, program: &IrProgram) -> String
     )
 }
 
-fn emit_callback_def(out: &mut String, cb: &IrLiftedCallback, program: &IrProgram) {
+fn emit_callback_def(
+    out: &mut String,
+    cb: &IrLiftedCallback,
+    program: &IrProgram,
+    opts: CodegenOptions,
+) {
     let mut temp_counter = 0usize;
-    writeln!(out, "{} {{", emit_callback_signature(cb, program)).unwrap();
+    writeln!(out, "{} {{", emit_callback_signature(cb, program, opts)).unwrap();
     if cb.captures.is_empty() {
         writeln!(out, "    (void)__raw_env;").unwrap();
     } else {
@@ -3901,7 +4034,7 @@ fn emit_lifted_thread_def(out: &mut String, th: &IrLiftedThread, program: &IrPro
     writeln!(out, "}}").unwrap();
 }
 
-fn emit_signature(func: &IrFunction, program: &IrProgram) -> String {
+fn emit_signature(func: &IrFunction, program: &IrProgram, opts: CodegenOptions) -> String {
     let ret = c_type(func.return_type, program);
     let params = if func.params.is_empty() {
         "void".to_string()
@@ -3915,11 +4048,14 @@ fn emit_signature(func: &IrFunction, program: &IrProgram) -> String {
                     let base = c_type(*ty, program);
                     match mode {
                         ParamMode::In | ParamMode::Move => format!("{base} {c_name}"),
-                        ParamMode::Mut => format!("{base} *{c_name}"),
+                        ParamMode::Mut => {
+                            let qual = mut_ptr_qual(*ty, program, opts);
+                            format!("{base} *{qual}{c_name}")
+                        }
                     }
                 }
                 IrParam::Callback { c_name, sig, .. } => {
-                    let fn_decl = emit_cb_fn_ptr_decl(&format!("{c_name}__fn"), sig, program);
+                    let fn_decl = emit_cb_fn_ptr_decl(&format!("{c_name}__fn"), sig, program, opts);
                     format!("void *{c_name}__env, {fn_decl}")
                 }
             })
@@ -3930,9 +4066,9 @@ fn emit_signature(func: &IrFunction, program: &IrProgram) -> String {
     format!("{ret} {}({params})", func.c_name)
 }
 
-fn emit_function(out: &mut String, func: &IrFunction, program: &IrProgram) {
+fn emit_function(out: &mut String, func: &IrFunction, program: &IrProgram, opts: CodegenOptions) {
     let mut temp_counter = 0usize;
-    writeln!(out, "{} {{", emit_signature(func, program)).unwrap();
+    writeln!(out, "{} {{", emit_signature(func, program, opts)).unwrap();
     for (_, fname) in &func.param_drop_flags {
         writeln!(out, "    _Bool {fname} = 1;").unwrap();
     }
@@ -4186,7 +4322,7 @@ fn emit_block_with_thread_ret(
                     collect_pattern_checks(
                         &arm.pattern,
                         &tmp_name,
-                        &program.enums,
+                        program,
                         &mut conds,
                         &mut bindings,
                     );
@@ -4278,7 +4414,7 @@ fn strip_outer_parens(s: &str) -> &str {
 fn collect_pattern_checks(
     pat: &IrPattern,
     access: &str,
-    enums: &[MonoEnumDef],
+    program: &IrProgram,
     conds: &mut Vec<String>,
     bindings: &mut Vec<(String, Type, String)>,
 ) {
@@ -4299,12 +4435,27 @@ fn collect_pattern_checks(
             variant_idx,
             bindings: sub,
         } => {
-            let e = &enums[enum_id.0];
+            let e = &program.enums[enum_id.0];
             let v = &e.variants[*variant_idx];
+            if let Some(handle_ty) = is_handle_niche_option(e) {
+                if v.name == "Some" {
+                    conds.push(format!("{access}.gen != 0U"));
+                    if let Some(sub_pat) = sub.first() {
+                        let hc = c_type(handle_ty, program);
+                        let sub_access = format!(
+                            "((({hc}){{ .idx = ({access}).idx, .gen = ({access}).gen }}))"
+                        );
+                        collect_pattern_checks(sub_pat, &sub_access, program, conds, bindings);
+                    }
+                } else {
+                    conds.push(format!("{access}.gen == 0U"));
+                }
+                return;
+            }
             conds.push(format!("{access}.tag == noor_{}_Tag_{}", e.c_name, v.name));
             for (i, sub_pat) in sub.iter().enumerate() {
                 let sub_access = format!("{access}.payload.v_{}.f{i}", v.name);
-                collect_pattern_checks(sub_pat, &sub_access, enums, conds, bindings);
+                collect_pattern_checks(sub_pat, &sub_access, program, conds, bindings);
             }
         }
     }
@@ -4824,7 +4975,14 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
         } => {
             let e = &program.enums[enum_id.0];
             let v = &e.variants[*variant_idx];
-            if fields.is_empty() {
+            if is_handle_niche_option(e).is_some() {
+                if v.name == "Some" {
+                    let val_c = emit_expr(&fields[0], program);
+                    emit_option_some_c(*enum_id, &val_c, program)
+                } else {
+                    emit_option_none_c(*enum_id, program)
+                }
+            } else if fields.is_empty() {
                 format!("((noor_{}){{ .tag = noor_{}_Tag_{} }})", e.c_name, e.c_name, v.name)
             } else {
                 let inits = fields
@@ -5204,7 +5362,7 @@ mod tests {
         "#,
         );
 
-        assert!(c_code.contains("long long noor_sum(long long noor_x, long long *noor_y)"));
+        assert!(c_code.contains("long long noor_sum(long long noor_x, long long *restrict noor_y)"));
         assert!(c_code.contains("(*noor_y) += noor_x;"));
         assert!(c_code.contains("noor_sum(5LL, &noor_total)"));
         assert!(c_code.contains("printf(\"%lld\\n\", noor_res);"));
@@ -5300,5 +5458,44 @@ mod tests {
         assert!(c_code.contains("sizeof(noor_String) == 24"));
         assert!(c_code.contains("long long *__noor_data_"));
         assert!(c_code.contains("noor_list_at_List__Int"));
+    }
+
+    #[test]
+    fn emits_verified_restrict_and_option_handle_niche_layout() {
+        let src = r#"
+            struct Holder {
+                s: Shared<Int>,
+            }
+            struct Node {
+                val: Int,
+                next: Option<Handle<Node>>,
+            }
+            fun bump_safe(mut x: Int) { x += 1; }
+            fun touch_shared(mut h: Holder) {
+                h.s.with(|v| { println(v); });
+            }
+            fun main() {
+                let mut pool = Pool<Node>.new();
+                let a = pool.insert(Node { val: 1, next: None });
+                let mut n = 0;
+                bump_safe(mut n);
+                let mut h = Holder { s: Shared.new(7) };
+                touch_shared(mut h);
+                let _ = a;
+            }
+        "#;
+
+        let (c_restrict, _) = crate::compile_to_c_with_options(src, true).unwrap();
+        assert!(c_restrict.contains("long long *restrict noor_x"));
+        assert!(
+            !c_restrict.contains("noor_Holder *restrict"),
+            "parameter containing Shared<T> must not emit restrict"
+        );
+        assert!(c_restrict.contains("struct noor_Option__Handle__Node {\n    unsigned int idx;\n    unsigned int gen;\n};"));
+        assert!(!c_restrict.contains("noor_Option__Handle__Node_Tag"));
+
+        let (c_no_restrict, _) = crate::compile_to_c_with_options(src, false).unwrap();
+        assert!(c_no_restrict.contains("long long *noor_x)"));
+        assert!(!c_no_restrict.contains("restrict"));
     }
 }

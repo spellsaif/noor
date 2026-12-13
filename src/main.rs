@@ -8,8 +8,16 @@ use std::process::{Command, ExitCode};
 enum Mode {
     Tokens,
     Ast,
-    Build { release: bool, cc: Option<String> },
-    Run { release: bool, cc: Option<String> },
+    Build {
+        release: bool,
+        no_restrict: bool,
+        cc: Option<String>,
+    },
+    Run {
+        release: bool,
+        no_restrict: bool,
+        cc: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -25,7 +33,7 @@ fn main() -> ExitCode {
 fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
+            "Usage:\n  {0} run [--release] [--no-restrict] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--no-restrict] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
             args[0]
         )
     };
@@ -43,6 +51,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
 
     let mut inspect_mode: Option<&str> = None;
     let mut release = false;
+    let mut no_restrict = false;
     let mut cc: Option<String> = None;
     let mut input_path: Option<String> = None;
 
@@ -51,6 +60,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
             "--tokens" => inspect_mode = Some("tokens"),
             "--ast" => inspect_mode = Some("ast"),
             "--release" => release = true,
+            "--no-restrict" => no_restrict = true,
             "--cc" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -75,8 +85,16 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let mode = match inspect_mode {
         Some("tokens") => Mode::Tokens,
         Some("ast") => Mode::Ast,
-        _ if subcmd == "run" => Mode::Run { release, cc },
-        _ => Mode::Build { release, cc },
+        _ if subcmd == "run" => Mode::Run {
+            release,
+            no_restrict,
+            cc,
+        },
+        _ => Mode::Build {
+            release,
+            no_restrict,
+            cc,
+        },
     };
 
     Ok((mode, path))
@@ -115,8 +133,27 @@ fn run_cli() -> Result<u8, String> {
     // Stage 4: Lowered Ownership IR & Drop Insertion
     let ir = ir::lower_and_check(&typed)?;
 
+    let (release, no_restrict, cc_override, should_run) = match mode {
+        Mode::Build {
+            release,
+            no_restrict,
+            cc,
+        } => (release, no_restrict, cc, false),
+        Mode::Run {
+            release,
+            no_restrict,
+            cc,
+        } => (release, no_restrict, cc, true),
+        _ => unreachable!(),
+    };
+
     // Stage 5: Codegen (IrProgram -> minimal C)
-    let c_code = codegen::emit_program(&ir);
+    let c_code = codegen::emit_program_with_options(
+        &ir,
+        codegen::CodegenOptions {
+            emit_restrict: !no_restrict,
+        },
+    );
 
     fs::create_dir_all("build")
         .map_err(|e| format!("Could not create 'build' directory: {e}"))?;
@@ -126,11 +163,6 @@ fn run_cli() -> Result<u8, String> {
 
     // Stage 5: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
-    let (release, cc_override, should_run) = match mode {
-        Mode::Build { release, cc } => (release, cc, false),
-        Mode::Run { release, cc } => (release, cc, true),
-        _ => unreachable!(),
-    };
 
     compile_c(c_path, &bin_path, release, should_run, use_pthread, cc_override.as_deref())?;
 
