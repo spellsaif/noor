@@ -1,0 +1,47 @@
+struct Profile {
+    age: Int,
+    score: Float,
+}
+
+struct Settings {
+    level: Int,
+}
+
+struct User {
+    profile: Profile,
+    settings: Settings,
+}
+
+impl Profile {
+    fun new(age: Int, score: Float) Profile {
+        return Profile { age: age, score: score };
+    }
+
+    fun birthday(mut self) {
+        self.age += 1;
+    }
+
+    fun is_adult(in self) Bool {
+        return self.age >= 18;
+    }
+}
+
+fun upgrade(mut age: Int, mut level: Int) {
+    age += 5;
+    level += 2;
+}
+
+fun main() {
+    let mut user = User {
+        profile: Profile.new(20, 9.5),
+        settings: Settings { level: 1 },
+    };
+
+    user.profile.birthday();
+    upgrade(mut user.profile.age, mut user.settings.level);
+
+    println(user.profile.age);
+    println(user.profile.score);
+    println(user.settings.level);
+    println(user.profile.is_adult());
+}
