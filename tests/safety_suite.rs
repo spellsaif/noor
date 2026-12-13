@@ -828,3 +828,633 @@ fn runtime_panics_safely_on_with_pair_mut_same_index_and_oob() {
         String::from_utf8_lossy(&out2.stdout).contains("noor panic: list index out of bounds")
     );
 }
+
+#[test]
+fn rejects_arena_escaping_and_non_trivial_drop_allocations() {
+    assert_compile_fails(
+        "bind Arena.new outside with",
+        "fun main() { let a = Arena.new(); }",
+        "`Arena.new()` can only be used inside `with Arena.new() |arena| { ... }`",
+    );
+    assert_compile_fails(
+        "store Arena in struct",
+        "struct Bad { a: Arena, } fun main() {}",
+        "scoped `Arena` cannot be stored",
+    );
+    assert_compile_fails(
+        "store Arena in List",
+        "fun main() { let xs = List<Arena>.new(); }",
+        "cannot store scoped `Arena` inside `List`",
+    );
+    assert_compile_fails(
+        "return Arena from fn",
+        "fun bad(a: Arena) Arena { return a; } fun main() {}",
+        "functions cannot return scoped `Arena`",
+    );
+    assert_compile_fails(
+        "mut Arena param",
+        "fun bad(mut a: Arena) {} fun main() {}",
+        "can only use `in` mode",
+    );
+    assert_compile_fails(
+        "clone Arena",
+        "fun main() { with Arena.new() |a| { let b = a.clone(); } }",
+        "type 'Arena' has no method 'clone'",
+    );
+    assert_compile_fails(
+        "alloc String in Arena (not TrivialDrop)",
+        r#"
+            fun main() {
+                with Arena.new() |a| {
+                    let r = a.alloc("not trivial");
+                }
+            }
+        "#,
+        "TrivialDrop",
+    );
+    assert_compile_fails(
+        "alloc struct with String in Arena",
+        r#"
+            struct HasStr { name: String, }
+            fun main() {
+                with Arena.new() |a| {
+                    let r = a.alloc(HasStr { name: "hi" });
+                }
+            }
+        "#,
+        "TrivialDrop",
+    );
+    assert_compile_fails(
+        "alloc struct with custom drop in Arena",
+        r#"
+            struct Guarded { id: Int, }
+            impl Guarded {
+                fun drop(mut self) { println(self.id); }
+            }
+            fun main() {
+                with Arena.new() |a| {
+                    let r = a.alloc(Guarded { id: 1 });
+                }
+            }
+        "#,
+        "TrivialDrop",
+    );
+    assert_compile_fails(
+        "ArenaRef over non-TrivialDrop",
+        "fun take(r: ArenaRef<List<Int>>) {} fun main() {}",
+        "TrivialDrop",
+    );
+}
+
+#[test]
+fn asan_span_arena_bulk_teardown_and_early_return_cleanup() {
+    let src = r#"
+        struct Node { val: Int, tag: Span, }
+
+        fun early_return_from_with(cond: Bool) String {
+            with Arena.new() |scratch| {
+                let s1 = scratch.alloc_str("long-arena-string-payload-over-twenty-three-bytes!!");
+                let s2 = scratch.alloc_str("second-entry-long-heap-payload-over-23-bytes!");
+                if cond {
+                    return scratch.slice(s1);
+                }
+                return scratch.slice(s2);
+            }
+            return "";
+        }
+
+        fun test_while_break_with() Int {
+            let mut sum = 0;
+            let mut step = 0;
+            while step < 3 {
+                with Arena.new() |scratch| {
+                    let r = scratch.alloc(Node { val: 10 + step, tag: Span.new(0, 1) });
+                    sum += scratch.get(r).val;
+                    if step == 1 {
+                        break;
+                    }
+                }
+                step += 1;
+            }
+            return sum;
+        }
+
+        fun main() {
+            let text = "hello-noor-arena-and-span-world";
+            let sp = Span.new(6, 4);
+            println(text.slice(sp));
+            println(sp.start);
+            println(sp.len());
+
+            println(early_return_from_with(true));
+            println(early_return_from_with(false));
+            println(test_while_break_with());
+
+            with Arena.new() |big| {
+                let mut refs = List<ArenaRef<Node>>.new();
+                let mut i = 0;
+                while i < 400 {
+                    let sp_i = big.alloc_str("item");
+                    refs.push(big.alloc(Node { val: i, tag: sp_i }));
+                    i += 1;
+                }
+                big.with_mut(refs[399], |mut n| {
+                    n.val += 1000;
+                });
+                big.set(refs[0], Node { val: 777, tag: Span.new(0, 4) });
+                println(big.get(refs[0]).val);
+                println(big.get(refs[399]).val);
+                println(big.slice(big.get(refs[0]).tag));
+            }
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        "noor\n6\n4\nlong-arena-string-payload-over-twenty-three-bytes!!\nsecond-entry-long-heap-payload-over-23-bytes!\n21\n777\n1399\nitem\n"
+    );
+}
+
+#[test]
+fn runtime_panics_safely_on_span_oob_and_stale_arena_ref() {
+    let bad_slice = r#"
+        fun main() {
+            let s = "abc";
+            println(s.slice(Span.new(1, 5)));
+        }
+    "#;
+    let out1 = compile_and_run_asan(bad_slice);
+    assert!(!out1.status.success());
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("noor panic: span out of bounds"));
+
+    let bad_span = r#"
+        fun main() {
+            let sp = Span.new(-1, 2);
+            println(sp.start);
+        }
+    "#;
+    let out2 = compile_and_run_asan(bad_span);
+    assert!(!out2.status.success());
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("noor panic: invalid span"));
+
+    let stale_ref = r#"
+        struct Point { x: Int, y: Int, }
+        fun make_ref() ArenaRef<Point> {
+            with Arena.new() |a1| {
+                return a1.alloc(Point { x: 1, y: 2 });
+            }
+            return ArenaRef_dummy();
+        }
+        fun ArenaRef_dummy() ArenaRef<Point> {
+            with Arena.new() |a| {
+                return a.alloc(Point { x: 0, y: 0 });
+            }
+            with Arena.new() |b| {
+                return b.alloc(Point { x: 0, y: 0 });
+            }
+        }
+        fun main() {
+            let r = make_ref();
+            with Arena.new() |a2| {
+                let p = a2.get(r);
+                println(p.x);
+            }
+        }
+    "#;
+    let out3 = compile_and_run_asan(stale_ref);
+    assert!(!out3.status.success());
+    assert!(
+        String::from_utf8_lossy(&out3.stdout).contains("noor panic: stale or invalid ArenaRef")
+    );
+}
+
+#[test]
+fn rejects_invalid_map_keys_immutability_aliasing_and_moves() {
+    assert_compile_fails(
+        "float key in Map",
+        "fun main() { let m = Map<Float, Int>.new(); }",
+        "`Map` key type must be",
+    );
+    assert_compile_fails(
+        "insert on immutable Map",
+        "fun main() { let m = Map<Int, Int>.new(); m.insert(1, 2); }",
+        "immutable binding",
+    );
+    assert_compile_fails(
+        "with_mut on immutable Map",
+        "fun main() { let m = Map<Int, Int>.new(); m.with_mut(1, |mut v| { v += 1; }); }",
+        "immutable binding",
+    );
+    assert_compile_fails(
+        "aliasing inside Map.with callback",
+        r#"
+            fun main() {
+                let mut m = Map<Int, Int>.new();
+                m.with(1, |v| {
+                    m.insert(2, v);
+                });
+            }
+        "#,
+        "aliasing violation",
+    );
+    assert_compile_fails(
+        "aliasing inside Map.with_mut callback",
+        r#"
+            fun main() {
+                let mut m = Map<Int, Int>.new();
+                m.with_mut(1, |mut v| {
+                    if m.contains(2) { v += 1; }
+                });
+            }
+        "#,
+        "aliasing violation",
+    );
+    assert_compile_fails(
+        "use-after-move of key passed to Map.insert",
+        r#"
+            fun main() {
+                let mut m = Map<String, Int>.new();
+                let k = "long-heap-key-string-over-twenty-three-bytes".clone();
+                m.insert(move k, 7);
+                println(k);
+            }
+        "#,
+        "use of moved",
+    );
+}
+
+#[test]
+fn asan_flat_map_robin_hood_upsert_remove_and_clone() {
+    let src = r#"
+        fun make_key(i: Int) String {
+            if i % 2 == 0 {
+                return "even-long-map-key-over-twenty-three-bytes-" + "aaaa";
+            }
+            return "odd-long-map-key-over-twenty-three-bytes-" + "bbbb";
+        }
+
+        fun main() {
+            let mut m = Map<String, String>.new();
+            let k1 = "alpha-heap-map-key-over-twenty-three-bytes!".clone();
+            let k2 = "beta-heap-map-key-over-twenty-three-bytes!!".clone();
+            let k3 = "gamma-heap-map-key-over-twenty-three-bytes!".clone();
+
+            m.insert(k1.clone(), "initial-alpha-value-over-twenty-three-bytes".clone());
+            // Overwrite k1 checks old key/val drops cleanly.
+            m.insert(k1.clone(), "updated-alpha-value-over-twenty-three-bytes".clone());
+
+            m.upsert(k2.clone(), "default-beta-over-twenty-three-bytes!!".clone(), |mut v| {
+                v = "should-not-run-on-insert".clone();
+            });
+            m.upsert(k2.clone(), "unused-default-over-twenty-three-bytes!!".clone(), |mut v| {
+                v = v + "-appended";
+            });
+
+            m.with(k1, |v| { println(v); });
+            m.with(k2, |v| { println(v); });
+
+            // Numeric Robin Hood stress with growths + backward-shift remove.
+            let mut nums = Map<Int, String>.new();
+            let mut i = 0;
+            while i < 64 {
+                nums.insert(i * 17, "value-over-twenty-three-bytes-for-heap-drop".clone());
+                i += 1;
+            }
+            let mut j = 0;
+            while j < 64 {
+                if j % 2 == 0 {
+                    match nums.remove(j * 17) {
+                        Some(_) => {},
+                        None => println(-999),
+                    }
+                }
+                j += 1;
+            }
+            println(nums.len());
+            println(nums.contains(17));
+            println(nums.contains(34));
+
+            let mut cloned = nums.clone();
+            cloned.with_mut(17, |mut s| {
+                s = "cloned-only-heap-mutation-over-twenty-three-bytes".clone();
+            });
+            nums.with(17, |s| { println(s); });
+            cloned.with(17, |s| { println(s); });
+
+            // Also test Span keys and List<String> values.
+            let mut spans = Map<Span, List<String>>.new();
+            let sp = Span.new(1, 3);
+            spans.insert(sp, ["one-heap-elem-over-23-bytes!!", "two-heap-elem-over-23-bytes!!"]);
+            println(spans.contains(Span.new(1, 3)));
+            println(m.contains(k3));
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        "updated-alpha-value-over-twenty-three-bytes\ndefault-beta-over-twenty-three-bytes!!-appended\n32\ntrue\nfalse\nvalue-over-twenty-three-bytes-for-heap-drop\ncloned-only-heap-mutation-over-twenty-three-bytes\ntrue\nfalse\n"
+    );
+}
+
+#[test]
+fn rejects_pool_aliasing_for_borrows_and_moves() {
+    assert_compile_fails(
+        "remove on Pool inside for loop",
+        r#"
+            fun main() {
+                let mut p = Pool<Int>.new();
+                let h = p.insert(1);
+                for x in p {
+                    p.remove(h);
+                }
+            }
+        "#,
+        "borrowed by a `for` loop",
+    );
+    assert_compile_fails(
+        "aliasing inside Pool.with callback",
+        r#"
+            fun main() {
+                let mut p = Pool<Int>.new();
+                let h = p.insert(1);
+                p.with(h, |v| {
+                    p.insert(v);
+                });
+            }
+        "#,
+        "aliasing violation",
+    );
+    assert_compile_fails(
+        "move non-Copy element out of Pool[h]",
+        r#"
+            fun eat(move s: String) {}
+            fun main() {
+                let mut p = Pool<String>.new();
+                let h = p.insert("long-heap-pool-entry-over-twenty-three-bytes!".clone());
+                eat(move p[h]);
+            }
+        "#,
+        "cannot move out of Pool element",
+    );
+    assert_compile_fails(
+        "insert on immutable Pool",
+        "fun main() { let p = Pool<Int>.new(); p.insert(1); }",
+        "immutable binding",
+    );
+}
+
+#[test]
+fn asan_dense_pool_graph_for_mut_remove_and_clone() {
+    let src = r#"
+        struct Node {
+            value: Int,
+            tag: String,
+            next: Option<Handle<Node>>,
+        }
+
+        fun main() {
+            let mut pool = Pool<Node>.new();
+            let a = pool.insert(Node {
+                value: 1,
+                tag: "node-a-heap-string-over-twenty-three-bytes!".clone(),
+                next: None,
+            });
+            let b = pool.insert(Node {
+                value: 2,
+                tag: "node-b-heap-string-over-twenty-three-bytes!".clone(),
+                next: Some(a),
+            });
+            let c = pool.insert(Node {
+                value: 3,
+                tag: "node-c-heap-string-over-twenty-three-bytes!".clone(),
+                next: Some(b),
+            });
+
+            for mut n in pool {
+                n.value *= 10;
+            }
+
+            pool.with_pair_mut(a, c, |mut na, mut nc| {
+                na.value += 5;
+                nc.value += na.value;
+            });
+
+            // Map<Handle<Node>, Int> hashing + equality check.
+            let mut weights = Map<Handle<Node>, Int>.new();
+            weights.insert(a, 100);
+            weights.insert(c, 300);
+            weights.with(c, |w| { println(w); });
+
+            // O(1) swap-remove `b` and drop its removed Node payload cleanly.
+            match pool.remove(b) {
+                Some(removed) => {
+                    println(removed.value);
+                    println(removed.tag);
+                },
+                None => println(-1),
+            }
+            println(pool.contains(b));
+
+            // Reuse free slot with higher generation; old `b` remains stale, `a` & `c` remain valid.
+            let d = pool.insert(Node {
+                value: 40,
+                tag: "node-d-reused-slot-over-twenty-three-bytes".clone(),
+                next: Some(c),
+            });
+            println(pool.contains(b));
+            println(pool.contains(d));
+            println(b == d);
+
+            let cloned = pool.clone();
+            pool.with_mut(c, |mut nc| {
+                nc.tag = "mutated-original-c-over-twenty-three-bytes!!".clone();
+            });
+            pool.with(c, |nc| { println(nc.value); println(nc.tag); });
+            cloned.with(c, |nc| { println(nc.tag); });
+            println(pool[a].value);
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        "300\n20\nnode-b-heap-string-over-twenty-three-bytes!\nfalse\nfalse\ntrue\nfalse\n45\nmutated-original-c-over-twenty-three-bytes!!\nnode-c-heap-string-over-twenty-three-bytes!\n15\n"
+    );
+}
+
+#[test]
+fn runtime_panics_safely_on_stale_pool_handle_and_pair_mut() {
+    let stale = r#"
+        fun main() {
+            let mut p = Pool<Int>.new();
+            let h1 = p.insert(10);
+            match p.remove(h1) {
+                Some(_) => {},
+                None => {},
+            }
+            let h2 = p.insert(20);
+            // Slot reused with bumped generation; `h1` must still panic safely!
+            println(p[h1]);
+            println(p[h2]);
+        }
+    "#;
+    let out1 = compile_and_run_asan(stale);
+    assert!(!out1.status.success());
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("noor panic: stale or invalid Handle"));
+
+    let same = r#"
+        fun main() {
+            let mut p = Pool<Int>.new();
+            let h = p.insert(5);
+            p.with_pair_mut(h, h, |mut a, mut b| {
+                a += b;
+            });
+        }
+    "#;
+    let out2 = compile_and_run_asan(same);
+    assert!(!out2.status.success());
+    assert!(
+        String::from_utf8_lossy(&out2.stdout).contains("noor panic: with_pair_mut handles must be distinct")
+    );
+}
+
+#[test]
+fn rejects_shared_invalid_mutations_non_copy_get_and_weak_direct_new() {
+    assert_compile_fails(
+        "with_mut on immutable Shared",
+        "fun main() { let s = Shared.new(10); s.with_mut(|mut v| { v += 1; }); }",
+        "has no method 'with_mut'",
+    );
+    assert_compile_fails(
+        "non-Copy move required for Shared.new",
+        r#"
+            fun main() {
+                let txt = "owned-heap-string-over-twenty-three-bytes!".clone();
+                let s = Shared.new(txt);
+            }
+        "#,
+        "pass it as `move <place>`",
+    );
+    assert_compile_fails(
+        "Shared.get on non-Copy element",
+        r#"
+            fun main() {
+                let s = Shared.new("long-shared-heap-string-over-23-bytes!!".clone());
+                let x = s.get();
+                println(x);
+            }
+        "#,
+        "cannot copy non-Copy",
+    );
+    assert_compile_fails(
+        "direct Weak.new disallowed",
+        "fun main() { let w = Weak<Int>.new(); }",
+        "`Weak` cannot be constructed directly",
+    );
+    assert_compile_fails(
+        "Shared<Arena> disallowed",
+        "fun main() { with Arena.new() |a| { let s = Shared<Arena>.new(a); } }",
+        "cannot store scoped `Arena` inside `Shared`",
+    );
+}
+
+#[test]
+fn asan_shared_weak_refcounts_upgrade_downgrade_and_self_weak_drop() {
+    let src = r#"
+        struct Config {
+            title: String,
+            items: List<Int>,
+            self_weak: Option<Weak<Config>>,
+        }
+
+        fun make_expired_weak() Weak<Config> {
+            let tmp = Shared.new(Config {
+                title: "temporary-shared-config-over-twenty-three-bytes!".clone(),
+                items: [10, 20, 30],
+                self_weak: None,
+            });
+            println(tmp.strong_count());
+            return tmp.downgrade();
+        }
+
+        fun main() {
+            // 1. Copyable Shared<Int>.get()
+            let count = Shared.new(99);
+            let count2 = count.clone();
+            println(count.strong_count());
+            println(count2.get());
+
+            // 2. Weak.upgrade() fails cleanly after strong owners drop (and frees control block).
+            let expired = make_expired_weak();
+            println(expired.strong_count());
+            match expired.upgrade() {
+                Some(alive) => {
+                    alive.with(|c| { println(c.title); });
+                },
+                None => println(-1),
+            }
+
+            // 3. Live Shared<Config> with zero-clone .with(|c| ...), clone, downgrade & upgrade.
+            let cfg = Shared.new(Config {
+                title: "live-shared-config-heap-string-over-twenty-three-bytes!".clone(),
+                items: [1, 2, 3, 4],
+                self_weak: None,
+            });
+            let weak_cfg = cfg.downgrade();
+            println(cfg.strong_count());
+            println(cfg.weak_count());
+
+            match weak_cfg.upgrade() {
+                Some(upgraded) => {
+                    println(cfg.strong_count());
+                    upgraded.with(|c| {
+                        println(c.title);
+                        println(c.items.len());
+                    });
+                },
+                None => println(-2),
+            }
+            println(cfg.strong_count());
+            println(weak_cfg.weak_count());
+
+            // 4. Child holding Weak<Parent> inside another Shared<Child> (weak-broken hierarchy).
+            let nested = Shared.new(Config {
+                title: "child-holding-weak-backref-over-twenty-three-bytes!".clone(),
+                items: [7, 8],
+                self_weak: Some(weak_cfg.clone()),
+            });
+            println(weak_cfg.weak_count());
+            nested.with(|n| {
+                println(n.items.len());
+            });
+        }
+    "#;
+
+    let (_c_code, warnings) = noor::compile_to_c_with_warnings(src).expect("should compile");
+    assert!(warnings.is_empty(), "unexpected cycle warnings: {warnings:?}");
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        "2\n99\n1\n0\n-1\n1\n1\n2\nlive-shared-config-heap-string-over-twenty-three-bytes!\n4\n1\n1\n2\n2\n"
+    );
+
+    // Verify Tarjan SCC cycle warning heuristic still produces runnable warning-emitting code.
+    let cyclic_src = r#"
+        struct Cycle {
+            val: Int,
+            next: Option<Shared<Cycle>>,
+        }
+        fun main() {
+            let c = Shared.new(Cycle { val: 42, next: None });
+            c.with(|node| { println(node.val); });
+        }
+    "#;
+    let (_cyclic_c, cyclic_warnings) =
+        noor::compile_to_c_with_warnings(cyclic_src).expect("cyclic type compiles with warning");
+    assert_eq!(cyclic_warnings.len(), 1);
+    assert!(cyclic_warnings[0].contains("potential strong reference cycle"));
+    assert_eq!(run_asan_ok(cyclic_src), "42\n");
+}

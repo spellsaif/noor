@@ -1,0 +1,44 @@
+struct Settings {
+    app_name: String,
+    max_conns: Int,
+}
+
+fun make_dropped_weak() Weak<Settings> {
+    let temp = Shared.new(Settings {
+        app_name: "ephemeral-worker-config-heap-string".clone(),
+        max_conns: 8,
+    });
+    return temp.downgrade();
+}
+
+fun main() {
+    let config = Shared.new(Settings {
+        app_name: "noor-gateway-production-cluster-v1".clone(),
+        max_conns: 128,
+    });
+    let mirror = config.clone();
+    let observer = config.downgrade();
+
+    // Immutable Shared<T>: zero-clone borrow via scoped callback.
+    mirror.with(|s| {
+        println(s.app_name);
+        println(s.max_conns);
+    });
+    println(config.strong_count());
+    println(config.weak_count());
+
+    // Weak.upgrade() succeeds while at least one Shared strong handle exists.
+    match observer.upgrade() {
+        Some(upgraded) => {
+            println(upgraded.strong_count());
+        },
+        None => println(-1),
+    }
+
+    // Weak.upgrade() safely returns None once all strong Shared handles have dropped.
+    let stale = make_dropped_weak();
+    match stale.upgrade() {
+        Some(_) => println(1),
+        None => println(0),
+    }
+}

@@ -1,0 +1,38 @@
+struct TokenSpan {
+    kind: Int,
+    span: Span,
+}
+
+fun push_token(arena: Arena, in text: String, start: Int, len: Int, kind: Int, mut out: List<ArenaRef<TokenSpan>>) {
+    let sub = text.slice(Span.new(start, len));
+    let sp = arena.alloc_str(sub);
+    let tok_ref = arena.alloc(TokenSpan { kind: kind, span: sp });
+    out.push(tok_ref);
+}
+
+fun main() {
+    let raw = "let answer = 42;";
+    let mut out_words = List<String>.new();
+
+    with Arena.new() |scratch| {
+        let mut tokens = List<ArenaRef<TokenSpan>>.new();
+        push_token(scratch, raw, 0, 3, 1, mut tokens);
+        push_token(scratch, raw, 4, 6, 2, mut tokens);
+        push_token(scratch, raw, 13, 2, 3, mut tokens);
+
+        scratch.with_mut(tokens[2], |mut t| {
+            t.kind = 99;
+        });
+
+        for tok_ref in tokens {
+            let tok = scratch.get(tok_ref);
+            println(tok.kind);
+            out_words.push(scratch.slice(tok.span));
+        }
+        println(scratch.bytes_used());
+    }
+
+    for w in out_words {
+        println(w);
+    }
+}
