@@ -1,17 +1,32 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Int(i64),
+    Float(f64),
     Ident(String),
 
+    Fun,
     Let,
+    Mut,
+    In,
+    Return,
+    If,
+    Else,
+    While,
+    Break,
+    Continue,
     True,
     False,
 
     Plus,
+    PlusEqual,
     Minus,
+    MinusEqual,
     Star,
+    StarEqual,
     Slash,
+    SlashEqual,
     Percent,
+    PercentEqual,
 
     Equal,
     EqualEqual,
@@ -21,17 +36,21 @@ pub enum TokenKind {
     LessEqual,
     Greater,
     GreaterEqual,
+    AndAnd,
+    OrOr,
 
     LParen,
     RParen,
-
+    LBrace,
+    RBrace,
+    Comma,
+    Colon,
     Semicolon,
-    Newline,
 
-    Eof
+    Eof,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,
     pub line: usize,
@@ -64,23 +83,26 @@ impl Lexer {
         self.chars.get(self.pos).copied()
     }
 
+    fn peek_next(&self) -> Option<char> {
+        self.chars.get(self.pos + 1).copied()
+    }
+
     fn advance(&mut self) -> Option<char> {
         let ch = *self.chars.get(self.pos)?;
         self.pos += 1;
         if ch == '\n' {
             self.line += 1;
-            self.col = 1; 
+            self.col = 1;
         } else {
             self.col += 1;
         }
-
         Some(ch)
     }
 
     fn match_char(&mut self, expected: char) -> bool {
         if self.peek() == Some(expected) {
             self.advance();
-            true 
+            true
         } else {
             false
         }
@@ -95,17 +117,44 @@ impl Lexer {
             let ch = self.advance().unwrap();
 
             let kind = match ch {
-                ' ' | '\t' | '\r' => continue,
+                ' ' | '\t' | '\r' | '\n' => continue,
 
-                '\n' => TokenKind::Newline,
                 ';' => TokenKind::Semicolon,
+                ':' => TokenKind::Colon,
+                ',' => TokenKind::Comma,
                 '(' => TokenKind::LParen,
                 ')' => TokenKind::RParen,
+                '{' => TokenKind::LBrace,
+                '}' => TokenKind::RBrace,
 
-                '+' => TokenKind::Plus,
-                '-' => TokenKind::Minus,
-                '*' => TokenKind::Star,
-                '%' => TokenKind::Percent,
+                '+' => {
+                    if self.match_char('=') {
+                        TokenKind::PlusEqual
+                    } else {
+                        TokenKind::Plus
+                    }
+                }
+                '-' => {
+                    if self.match_char('=') {
+                        TokenKind::MinusEqual
+                    } else {
+                        TokenKind::Minus
+                    }
+                }
+                '*' => {
+                    if self.match_char('=') {
+                        TokenKind::StarEqual
+                    } else {
+                        TokenKind::Star
+                    }
+                }
+                '%' => {
+                    if self.match_char('=') {
+                        TokenKind::PercentEqual
+                    } else {
+                        TokenKind::Percent
+                    }
+                }
 
                 '/' => {
                     if self.match_char('/') {
@@ -116,6 +165,8 @@ impl Lexer {
                             self.advance();
                         }
                         continue;
+                    } else if self.match_char('=') {
+                        TokenKind::SlashEqual
                     } else {
                         TokenKind::Slash
                     }
@@ -139,14 +190,32 @@ impl Lexer {
                     if self.match_char('=') {
                         TokenKind::LessEqual
                     } else {
-                        TokenKind::Less 
+                        TokenKind::Less
                     }
                 }
                 '>' => {
                     if self.match_char('=') {
                         TokenKind::GreaterEqual
                     } else {
-                        TokenKind::Greater 
+                        TokenKind::Greater
+                    }
+                }
+                '&' => {
+                    if self.match_char('&') {
+                        TokenKind::AndAnd
+                    } else {
+                        return Err(format!(
+                            "line {start_line}, col {start_col}: unexpected character '&' (did you mean '&&'?)"
+                        ));
+                    }
+                }
+                '|' => {
+                    if self.match_char('|') {
+                        TokenKind::OrOr
+                    } else {
+                        return Err(format!(
+                            "line {start_line}, col {start_col}: unexpected character '|' (did you mean '||'?)"
+                        ));
                     }
                 }
 
@@ -159,7 +228,6 @@ impl Lexer {
                         "line {start_line}, col {start_col}: unexpected character '{other}'"
                     ));
                 }
-
             };
 
             tokens.push(Token {
@@ -178,10 +246,10 @@ impl Lexer {
         Ok(tokens)
     }
 
-
     fn scan_number(&mut self, first: char, line: usize, col: usize) -> Result<TokenKind, String> {
         let mut text = String::new();
         text.push(first);
+        let mut is_float = false;
 
         while let Some(c) = self.peek() {
             if c.is_ascii_digit() {
@@ -189,17 +257,26 @@ impl Lexer {
                 self.advance();
             } else if c == '_' {
                 self.advance();
+            } else if c == '.' && !is_float && self.peek_next().is_some_and(|n| n.is_ascii_digit()) {
+                is_float = true;
+                text.push(c);
+                self.advance();
             } else {
                 break;
             }
         }
 
-        let value = text.parse::<i64>()
-            .map_err(|_| {
+        if is_float {
+            let value = text.parse::<f64>().map_err(|_| {
+                format!("line {line}, col {col}: invalid float literal '{text}'")
+            })?;
+            Ok(TokenKind::Float(value))
+        } else {
+            let value = text.parse::<i64>().map_err(|_| {
                 format!("line {line}, col {col}: integer literal '{text}' is too large for 64-bit Int")
             })?;
-
-        Ok(TokenKind::Int(value))
+            Ok(TokenKind::Int(value))
+        }
     }
 
     fn scan_identifier(&mut self, first: char) -> TokenKind {
@@ -216,10 +293,19 @@ impl Lexer {
         }
 
         match text.as_str() {
+            "fun" => TokenKind::Fun,
             "let" => TokenKind::Let,
+            "mut" => TokenKind::Mut,
+            "in" => TokenKind::In,
+            "return" => TokenKind::Return,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "while" => TokenKind::While,
+            "break" => TokenKind::Break,
+            "continue" => TokenKind::Continue,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
-            _ => TokenKind::Ident(text)
+            _ => TokenKind::Ident(text),
         }
     }
 }
@@ -237,38 +323,54 @@ mod tests {
     }
 
     #[test]
-    fn lexes_let_and_math_expression() {
-        let src = "let math = 10 + 2 * 3";
+    fn lexes_function_signature_and_semicolons() {
+        let src = "fun sum(in x: Int, mut y: Int) Int {\n    y += x;\n    return y;\n}";
         assert_eq!(
             kinds(src),
             vec![
-                TokenKind::Let,
-                TokenKind::Ident("math".to_string()),
-                TokenKind::Equal,
-                TokenKind::Int(10),
-                TokenKind::Plus,
-                TokenKind::Int(2),
-                TokenKind::Star,
-                TokenKind::Int(3),
+                TokenKind::Fun,
+                TokenKind::Ident("sum".to_string()),
+                TokenKind::LParen,
+                TokenKind::In,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Colon,
+                TokenKind::Ident("Int".to_string()),
+                TokenKind::Comma,
+                TokenKind::Mut,
+                TokenKind::Ident("y".to_string()),
+                TokenKind::Colon,
+                TokenKind::Ident("Int".to_string()),
+                TokenKind::RParen,
+                TokenKind::Ident("Int".to_string()),
+                TokenKind::LBrace,
+                TokenKind::Ident("y".to_string()),
+                TokenKind::PlusEqual,
+                TokenKind::Ident("x".to_string()),
+                TokenKind::Semicolon,
+                TokenKind::Return,
+                TokenKind::Ident("y".to_string()),
+                TokenKind::Semicolon,
+                TokenKind::RBrace,
                 TokenKind::Eof,
             ]
         );
     }
 
     #[test]
-    fn lexes_two_char_operators_and_comments() {
-        let src = "// check bounds\n10 <= 20 != false == true";
+    fn lexes_floats_logic_and_comments() {
+        let src = "// check bounds\n10.5 <= 20.0 && !false || true;";
         assert_eq!(
             kinds(src),
             vec![
-                TokenKind::Newline,
-                TokenKind::Int(10),
+                TokenKind::Float(10.5),
                 TokenKind::LessEqual,
-                TokenKind::Int(20),
-                TokenKind::BangEqual,
+                TokenKind::Float(20.0),
+                TokenKind::AndAnd,
+                TokenKind::Bang,
                 TokenKind::False,
-                TokenKind::EqualEqual,
+                TokenKind::OrOr,
                 TokenKind::True,
+                TokenKind::Semicolon,
                 TokenKind::Eof,
             ]
         );
@@ -276,12 +378,13 @@ mod tests {
 
     #[test]
     fn respects_maximal_munch_for_keywords() {
-        // "letter" starts with "let", but must be ONE identifier!
         assert_eq!(
-            kinds("letter true_value"),
+            kinds("letter funny input mutability"),
             vec![
                 TokenKind::Ident("letter".to_string()),
-                TokenKind::Ident("true_value".to_string()),
+                TokenKind::Ident("funny".to_string()),
+                TokenKind::Ident("input".to_string()),
+                TokenKind::Ident("mutability".to_string()),
                 TokenKind::Eof,
             ]
         );
@@ -289,8 +392,7 @@ mod tests {
 
     #[test]
     fn tracks_line_and_column_positions() {
-        let tokens = tokenize("let x = 1\n  x + 2").unwrap();
-        // 'x' on line 2 starts at column 3 (after two spaces)
+        let tokens = tokenize("let x = 1;\n  x + 2;").unwrap();
         let second_x = &tokens[5];
         assert_eq!(second_x.kind, TokenKind::Ident("x".to_string()));
         assert_eq!(second_x.line, 2);
@@ -299,7 +401,7 @@ mod tests {
 
     #[test]
     fn reports_unexpected_character_with_location() {
-        let err = tokenize("let x = @").unwrap_err();
+        let err = tokenize("let x = @;").unwrap_err();
         assert!(err.contains("line 1, col 9"));
         assert!(err.contains("'@'"));
     }
