@@ -7,9 +7,9 @@ use crate::ir::{
     IrParam, IrPattern, IrProgram, IrStmt,
 };
 use crate::typecheck::{
-    CallbackSig, ChannelId, EnumId, MapId, MonoChannelDef, MonoEnumDef, MonoListDef, MonoMapDef,
-    MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoSharedDef,
-    MonoStructDef, MonoThreadDef, MonoWeakDef, PoolId, Type, TypeDecl, WeakId,
+    CallbackSig, ChannelId, EnumId, ExternAbiType, MapId, MonoChannelDef, MonoEnumDef, MonoListDef,
+    MonoMapDef, MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef,
+    MonoSharedDef, MonoStructDef, MonoThreadDef, MonoWeakDef, PoolId, Type, TypeDecl, WeakId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,8 +34,19 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     if uses_pthread(program) {
         writeln!(out, "#include <pthread.h>").unwrap();
     }
+    let has_file = uses_file(program);
+    if has_file {
+        writeln!(out, "#include <stdio.h>").unwrap();
+    }
     writeln!(out, "extern int printf(const char *fmt, ...);").unwrap();
-    let uses_alloc = uses_string_or_list(program);
+    let has_ptr_ops = uses_ptr_ops(program);
+    let has_args = uses_args(program);
+    let has_with_cstr = uses_with_cstr(program);
+    let uses_alloc = uses_string_or_list(program)
+        || has_file
+        || has_ptr_ops
+        || has_args
+        || has_with_cstr;
     if uses_alloc {
         writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
         writeln!(out, "#ifdef NOOR_USE_MIMALLOC").unwrap();
@@ -53,24 +64,62 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
         writeln!(out, "extern void *memset(void *dst, int c, noor_usize n);").unwrap();
         writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
-        writeln!(out, "extern int fflush(void *stream);").unwrap();
+        if !has_file {
+            writeln!(out, "extern int fflush(void *stream);").unwrap();
+        }
         writeln!(out, "extern void abort(void);").unwrap();
         writeln!(out).unwrap();
         emit_panic_macro_and_fn(&mut out);
     } else if !program.decl_order.is_empty()
         || !program.callbacks.is_empty()
         || !program.arena_refs.is_empty()
+        || !program.externs.is_empty()
     {
+        if !program.externs.is_empty() {
+            writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
+        }
         writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
         writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
         writeln!(out, "#else").unwrap();
         writeln!(out, "#define NOOR_UNUSED").unwrap();
         writeln!(out, "#endif").unwrap();
     }
+    if has_args {
+        writeln!(out, "static int __noor_argc = 0;").unwrap();
+        writeln!(out, "static char **__noor_argv = (char **)0;").unwrap();
+    }
+    if !program.externs.is_empty() {
+        writeln!(out).unwrap();
+        for ext in &program.externs {
+            let ret_c = abi_c_type(ext.return_abi);
+            let params_c = if ext.params.is_empty() {
+                "void".to_string()
+            } else {
+                ext.params
+                    .iter()
+                    .map(|(_, abi, _)| abi_c_type(*abi).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(out, "extern {ret_c} {}({params_c});", ext.name).unwrap();
+        }
+    }
     writeln!(out).unwrap();
 
-    if uses_string(program) {
+    if uses_string(program) || has_file || has_ptr_ops || has_args || has_with_cstr {
         emit_string_runtime(&mut out);
+    }
+    if has_file {
+        writeln!(out, "typedef struct noor_File {{ void *fp; }} noor_File;").unwrap();
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fclose((FILE *)f->fp); f->fp = (void *)0; }} }}"
+        )
+        .unwrap();
+        writeln!(out).unwrap();
+    }
+    if has_ptr_ops {
+        emit_ptr_runtime(&mut out);
     }
 
     if uses_span(program) || uses_arena(program) {
@@ -597,6 +646,13 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         emit_arena_ref_helpers(&mut out, ar, program);
     }
 
+    if has_file {
+        emit_file_runtime_helpers(&mut out, program);
+    }
+    if has_args {
+        emit_args_runtime_helpers(&mut out, program);
+    }
+
     // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.
     for cb in &program.callbacks {
         emit_callback_def(&mut out, cb, program, opts);
@@ -621,7 +677,13 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         .map(|f| f.return_type)
         .unwrap_or(Type::Void);
 
-    writeln!(out, "int main(void) {{").unwrap();
+    if has_args {
+        writeln!(out, "int main(int __argc, char **__argv) {{").unwrap();
+        writeln!(out, "    __noor_argc = __argc;").unwrap();
+        writeln!(out, "    __noor_argv = __argv;").unwrap();
+    } else {
+        writeln!(out, "int main(void) {{").unwrap();
+    }
     if main_ret == Type::Int {
         writeln!(out, "    return (int)noor_main();").unwrap();
     } else {
@@ -808,6 +870,571 @@ fn emit_string_runtime(out: &mut String) {
     )
     .unwrap();
     writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_str_byte_at(const noor_String *s, long long idx) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long n = noor_str_len(s); if (NOOR_UNLIKELY(idx < 0LL || idx >= n)) noor_panic(\"String.byte_at index out of bounds\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return (long long)(unsigned char)noor_str_ptr(s)[idx];"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline char *noor_dup_cstr(noor_String s) {{"
+    )
+    .unwrap();
+    writeln!(out, "    long long n = noor_str_len(&s);").unwrap();
+    writeln!(out, "    char *buf = (char *)malloc((noor_usize)(n + 1LL));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!buf)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(
+        out,
+        "    if (n > 0LL) memcpy(buf, noor_str_ptr(&s), (noor_usize)n);"
+    )
+    .unwrap();
+    writeln!(out, "    buf[n] = '\\0';").unwrap();
+    writeln!(out, "    return buf;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_str_with_cstr(noor_String s, void *__env, void (*__cb)(void *, void *)) {{"
+    )
+    .unwrap();
+    writeln!(out, "    long long n = noor_str_len(&s);").unwrap();
+    writeln!(out, "    if (n <= 23LL) {{").unwrap();
+    writeln!(out, "        char stack_buf[24];").unwrap();
+    writeln!(
+        out,
+        "        if (n > 0LL) memcpy(stack_buf, noor_str_ptr(&s), (noor_usize)n);"
+    )
+    .unwrap();
+    writeln!(out, "        stack_buf[n] = '\\0';").unwrap();
+    writeln!(out, "        __cb(__env, (void *)stack_buf);").unwrap();
+    writeln!(out, "    }} else {{").unwrap();
+    writeln!(out, "        char *heap_buf = noor_dup_cstr(s);").unwrap();
+    writeln!(out, "        __cb(__env, (void *)heap_buf);").unwrap();
+    writeln!(out, "        free(heap_buf);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn abi_c_type(abi: ExternAbiType) -> &'static str {
+    match abi {
+        ExternAbiType::Int => "long long",
+        ExternAbiType::CInt => "int",
+        ExternAbiType::CUsize => "noor_usize",
+        ExternAbiType::Float => "double",
+        ExternAbiType::Bool => "_Bool",
+        ExternAbiType::Ptr => "void *",
+        ExternAbiType::CStr => "const char *",
+        ExternAbiType::Void => "void",
+    }
+}
+
+fn emit_ptr_runtime(out: &mut String) {
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void *noor_ptr_offset(void *p, long long bytes) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p && bytes != 0LL)) noor_panic(\"null pointer offset\");"
+    )
+    .unwrap();
+    writeln!(out, "    return p ? (void *)((char *)p + bytes) : (void *)0;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_ptr_read_byte(const void *p) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p)) noor_panic(\"null pointer dereference\");"
+    )
+    .unwrap();
+    writeln!(out, "    return (long long)*(const unsigned char *)p;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_ptr_write_byte(void *p, long long b) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p)) noor_panic(\"null pointer dereference\");"
+    )
+    .unwrap();
+    writeln!(out, "    *(unsigned char *)p = (unsigned char)b;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_ptr_read_int(const void *p) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p)) noor_panic(\"null pointer dereference\");"
+    )
+    .unwrap();
+    writeln!(out, "    long long v; memcpy(&v, p, sizeof(long long)); return v;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_ptr_write_int(void *p, long long v) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p)) noor_panic(\"null pointer dereference\");"
+    )
+    .unwrap();
+    writeln!(out, "    memcpy(p, &v, sizeof(long long));").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_ptr_to_string(const void *p) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!p)) noor_panic(\"null pointer passed to Ptr.to_string\");"
+    )
+    .unwrap();
+    writeln!(out, "    const char *s = (const char *)p;").unwrap();
+    writeln!(out, "    unsigned long long n = 0ULL; while (s[n] != '\\0') n++;").unwrap();
+    writeln!(out, "    return noor_str_from_bytes(s, n);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn any_ir_expr_matches(expr: &IrExpr, pred: &dyn Fn(&IrExpr) -> bool) -> bool {
+    if pred(expr) {
+        return true;
+    }
+    match &expr.kind {
+        IrExprKind::FieldAccess { base, .. }
+        | IrExprKind::Unary { expr: base, .. }
+        | IrExprKind::Clone { expr: base }
+        | IrExprKind::Println { arg: base }
+        | IrExprKind::StringLen { expr: base }
+        | IrExprKind::ListLen { expr: base }
+        | IrExprKind::SpanStart { expr: base }
+        | IrExprKind::SpanLen { expr: base }
+        | IrExprKind::ArenaBytesUsed { arena: base }
+        | IrExprKind::PtrIsNull { ptr: base }
+        | IrExprKind::PtrReadByte { ptr: base }
+        | IrExprKind::PtrReadInt { ptr: base }
+        | IrExprKind::PtrToString { ptr: base }
+        | IrExprKind::FileReadAll { file: base }
+        | IrExprKind::FileReadLine { file: base, .. }
+        | IrExprKind::FileFlush { file: base }
+        | IrExprKind::FileClose { file: base }
+        | IrExprKind::ReadFile { path: base, .. }
+        | IrExprKind::EnumVariantTagIs { expr: base, .. }
+        | IrExprKind::EnumVariantField { expr: base, .. }
+        | IrExprKind::ListPop { list: base, .. }
+        | IrExprKind::MapLen { expr: base }
+        | IrExprKind::PoolLen { expr: base }
+        | IrExprKind::ThreadJoin { thread: base }
+        | IrExprKind::ChannelSender { channel: base, .. }
+        | IrExprKind::ChannelReceiver { channel: base, .. }
+        | IrExprKind::ChannelRecv { channel: base, .. }
+        | IrExprKind::ChannelClose { channel: base }
+        | IrExprKind::SenderClose { sender: base }
+        | IrExprKind::ReceiverRecv { receiver: base, .. }
+        | IrExprKind::SharedDowngrade { expr: base, .. }
+        | IrExprKind::SharedStrongCount { expr: base }
+        | IrExprKind::SharedWeakCount { expr: base }
+        | IrExprKind::WeakUpgrade { weak: base, .. }
+        | IrExprKind::MutexNew { val: base, .. }
+        | IrExprKind::MutexGet { expr: base }
+        | IrExprKind::RwLockNew { val: base, .. }
+        | IrExprKind::RwLockGet { expr: base }
+        | IrExprKind::SharedWith { shared: base, .. }
+        | IrExprKind::MutexLock { mutex: base, .. }
+        | IrExprKind::RwLockRead { rwlock: base, .. }
+        | IrExprKind::RwLockWrite { rwlock: base, .. } => any_ir_expr_matches(base, pred),
+        IrExprKind::Binary { left, right, .. }
+        | IrExprKind::StringConcat { left, right }
+        | IrExprKind::StringByteAt { s: left, index: right }
+        | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::SpanNew { start: left, len: right }
+        | IrExprKind::PtrOffset { ptr: left, bytes: right }
+        | IrExprKind::PtrWriteByte { ptr: left, byte: right }
+        | IrExprKind::PtrWriteInt { ptr: left, val: right }
+        | IrExprKind::FileOpen { path: left, mode: right, .. }
+        | IrExprKind::FileWriteStr { file: left, s: right, .. }
+        | IrExprKind::WriteFile { path: left, contents: right, .. }
+        | IrExprKind::Index { base: left, index: right }
+        | IrExprKind::ListPush { list: left, item: right }
+        | IrExprKind::ArenaAllocStr { arena: left, s: right }
+        | IrExprKind::ArenaSlice { arena: left, span: right }
+        | IrExprKind::ArenaAlloc { arena: left, val: right, .. }
+        | IrExprKind::ArenaGet { arena: left, r: right, .. }
+        | IrExprKind::MapContains { map: left, key: right }
+        | IrExprKind::MapRemove { map: left, key: right, .. }
+        | IrExprKind::PoolInsert { pool: left, val: right, .. }
+        | IrExprKind::PoolContains { pool: left, handle: right }
+        | IrExprKind::PoolRemove { pool: left, handle: right, .. }
+        | IrExprKind::PoolGet { pool: left, handle: right }
+        | IrExprKind::ChannelSend { channel: left, val: right }
+        | IrExprKind::SenderSend { sender: left, val: right } => {
+            any_ir_expr_matches(left, pred) || any_ir_expr_matches(right, pred)
+        }
+        IrExprKind::StringWithCstr { s: a, .. } => any_ir_expr_matches(a, pred),
+        IrExprKind::MapWith { map: a, key: b, .. }
+        | IrExprKind::MapWithMut { map: a, key: b, .. }
+        | IrExprKind::PoolWith { pool: a, handle: b, .. }
+        | IrExprKind::PoolWithMut { pool: a, handle: b, .. }
+        | IrExprKind::ArenaWithMut { arena: a, r: b, .. } => {
+            any_ir_expr_matches(a, pred) || any_ir_expr_matches(b, pred)
+        }
+        IrExprKind::ListLit { items, .. } | IrExprKind::EnumLit { fields: items, .. } | IrExprKind::ExternCall { args: items, .. } => {
+            items.iter().any(|e| any_ir_expr_matches(e, pred))
+        }
+        IrExprKind::StructLit { fields, .. } => fields.iter().any(|f| any_ir_expr_matches(&f.value, pred)),
+        IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => args.iter().any(|a| {
+            matches!(a, IrCallArg::Value { expr, .. } if any_ir_expr_matches(expr, pred))
+        }),
+        IrExprKind::SpawnThread { captures, .. } => captures.iter().any(|c| any_ir_expr_matches(&c.value, pred)),
+        IrExprKind::ListSwap { list, i, j } => {
+            any_ir_expr_matches(list, pred) || any_ir_expr_matches(i, pred) || any_ir_expr_matches(j, pred)
+        }
+        IrExprKind::ListWithPairMut { list, i, j, .. } => {
+            any_ir_expr_matches(list, pred)
+                || any_ir_expr_matches(i, pred)
+                || any_ir_expr_matches(j, pred)
+        }
+        IrExprKind::ArenaSet { arena, r, val, .. } => {
+            any_ir_expr_matches(arena, pred) || any_ir_expr_matches(r, pred) || any_ir_expr_matches(val, pred)
+        }
+        IrExprKind::MapInsert { map, key, val } | IrExprKind::MapUpsert { map, key, default_val: val, .. } => {
+            any_ir_expr_matches(map, pred) || any_ir_expr_matches(key, pred) || any_ir_expr_matches(val, pred)
+        }
+        IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => {
+            any_ir_expr_matches(pool, pred)
+                || any_ir_expr_matches(h1, pred)
+                || any_ir_expr_matches(h2, pred)
+        }
+        _ => false,
+    }
+}
+
+fn any_stmt_expr_matches(stmts: &[IrStmt], pred: &dyn Fn(&IrExpr) -> bool) -> bool {
+    stmts.iter().any(|s| match s {
+        IrStmt::Let { value, .. } | IrStmt::DropTemp { expr: value } | IrStmt::Expr(value) => {
+            any_ir_expr_matches(value, pred)
+        }
+        IrStmt::Assign { target, value, .. } => {
+            any_ir_expr_matches(target, pred) || any_ir_expr_matches(value, pred)
+        }
+        IrStmt::Return { value, drops } => {
+            value.as_ref().is_some_and(|(e, _)| any_ir_expr_matches(e, pred))
+                || any_stmt_expr_matches(drops, pred)
+        }
+        IrStmt::If {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            any_ir_expr_matches(cond, pred)
+                || any_stmt_expr_matches(then_body, pred)
+                || else_body.as_deref().is_some_and(|b| any_stmt_expr_matches(b, pred))
+        }
+        IrStmt::While { cond, body } => {
+            any_ir_expr_matches(cond, pred) || any_stmt_expr_matches(body, pred)
+        }
+        IrStmt::For { iter, body, .. } => {
+            any_ir_expr_matches(iter, pred) || any_stmt_expr_matches(body, pred)
+        }
+        IrStmt::Match { expr, arms, .. } => {
+            any_ir_expr_matches(expr, pred)
+                || arms.iter().any(|a| any_stmt_expr_matches(&a.body, pred))
+        }
+        IrStmt::Scope(body) => any_stmt_expr_matches(body, pred),
+        _ => false,
+    })
+}
+
+fn program_has_expr(program: &IrProgram, pred: &dyn Fn(&IrExpr) -> bool) -> bool {
+    program.functions.iter().any(|f| any_stmt_expr_matches(&f.body, pred))
+        || program.callbacks.iter().any(|c| any_stmt_expr_matches(&c.body, pred))
+        || program.lifted_threads.iter().any(|t| any_stmt_expr_matches(&t.body, pred))
+}
+
+fn uses_file(program: &IrProgram) -> bool {
+    program.structs.iter().any(|s| s.fields.iter().any(|f| f.ty == Type::File))
+        || program.enums.iter().any(|e| e.variants.iter().any(|v| v.fields.contains(&Type::File)))
+        || program.lists.iter().any(|l| l.elem_ty == Type::File)
+        || program_has_expr(program, &|e| {
+            e.ty == Type::File
+                || matches!(
+                    e.kind,
+                    IrExprKind::FileOpen { .. }
+                        | IrExprKind::FileReadAll { .. }
+                        | IrExprKind::FileReadLine { .. }
+                        | IrExprKind::FileWriteStr { .. }
+                        | IrExprKind::FileFlush { .. }
+                        | IrExprKind::FileClose { .. }
+                        | IrExprKind::ReadFile { .. }
+                        | IrExprKind::WriteFile { .. }
+                        | IrExprKind::StdinReadLine { .. }
+                )
+        })
+}
+
+fn uses_ptr_ops(program: &IrProgram) -> bool {
+    program_has_expr(program, &|e| {
+        matches!(
+            e.kind,
+            IrExprKind::PtrOffset { .. }
+                | IrExprKind::PtrReadByte { .. }
+                | IrExprKind::PtrWriteByte { .. }
+                | IrExprKind::PtrReadInt { .. }
+                | IrExprKind::PtrWriteInt { .. }
+                | IrExprKind::PtrToString { .. }
+        )
+    })
+}
+
+fn uses_args(program: &IrProgram) -> bool {
+    program_has_expr(program, &|e| matches!(e.kind, IrExprKind::ProgramArgs { .. }))
+}
+
+fn uses_with_cstr(program: &IrProgram) -> bool {
+    program_has_expr(program, &|e| matches!(e.kind, IrExprKind::StringWithCstr { .. }))
+}
+
+fn emit_file_runtime_helpers(out: &mut String, program: &IrProgram) {
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_read_fp_all(FILE *fp) {{"
+    )
+    .unwrap();
+    writeln!(out, "    noor_usize cap = 256ULL, len = 0ULL;").unwrap();
+    writeln!(out, "    char *buf = (char *)malloc(cap);").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!buf)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    for (;;) {{").unwrap();
+    writeln!(
+        out,
+        "        noor_usize n = fread(buf + len, 1ULL, cap - len, fp);"
+    )
+    .unwrap();
+    writeln!(out, "        len += n;").unwrap();
+    writeln!(out, "        if (len < cap) break;").unwrap();
+    writeln!(out, "        cap *= 2ULL;").unwrap();
+    writeln!(out, "        char *nb = (char *)realloc(buf, cap);").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!nb)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        buf = nb;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(
+        out,
+        "    noor_String s = noor_str_from_bytes(buf, (unsigned long long)len);"
+    )
+    .unwrap();
+    writeln!(out, "    free(buf);").unwrap();
+    writeln!(out, "    return s;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_String noor_file_read_all(noor_File f) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!f.fp)) noor_panic(\"cannot read from closed File\");"
+    )
+    .unwrap();
+    writeln!(out, "    return noor_read_fp_all((FILE *)f.fp);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_file_flush(noor_File f) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!f.fp)) noor_panic(\"cannot flush closed File\");"
+    )
+    .unwrap();
+    writeln!(out, "    fflush((FILE *)f.fp);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline _Bool noor_read_stream_line(FILE *fp, noor_String *out_s) {{"
+    )
+    .unwrap();
+    writeln!(out, "    noor_usize cap = 64ULL, len = 0ULL;").unwrap();
+    writeln!(out, "    char *buf = (char *)malloc(cap);").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!buf)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    int ch;").unwrap();
+    writeln!(out, "    while ((ch = fgetc(fp)) != EOF) {{").unwrap();
+    writeln!(out, "        if (ch == '\\n') break;").unwrap();
+    writeln!(out, "        if (len == cap) {{").unwrap();
+    writeln!(out, "            cap *= 2ULL;").unwrap();
+    writeln!(out, "            char *nb = (char *)realloc(buf, cap);").unwrap();
+    writeln!(
+        out,
+        "            if (NOOR_UNLIKELY(!nb)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(out, "            buf = nb;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        buf[len++] = (char)ch;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (len == 0ULL && ch == EOF) {{ free(buf); return 0; }}").unwrap();
+    writeln!(out, "    if (len > 0ULL && buf[len - 1ULL] == '\\r') len--;").unwrap();
+    writeln!(
+        out,
+        "    *out_s = noor_str_from_bytes(buf, (unsigned long long)len);"
+    )
+    .unwrap();
+    writeln!(out, "    free(buf);").unwrap();
+    writeln!(out, "    return 1;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    let mut emitted_file_open = HashSet::new();
+    let mut emitted_file_write = HashSet::new();
+    let mut emitted_file_line = HashSet::new();
+    let mut emitted_read_file = HashSet::new();
+    let mut emitted_write_file = HashSet::new();
+    let mut emitted_stdin_line = HashSet::new();
+
+    for e in &program.enums {
+        let ec = &e.c_name;
+        if e.base_name == "Result" && e.type_args == [Type::File, Type::String] {
+            if emitted_file_open.insert(e.id) {
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline noor_{ec} noor_file_open_{ec}(noor_String path, noor_String mode) {{"
+                )
+                .unwrap();
+                writeln!(out, "    char *cp = noor_dup_cstr(path);").unwrap();
+                writeln!(out, "    char *cm = noor_dup_cstr(mode);").unwrap();
+                writeln!(out, "    FILE *fp = fopen(cp, cm);").unwrap();
+                writeln!(out, "    free(cm);").unwrap();
+                writeln!(out, "    if (fp) {{ free(cp); return (noor_{ec}){{ .tag = noor_{ec}_Tag_Ok, .payload = {{ .v_Ok = {{ .f0 = (noor_File){{ fp }} }} }} }}; }}").unwrap();
+                writeln!(out, "    noor_String msg = noor_str_concat(noor_str_from_bytes(\"failed to open: \", 16ULL), path);").unwrap();
+                writeln!(out, "    free(cp);").unwrap();
+                writeln!(out, "    return (noor_{ec}){{ .tag = noor_{ec}_Tag_Err, .payload = {{ .v_Err = {{ .f0 = msg }} }} }};").unwrap();
+                writeln!(out, "}}").unwrap();
+            }
+        } else if e.base_name == "Result" && e.type_args == [Type::Int, Type::String] {
+            if emitted_file_write.insert(e.id) {
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline noor_{ec} noor_file_write_str_{ec}(noor_File *f, noor_String s) {{"
+                )
+                .unwrap();
+                writeln!(out, "    if (NOOR_UNLIKELY(!f->fp)) return (noor_{ec}){{ .tag = noor_{ec}_Tag_Err, .payload = {{ .v_Err = {{ .f0 = noor_str_from_bytes(\"file is closed\", 14ULL) }} }} }};").unwrap();
+                writeln!(out, "    long long n = noor_str_len(&s);").unwrap();
+                writeln!(out, "    noor_usize w = (n > 0LL) ? fwrite(noor_str_ptr(&s), 1ULL, (noor_usize)n, (FILE *)f->fp) : 0ULL;").unwrap();
+                writeln!(out, "    if ((long long)w != n) return (noor_{ec}){{ .tag = noor_{ec}_Tag_Err, .payload = {{ .v_Err = {{ .f0 = noor_str_from_bytes(\"write failed\", 12ULL) }} }} }};").unwrap();
+                writeln!(out, "    return (noor_{ec}){{ .tag = noor_{ec}_Tag_Ok, .payload = {{ .v_Ok = {{ .f0 = (long long)w }} }} }};").unwrap();
+                writeln!(out, "}}").unwrap();
+            }
+            if emitted_write_file.insert(e.id) {
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline noor_{ec} noor_write_file_{ec}(noor_String path, noor_String contents) {{"
+                )
+                .unwrap();
+                writeln!(out, "    char *cp = noor_dup_cstr(path);").unwrap();
+                writeln!(out, "    FILE *fp = fopen(cp, \"wb\");").unwrap();
+                writeln!(out, "    free(cp);").unwrap();
+                writeln!(out, "    if (!fp) return (noor_{ec}){{ .tag = noor_{ec}_Tag_Err, .payload = {{ .v_Err = {{ .f0 = noor_str_from_bytes(\"failed to open file for writing\", 31ULL) }} }} }};").unwrap();
+                writeln!(out, "    long long n = noor_str_len(&contents);").unwrap();
+                writeln!(out, "    noor_usize w = (n > 0LL) ? fwrite(noor_str_ptr(&contents), 1ULL, (noor_usize)n, fp) : 0ULL;").unwrap();
+                writeln!(out, "    int cerr = fclose(fp);").unwrap();
+                writeln!(out, "    if ((long long)w != n || cerr != 0) return (noor_{ec}){{ .tag = noor_{ec}_Tag_Err, .payload = {{ .v_Err = {{ .f0 = noor_str_from_bytes(\"write failed\", 12ULL) }} }} }};").unwrap();
+                writeln!(out, "    return (noor_{ec}){{ .tag = noor_{ec}_Tag_Ok, .payload = {{ .v_Ok = {{ .f0 = (long long)w }} }} }};").unwrap();
+                writeln!(out, "}}").unwrap();
+            }
+        } else if e.base_name == "Result" && e.type_args == [Type::String, Type::String] {
+            if emitted_read_file.insert(e.id) {
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline noor_{ec} noor_read_file_{ec}(noor_String path) {{"
+                )
+                .unwrap();
+                writeln!(out, "    char *cp = noor_dup_cstr(path);").unwrap();
+                writeln!(out, "    FILE *fp = fopen(cp, \"rb\");").unwrap();
+                writeln!(out, "    free(cp);").unwrap();
+                writeln!(out, "    if (!fp) return (noor_{ec}){{ .tag = noor_{ec}_Tag_Err, .payload = {{ .v_Err = {{ .f0 = noor_str_from_bytes(\"failed to open file for reading\", 31ULL) }} }} }};").unwrap();
+                writeln!(out, "    noor_String text = noor_read_fp_all(fp);").unwrap();
+                writeln!(out, "    fclose(fp);").unwrap();
+                writeln!(out, "    return (noor_{ec}){{ .tag = noor_{ec}_Tag_Ok, .payload = {{ .v_Ok = {{ .f0 = text }} }} }};").unwrap();
+                writeln!(out, "}}").unwrap();
+            }
+        } else if e.base_name == "Option" && e.type_args == [Type::String] {
+            if emitted_file_line.insert(e.id) {
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline noor_{ec} noor_file_read_line_{ec}(noor_File *f) {{"
+                )
+                .unwrap();
+                writeln!(out, "    if (NOOR_UNLIKELY(!f->fp)) noor_panic(\"cannot read from closed File\");").unwrap();
+                writeln!(out, "    noor_String line;").unwrap();
+                writeln!(out, "    if (!noor_read_stream_line((FILE *)f->fp, &line)) return (noor_{ec}){{ .tag = noor_{ec}_Tag_None }};").unwrap();
+                writeln!(out, "    return (noor_{ec}){{ .tag = noor_{ec}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = line }} }} }};").unwrap();
+                writeln!(out, "}}").unwrap();
+            }
+            if emitted_stdin_line.insert(e.id) {
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline noor_{ec} noor_stdin_read_line_{ec}(void) {{"
+                )
+                .unwrap();
+                writeln!(out, "    noor_String line;").unwrap();
+                writeln!(out, "    if (!noor_read_stream_line(stdin, &line)) return (noor_{ec}){{ .tag = noor_{ec}_Tag_None }};").unwrap();
+                writeln!(out, "    return (noor_{ec}){{ .tag = noor_{ec}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = line }} }} }};").unwrap();
+                writeln!(out, "}}").unwrap();
+            }
+        }
+    }
+    writeln!(out).unwrap();
+}
+
+fn emit_args_runtime_helpers(out: &mut String, program: &IrProgram) {
+    for l in &program.lists {
+        if l.elem_ty == Type::String {
+            let lc = &l.c_name;
+            writeln!(
+                out,
+                "NOOR_UNUSED static inline noor_{lc} noor_program_args_{lc}(void) {{"
+            )
+            .unwrap();
+            writeln!(out, "    noor_{lc} out = noor_list_new_{lc}();").unwrap();
+            writeln!(out, "    for (int i = 0; i < __noor_argc; i++) {{").unwrap();
+            writeln!(out, "        const char *s = __noor_argv[i];").unwrap();
+            writeln!(out, "        unsigned long long n = 0ULL; while (s[n] != '\\0') n++;").unwrap();
+            writeln!(out, "        noor_list_push_{lc}(&out, noor_str_from_bytes(s, n));").unwrap();
+            writeln!(out, "    }}").unwrap();
+            writeln!(out, "    return out;").unwrap();
+            writeln!(out, "}}").unwrap();
+        }
+    }
     writeln!(out).unwrap();
 }
 
@@ -1717,6 +2344,7 @@ fn drop_fn_name(ty: Type, program: &IrProgram) -> String {
     match ty {
         Type::String => "noor_drop_String".to_string(),
         Type::Arena => "noor_drop_arena".to_string(),
+        Type::File => "noor_drop_File".to_string(),
         Type::Struct(sid) => format!("noor_drop_{}", program.structs[sid.0].c_name),
         Type::Enum(eid) => format!("noor_drop_{}", program.enums[eid.0].c_name),
         Type::List(lid) => format!("noor_drop_{}", program.lists[lid.0].c_name),
@@ -1765,7 +2393,8 @@ fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
         | Type::Channel(_)
         | Type::Sender(_)
         | Type::Receiver(_)
-        | Type::Arena => true,
+        | Type::Arena
+        | Type::File => true,
         Type::Struct(sid) => program.structs[sid.0].needs_drop,
         Type::Enum(eid) => program.enums[eid.0].needs_drop,
         _ => false,
@@ -4015,6 +4644,8 @@ fn c_type(ty: Type, program: &IrProgram) -> String {
         Type::String => "noor_String".to_string(),
         Type::Span => "noor_Span".to_string(),
         Type::Arena => "noor_Arena".to_string(),
+        Type::Ptr => "void *".to_string(),
+        Type::File => "noor_File".to_string(),
         Type::Void => "void".to_string(),
         Type::Struct(id) => format!("noor_{}", program.structs[id.0].c_name),
         Type::Enum(id) => format!("noor_{}", program.enums[id.0].c_name),
@@ -4220,6 +4851,13 @@ fn emit_signature(func: &IrFunction, program: &IrProgram, opts: CodegenOptions) 
 fn emit_function(out: &mut String, func: &IrFunction, program: &IrProgram, opts: CodegenOptions) {
     let mut temp_counter = 0usize;
     writeln!(out, "{} {{", emit_signature(func, program, opts)).unwrap();
+    for p in &func.params {
+        if let IrParam::Value { c_name, .. } = p {
+            if c_name.starts_with("noor__") {
+                writeln!(out, "    (void){c_name};").unwrap();
+            }
+        }
+    }
     for (_, fname) in &func.param_drop_flags {
         writeln!(out, "    _Bool {fname} = 1;").unwrap();
     }
@@ -4271,6 +4909,9 @@ fn emit_block_with_thread_ret(
                 let c_ty = c_type(*ty, program);
                 let val_c = emit_expr(value, program);
                 writeln!(out, "{pad}{c_ty} {c_name} = {val_c};").unwrap();
+                if c_name.starts_with("noor__") {
+                    writeln!(out, "{pad}(void){c_name};").unwrap();
+                }
                 for (_, fname) in drop_flags {
                     writeln!(out, "{pad}_Bool {fname} = 1;").unwrap();
                 }
@@ -5414,6 +6055,8 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 Type::Void
                 | Type::Span
                 | Type::Arena
+                | Type::Ptr
+                | Type::File
                 | Type::Struct(_)
                 | Type::Enum(_)
                 | Type::List(_)
@@ -5431,6 +6074,172 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 | Type::ArenaRef(_) => {
                     unreachable!("typecheck rejects unsupported types in println")
                 }
+            }
+        }
+        IrExprKind::StringByteAt { s, index } => {
+            let s_ptr = emit_place_or_temp_addr(s, program);
+            let idx_c = emit_expr(index, program);
+            format!("noor_str_byte_at({s_ptr}, {idx_c})")
+        }
+        IrExprKind::StringWithCstr { s, callback } => {
+            let s_c = emit_expr(s, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_str_with_cstr({s_c}, {cb_c})")
+        }
+        IrExprKind::PtrNull => "((void *)0)".to_string(),
+        IrExprKind::PtrIsNull { ptr } => {
+            let p_c = emit_expr(ptr, program);
+            format!("(({p_c}) == (void *)0)")
+        }
+        IrExprKind::PtrOffset { ptr, bytes } => {
+            let p_c = emit_expr(ptr, program);
+            let b_c = emit_expr(bytes, program);
+            format!("noor_ptr_offset({p_c}, {b_c})")
+        }
+        IrExprKind::PtrReadByte { ptr } => {
+            let p_c = emit_expr(ptr, program);
+            format!("noor_ptr_read_byte({p_c})")
+        }
+        IrExprKind::PtrWriteByte { ptr, byte } => {
+            let p_c = emit_expr(ptr, program);
+            let b_c = emit_expr(byte, program);
+            format!("noor_ptr_write_byte({p_c}, {b_c})")
+        }
+        IrExprKind::PtrReadInt { ptr } => {
+            let p_c = emit_expr(ptr, program);
+            format!("noor_ptr_read_int({p_c})")
+        }
+        IrExprKind::PtrWriteInt { ptr, val } => {
+            let p_c = emit_expr(ptr, program);
+            let v_c = emit_expr(val, program);
+            format!("noor_ptr_write_int({p_c}, {v_c})")
+        }
+        IrExprKind::PtrToString { ptr } => {
+            let p_c = emit_expr(ptr, program);
+            format!("noor_ptr_to_string({p_c})")
+        }
+        IrExprKind::ExternCall {
+            name,
+            args,
+            arg_abis,
+            ret_abi,
+        } => {
+            let formatted_args: Vec<String> = args
+                .iter()
+                .zip(arg_abis.iter())
+                .map(|(a, abi)| {
+                    let ac = emit_expr(a, program);
+                    match abi {
+                        ExternAbiType::CInt => format!("(int)({ac})"),
+                        ExternAbiType::CUsize => format!("(noor_usize)({ac})"),
+                        ExternAbiType::CStr => format!("(const char *)({ac})"),
+                        _ => ac,
+                    }
+                })
+                .collect();
+            let call = format!("{name}({})", formatted_args.join(", "));
+            match ret_abi {
+                ExternAbiType::CInt | ExternAbiType::CUsize => format!("((long long)({call}))"),
+                ExternAbiType::CStr => format!("((void *)({call}))"),
+                _ => call,
+            }
+        }
+        IrExprKind::FileOpen {
+            path,
+            mode,
+            result_enum,
+        } => {
+            let ec = &program.enums[result_enum.0].c_name;
+            let p_c = emit_expr(path, program);
+            let m_c = emit_expr(mode, program);
+            format!("noor_file_open_{ec}({p_c}, {m_c})")
+        }
+        IrExprKind::FileReadAll { file } => {
+            let f_c = emit_expr(file, program);
+            format!("noor_file_read_all({f_c})")
+        }
+        IrExprKind::FileReadLine { file, option_enum } => {
+            let ec = &program.enums[option_enum.0].c_name;
+            let f_ptr = emit_place_addr(file, program);
+            format!("noor_file_read_line_{ec}({f_ptr})")
+        }
+        IrExprKind::FileWriteStr {
+            file,
+            s,
+            result_enum,
+        } => {
+            let ec = &program.enums[result_enum.0].c_name;
+            let f_ptr = emit_place_addr(file, program);
+            let s_c = emit_expr(s, program);
+            format!("noor_file_write_str_{ec}({f_ptr}, {s_c})")
+        }
+        IrExprKind::FileFlush { file } => {
+            let f_c = emit_expr(file, program);
+            format!("noor_file_flush({f_c})")
+        }
+        IrExprKind::FileClose { file } => {
+            let f_ptr = emit_place_addr(file, program);
+            format!("noor_drop_File({f_ptr})")
+        }
+        IrExprKind::ReadFile { path, result_enum } => {
+            let ec = &program.enums[result_enum.0].c_name;
+            let p_c = emit_expr(path, program);
+            format!("noor_read_file_{ec}({p_c})")
+        }
+        IrExprKind::WriteFile {
+            path,
+            contents,
+            result_enum,
+        } => {
+            let ec = &program.enums[result_enum.0].c_name;
+            let p_c = emit_expr(path, program);
+            let c_c = emit_expr(contents, program);
+            format!("noor_write_file_{ec}({p_c}, {c_c})")
+        }
+        IrExprKind::StdinReadLine { option_enum } => {
+            let ec = &program.enums[option_enum.0].c_name;
+            format!("noor_stdin_read_line_{ec}()")
+        }
+        IrExprKind::ProgramArgs { list_id } => {
+            let lc = &program.lists[list_id.0].c_name;
+            format!("noor_program_args_{lc}()")
+        }
+        IrExprKind::EnumVariantTagIs { expr, tag } => {
+            let Type::Enum(eid) = expr.ty else {
+                unreachable!();
+            };
+            let e = &program.enums[eid.0];
+            let expr_c = emit_expr(expr, program);
+            if is_handle_niche_option(e).is_some() {
+                if *tag == 0 {
+                    format!("(({expr_c}).gen != 0U)")
+                } else {
+                    format!("(({expr_c}).gen == 0U)")
+                }
+            } else {
+                let vname = &e.variants[*tag].name;
+                format!("(({expr_c}).tag == noor_{}_Tag_{vname})", e.c_name)
+            }
+        }
+        IrExprKind::EnumVariantField {
+            expr,
+            variant_idx,
+            field_idx,
+        } => {
+            let Type::Enum(eid) = expr.ty else {
+                unreachable!();
+            };
+            let e = &program.enums[eid.0];
+            let expr_c = emit_expr(expr, program);
+            if let Some(handle_ty) = is_handle_niche_option(e) {
+                let h_c_ty = c_type(handle_ty, program);
+                let ec = &e.c_name;
+                format!(
+                    "(__extension__ ({{ noor_{ec} __nh = ({expr_c}); ({h_c_ty}){{ .idx = __nh.idx, .gen = __nh.gen }}; }}))"
+                )
+            } else {
+                let vname = &e.variants[*variant_idx].name;
+                format!("(({expr_c}).payload.v_{vname}.f{field_idx})")
             }
         }
     }

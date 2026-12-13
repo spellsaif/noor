@@ -6,10 +6,26 @@ pub struct Span {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    pub imports: Vec<ImportDecl>,
+    pub externs: Vec<ExternFunc>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub impls: Vec<ImplBlock>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternFunc {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeRef>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +185,10 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Unsafe {
+        body: Block,
+        span: Span,
+    },
     Break {
         span: Span,
     },
@@ -305,6 +325,9 @@ pub enum ExprKind {
     Callback {
         params: Vec<CallbackParam>,
         body: Block,
+    },
+    Try {
+        expr: Box<Expr>,
     },
 }
 

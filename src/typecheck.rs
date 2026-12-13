@@ -59,6 +59,8 @@ pub enum Type {
     String,
     Span,
     Arena,
+    Ptr,
+    File,
     Void,
     Struct(StructId),
     Enum(EnumId),
@@ -85,11 +87,32 @@ impl Type {
                 | Type::Float
                 | Type::Bool
                 | Type::Span
+                | Type::Ptr
                 | Type::ArenaRef(_)
                 | Type::Handle(_)
                 | Type::Void
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternAbiType {
+    Int,
+    CInt,
+    CUsize,
+    Float,
+    Bool,
+    Ptr,
+    CStr,
+    Void,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypedExternFunc {
+    pub name: String,
+    pub params: Vec<(String, ExternAbiType, Type)>,
+    pub return_abi: ExternAbiType,
+    pub return_type: Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,6 +263,8 @@ pub struct MonoFieldDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonoEnumDef {
     pub id: EnumId,
+    pub base_name: String,
+    pub type_args: Vec<Type>,
     pub c_name: String,
     pub display_name: String,
     pub variants: Vec<MonoVariantDef>,
@@ -255,6 +280,7 @@ pub struct MonoVariantDef {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedProgram {
+    pub externs: Vec<TypedExternFunc>,
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
     pub lists: Vec<MonoListDef>,
@@ -375,6 +401,9 @@ pub enum TypedStmt {
     With {
         var_name: String,
         init: TypedExpr,
+        body: Vec<TypedStmt>,
+    },
+    Unsafe {
         body: Vec<TypedStmt>,
     },
     Break,
@@ -756,6 +785,96 @@ pub enum TypedExprKind {
     Println {
         arg: Box<TypedExpr>,
     },
+    StringByteAt {
+        s: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+    },
+    StringWithCstr {
+        s: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    PtrNull,
+    PtrIsNull {
+        ptr: Box<TypedExpr>,
+    },
+    PtrOffset {
+        ptr: Box<TypedExpr>,
+        bytes: Box<TypedExpr>,
+    },
+    PtrReadByte {
+        ptr: Box<TypedExpr>,
+    },
+    PtrWriteByte {
+        ptr: Box<TypedExpr>,
+        byte: Box<TypedExpr>,
+    },
+    PtrReadInt {
+        ptr: Box<TypedExpr>,
+    },
+    PtrWriteInt {
+        ptr: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    PtrToString {
+        ptr: Box<TypedExpr>,
+    },
+    ExternCall {
+        name: String,
+        args: Vec<TypedExpr>,
+        arg_abis: Vec<ExternAbiType>,
+        ret_abi: ExternAbiType,
+    },
+    FileOpen {
+        path: Box<TypedExpr>,
+        mode: Box<TypedExpr>,
+        result_enum: EnumId,
+    },
+    FileReadAll {
+        file: Box<TypedExpr>,
+    },
+    FileReadLine {
+        file: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
+    FileWriteStr {
+        file: Box<TypedExpr>,
+        s: Box<TypedExpr>,
+        result_enum: EnumId,
+    },
+    FileFlush {
+        file: Box<TypedExpr>,
+    },
+    FileClose {
+        file: Box<TypedExpr>,
+    },
+    ReadFile {
+        path: Box<TypedExpr>,
+        result_enum: EnumId,
+    },
+    WriteFile {
+        path: Box<TypedExpr>,
+        contents: Box<TypedExpr>,
+        result_enum: EnumId,
+    },
+    StdinReadLine {
+        option_enum: EnumId,
+    },
+    ProgramArgs {
+        list_id: ListId,
+    },
+    TryResult {
+        expr: Box<TypedExpr>,
+        src_enum: EnumId,
+        dst_enum: EnumId,
+        ok_ty: Type,
+        err_ty: Type,
+    },
+    TryOption {
+        expr: Box<TypedExpr>,
+        src_enum: EnumId,
+        dst_enum: EnumId,
+        some_ty: Type,
+    },
 }
 
 #[derive(Clone)]
@@ -817,9 +936,21 @@ struct ImplEntry<'a> {
 }
 
 pub fn check(program: &Program) -> Result<TypedProgram, String> {
+    if let Some(first) = program.imports.first() {
+        return Err(err(
+            first.span,
+            &format!(
+                "unresolved `import \"{}\"`; compile from a file path so module imports can be loaded",
+                first.path
+            ),
+        ));
+    }
+
     let mut struct_defs: HashMap<String, StructDef> = HashMap::new();
     let mut enum_defs: HashMap<String, EnumDef> = HashMap::new();
     let mut func_defs: HashMap<String, &Function> = HashMap::new();
+    let mut extern_funcs: HashMap<String, TypedExternFunc> = HashMap::new();
+    let mut typed_externs: Vec<TypedExternFunc> = Vec::new();
 
     // Pre-register built-in Option<T> and Result<T, E> enums (user definitions override if provided).
     for builtin in builtin_enums() {
@@ -891,10 +1022,13 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
     }
 
     for f in &program.functions {
-        if f.name == "println" {
+        if matches!(
+            f.name.as_str(),
+            "println" | "read_file" | "write_file" | "read_line" | "args"
+        ) {
             return Err(err(
                 f.span,
-                "'println' is a built-in function and cannot be redefined",
+                &format!("'{}' is a built-in function and cannot be redefined", f.name),
             ));
         }
         if func_defs.contains_key(&f.name) {
@@ -905,6 +1039,51 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         }
         validate_generic_params(&f.generic_params)?;
         func_defs.insert(f.name.clone(), f);
+    }
+
+    for ext in &program.externs {
+        if matches!(
+            ext.name.as_str(),
+            "println" | "spawn_thread" | "read_file" | "write_file" | "read_line" | "args"
+        ) {
+            return Err(err(
+                ext.span,
+                &format!("cannot declare extern function with built-in name '{}'", ext.name),
+            ));
+        }
+        if func_defs.contains_key(&ext.name) || extern_funcs.contains_key(&ext.name) {
+            return Err(err(
+                ext.span,
+                &format!("duplicate extern function definition '{}'", ext.name),
+            ));
+        }
+        let mut typed_params = Vec::with_capacity(ext.params.len());
+        for p in &ext.params {
+            if p.is_self {
+                return Err(err(p.span, "extern functions cannot take `self`"));
+            }
+            if p.mode != ParamMode::In {
+                return Err(err(
+                    p.span,
+                    "extern function parameters must use `in` mode (use `Ptr` for C out-pointers)",
+                ));
+            }
+            let ty_ref = p.ty.as_ref().expect("non-self extern param has type");
+            let (abi, noor_ty) = resolve_extern_abi_type(ty_ref, false)?;
+            typed_params.push((p.name.clone(), abi, noor_ty));
+        }
+        let (ret_abi, ret_ty) = match &ext.return_type {
+            Some(rt) => resolve_extern_abi_type(rt, true)?,
+            None => (ExternAbiType::Void, Type::Void),
+        };
+        let typed = TypedExternFunc {
+            name: ext.name.clone(),
+            params: typed_params,
+            return_abi: ret_abi,
+            return_type: ret_ty,
+        };
+        extern_funcs.insert(ext.name.clone(), typed.clone());
+        typed_externs.push(typed);
     }
 
     let mut impl_entries: HashMap<(ImplTargetKey, String), Vec<ImplEntry<'_>>> = HashMap::new();
@@ -976,6 +1155,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         struct_defs: &struct_defs,
         enum_defs: &enum_defs,
         func_defs: &func_defs,
+        extern_funcs: &extern_funcs,
         impl_entries: &impl_entries,
         mono_structs: Vec::new(),
         mono_enums: Vec::new(),
@@ -1121,6 +1301,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
     let warnings = mono.compute_shared_cycle_warnings();
 
     Ok(TypedProgram {
+        externs: typed_externs,
         structs: mono.mono_structs,
         enums: mono.mono_enums,
         lists: mono.mono_lists,
@@ -1156,7 +1337,8 @@ fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -
         | Type::Channel(_)
         | Type::Sender(_)
         | Type::Receiver(_)
-        | Type::Arena => true,
+        | Type::Arena
+        | Type::File => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,
         Type::Enum(eid) => enums[eid.0].needs_drop,
         _ => false,
@@ -1255,6 +1437,11 @@ fn is_reserved_type(name: &str) -> bool {
             | "Span"
             | "Arena"
             | "ArenaRef"
+            | "Ptr"
+            | "File"
+            | "CInt"
+            | "CUsize"
+            | "CStr"
             | "Void"
     )
 }
@@ -1278,6 +1465,42 @@ fn validate_generic_params(params: &[GenericParam]) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_extern_abi_type(ty_ref: &TypeRef, allow_void: bool) -> Result<(ExternAbiType, Type), String> {
+    let (name, args) = match &ty_ref.kind {
+        TypeRefKind::Named { name, args } => (name.as_str(), args),
+        TypeRefKind::Callback { .. } => {
+            return Err(err(ty_ref.span, "extern functions cannot take callback parameters"));
+        }
+    };
+    if !args.is_empty() {
+        return Err(err(
+            ty_ref.span,
+            &format!("extern FFI type '{name}' cannot take generic arguments"),
+        ));
+    }
+    match name {
+        "Int" => Ok((ExternAbiType::Int, Type::Int)),
+        "CInt" => Ok((ExternAbiType::CInt, Type::Int)),
+        "CUsize" => Ok((ExternAbiType::CUsize, Type::Int)),
+        "Float" => Ok((ExternAbiType::Float, Type::Float)),
+        "Bool" => Ok((ExternAbiType::Bool, Type::Bool)),
+        "Ptr" => Ok((ExternAbiType::Ptr, Type::Ptr)),
+        "CStr" => {
+            if allow_void {
+                // Returning `const char *` maps to `Ptr` in Noor (`Ptr.to_string()` inside `unsafe`).
+                Ok((ExternAbiType::CStr, Type::Ptr))
+            } else {
+                Ok((ExternAbiType::CStr, Type::Ptr))
+            }
+        }
+        "Void" if allow_void => Ok((ExternAbiType::Void, Type::Void)),
+        other => Err(err(
+            ty_ref.span,
+            &format!("unsupported extern FFI type '{other}' (expected Int, CInt, CUsize, Float, Bool, Ptr, or CStr)"),
+        )),
+    }
+}
+
 fn err(span: Span, msg: &str) -> String {
     format!("line {}, col {}: {msg}", span.line, span.col)
 }
@@ -1292,6 +1515,7 @@ struct MonoCtx<'a> {
     struct_defs: &'a HashMap<String, StructDef>,
     enum_defs: &'a HashMap<String, EnumDef>,
     func_defs: &'a HashMap<String, &'a Function>,
+    extern_funcs: &'a HashMap<String, TypedExternFunc>,
     impl_entries: &'a HashMap<(ImplTargetKey, String), Vec<ImplEntry<'a>>>,
 
     mono_structs: Vec<MonoStructDef>,
@@ -1340,6 +1564,8 @@ impl<'a> MonoCtx<'a> {
             Type::String => "String".to_string(),
             Type::Span => "Span".to_string(),
             Type::Arena => "Arena".to_string(),
+            Type::Ptr => "Ptr".to_string(),
+            Type::File => "File".to_string(),
             Type::Void => "Void".to_string(),
             Type::Struct(id) => self.mono_structs[id.0].display_name.clone(),
             Type::Enum(id) => self.mono_enums[id.0].display_name.clone(),
@@ -1372,6 +1598,8 @@ impl<'a> MonoCtx<'a> {
                     Type::String => "String".to_string(),
                     Type::Span => "Span".to_string(),
                     Type::Arena => "Arena".to_string(),
+                    Type::Ptr => "Ptr".to_string(),
+                    Type::File => "File".to_string(),
                     Type::Void => "Void".to_string(),
                     Type::Struct(id) => self.mono_structs[id.0].c_name.clone(),
                     Type::Enum(id) => self.mono_enums[id.0].c_name.clone(),
@@ -1668,6 +1896,18 @@ impl<'a> MonoCtx<'a> {
                 }
                 Ok(Type::Arena)
             }
+            "Ptr" => {
+                if !args.is_empty() {
+                    return Err(err(ty_ref.span, "'Ptr' does not take type arguments"));
+                }
+                Ok(Type::Ptr)
+            }
+            "File" => {
+                if !args.is_empty() {
+                    return Err(err(ty_ref.span, "'File' does not take type arguments"));
+                }
+                Ok(Type::File)
+            }
             "ArenaRef" => {
                 if args.len() != 1 {
                     return Err(err(
@@ -1905,10 +2145,14 @@ impl<'a> MonoCtx<'a> {
     fn is_send(&self, ty: Type) -> bool {
         fn check(ctx: &MonoCtx<'_>, ty: Type, visiting: &mut HashSet<Type>) -> bool {
             match ty {
-                Type::Int | Type::Float | Type::Bool | Type::String | Type::Span | Type::Void => {
-                    true
-                }
-                Type::Arena | Type::ArenaRef(_) => false,
+                Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::String
+                | Type::Span
+                | Type::File
+                | Type::Void => true,
+                Type::Arena | Type::ArenaRef(_) | Type::Ptr => false,
                 Type::Handle(_) => true,
                 Type::Struct(sid) => {
                     if !visiting.insert(ty) {
@@ -1953,6 +2197,7 @@ impl<'a> MonoCtx<'a> {
             match ty {
                 Type::Void => Some("cannot clone `Void`"),
                 Type::Arena => Some("cannot clone scoped `Arena`"),
+                Type::File => Some("cannot clone `File` handle"),
                 Type::Mutex(_) => Some("cannot clone `Mutex`; wrap it in `Shared<Mutex<T>>` instead"),
                 Type::RwLock(_) => Some("cannot clone `RwLock`; wrap it in `Shared<RwLock<T>>` instead"),
                 Type::Thread(_) => Some("cannot clone `Thread` join handle"),
@@ -2142,10 +2387,15 @@ impl<'a> MonoCtx<'a> {
         visiting: &mut HashSet<Type>,
     ) -> Result<bool, String> {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::Span | Type::ArenaRef(_) | Type::Handle(_) => {
-                Ok(true)
-            }
+            Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Span
+            | Type::Ptr
+            | Type::ArenaRef(_)
+            | Type::Handle(_) => Ok(true),
             Type::String
+            | Type::File
             | Type::List(_)
             | Type::Map(_)
             | Type::Pool(_)
@@ -2248,6 +2498,8 @@ impl<'a> MonoCtx<'a> {
         let display_name = self.display_with_args(name, args);
         self.mono_enums.push(MonoEnumDef {
             id,
+            base_name: name.to_string(),
+            type_args: args.to_vec(),
             c_name,
             display_name,
             variants: Vec::new(),
@@ -3179,6 +3431,8 @@ impl<'a> MonoCtx<'a> {
             | ("Bool", Type::Bool)
             | ("String", Type::String)
             | ("Span", Type::Span)
+            | ("Ptr", Type::Ptr)
+            | ("File", Type::File)
             | ("Arena", Type::Arena) => Ok(()),
             ("List", Type::List(lid)) => {
                 if pat_args.len() == 1 {
@@ -3319,6 +3573,7 @@ struct FuncChecker<'a, 'b> {
     type_env: &'a HashMap<String, Type>,
     scopes: Vec<HashMap<String, BindingInfo>>,
     loop_depth: usize,
+    unsafe_depth: usize,
     return_targets: Vec<ReturnTarget>,
     capture_frames: Vec<CaptureFrame>,
     in_with_init: bool,
@@ -3357,6 +3612,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             type_env,
             scopes: vec![root_scope],
             loop_depth: 0,
+            unsafe_depth: 0,
             return_targets: vec![ReturnTarget::Fixed(sig.return_type)],
             capture_frames: Vec::new(),
             in_with_init: false,
@@ -3869,6 +4125,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     },
                     definitely_returns,
                 ))
+            }
+
+            Stmt::Unsafe { body, span: _ } => {
+                self.unsafe_depth += 1;
+                let res = self.check_block(body, true);
+                self.unsafe_depth -= 1;
+                let (typed_body, definitely_returns) = res?;
+                Ok((TypedStmt::Unsafe { body: typed_body }, definitely_returns))
             }
 
             Stmt::Break { span } => {
@@ -4630,6 +4894,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 | Type::Bool
                                 | Type::String
                                 | Type::Span
+                                | Type::Ptr
                                 | Type::ArenaRef(_)
                                 | Type::Handle(_)
                         ) {
@@ -4689,6 +4954,115 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             ExprKind::Callback { .. } => Err(err(
                 expr.span,
                 "scoped callback literal (`|...| { ... }`) cannot escape; pass it directly as a callback argument",
+            )),
+            ExprKind::Try { expr: inner } => self.check_try_expr(inner, expr.span),
+        }
+    }
+
+    fn check_try_expr(&mut self, inner: &Expr, span: Span) -> Result<TypedExpr, String> {
+        let typed_inner = self.check_expr(inner, None)?;
+        let Type::Enum(src_enum) = typed_inner.ty else {
+            return Err(err(
+                span,
+                &format!(
+                    "`?` operator requires `Result<T, E>` or `Option<T>`, found {}",
+                    self.mono.format_type(typed_inner.ty)
+                ),
+            ));
+        };
+        let src_base = self.mono.mono_enums[src_enum.0].base_name.clone();
+        let src_args = self.mono.mono_enums[src_enum.0].type_args.clone();
+
+        let target = *self
+            .return_targets
+            .last()
+            .unwrap_or(&ReturnTarget::Fixed(self.sig.return_type));
+        let ret_ty = match target {
+            ReturnTarget::Fixed(t) | ReturnTarget::Infer(Some(t)) => t,
+            ReturnTarget::Infer(None) => {
+                return Err(err(
+                    span,
+                    "cannot infer return type for `?` operator; specify `Result` or `Option` return type",
+                ));
+            }
+        };
+
+        match src_base.as_str() {
+            "Result" if src_args.len() == 2 => {
+                let ok_ty = src_args[0];
+                let err_ty = src_args[1];
+                let Type::Enum(dst_enum) = ret_ty else {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "`?` on `{}` requires enclosing function to return `Result<_, {}>`, found {}",
+                            self.mono.format_type(typed_inner.ty),
+                            self.mono.format_type(err_ty),
+                            self.mono.format_type(ret_ty)
+                        ),
+                    ));
+                };
+                let dst_base = &self.mono.mono_enums[dst_enum.0].base_name;
+                let dst_args = &self.mono.mono_enums[dst_enum.0].type_args;
+                if dst_base != "Result" || dst_args.len() != 2 || dst_args[1] != err_ty {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "`?` error type mismatch: expected `Result<_, {}>`, enclosing function returns {}",
+                            self.mono.format_type(err_ty),
+                            self.mono.format_type(ret_ty)
+                        ),
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::TryResult {
+                        expr: Box::new(typed_inner),
+                        src_enum,
+                        dst_enum,
+                        ok_ty,
+                        err_ty,
+                    },
+                    ty: ok_ty,
+                })
+            }
+            "Option" if src_args.len() == 1 => {
+                let some_ty = src_args[0];
+                let Type::Enum(dst_enum) = ret_ty else {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "`?` on `{}` requires enclosing function to return `Option<_>`, found {}",
+                            self.mono.format_type(typed_inner.ty),
+                            self.mono.format_type(ret_ty)
+                        ),
+                    ));
+                };
+                let dst_base = &self.mono.mono_enums[dst_enum.0].base_name;
+                if dst_base != "Option" {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "`?` on Option requires enclosing function to return `Option<_>`, found {}",
+                            self.mono.format_type(ret_ty)
+                        ),
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::TryOption {
+                        expr: Box::new(typed_inner),
+                        src_enum,
+                        dst_enum,
+                        some_ty,
+                    },
+                    ty: some_ty,
+                })
+            }
+            _ => Err(err(
+                span,
+                &format!(
+                    "`?` operator requires `Result<T, E>` or `Option<T>`, found {}",
+                    self.mono.format_type(typed_inner.ty)
+                ),
             )),
         }
     }
@@ -5043,6 +5417,146 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
+        if callee == "read_file" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`read_file` does not take generic type arguments"));
+            }
+            let mut typed_args = self.check_call_args(
+                "read_file",
+                &[FuncParamSig::Value {
+                    mode: ParamMode::In,
+                    name: "path".to_string(),
+                    ty: Type::String,
+                }],
+                args,
+                None,
+                span,
+            )?;
+            let path = match typed_args.pop().unwrap() {
+                TypedCallArg::Value { expr, .. } => expr,
+                TypedCallArg::Callback { .. } => unreachable!(),
+            };
+            let result_enum = self
+                .mono
+                .instantiate_enum("Result", &[Type::String, Type::String], span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::ReadFile {
+                    path: Box::new(path),
+                    result_enum,
+                },
+                ty: Type::Enum(result_enum),
+            });
+        }
+
+        if callee == "write_file" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`write_file` does not take generic type arguments"));
+            }
+            let mut typed_args = self.check_call_args(
+                "write_file",
+                &[
+                    FuncParamSig::Value {
+                        mode: ParamMode::In,
+                        name: "path".to_string(),
+                        ty: Type::String,
+                    },
+                    FuncParamSig::Value {
+                        mode: ParamMode::In,
+                        name: "contents".to_string(),
+                        ty: Type::String,
+                    },
+                ],
+                args,
+                None,
+                span,
+            )?;
+            let contents = match typed_args.pop().unwrap() {
+                TypedCallArg::Value { expr, .. } => expr,
+                TypedCallArg::Callback { .. } => unreachable!(),
+            };
+            let path = match typed_args.pop().unwrap() {
+                TypedCallArg::Value { expr, .. } => expr,
+                TypedCallArg::Callback { .. } => unreachable!(),
+            };
+            let result_enum = self
+                .mono
+                .instantiate_enum("Result", &[Type::Int, Type::String], span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::WriteFile {
+                    path: Box::new(path),
+                    contents: Box::new(contents),
+                    result_enum,
+                },
+                ty: Type::Enum(result_enum),
+            });
+        }
+
+        if callee == "read_line" {
+            if !type_args.is_empty() || !args.is_empty() {
+                return Err(err(span, "`read_line` expects 0 arguments"));
+            }
+            let option_enum = self
+                .mono
+                .instantiate_enum("Option", &[Type::String], span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::StdinReadLine { option_enum },
+                ty: Type::Enum(option_enum),
+            });
+        }
+
+        if callee == "args" {
+            if !type_args.is_empty() || !args.is_empty() {
+                return Err(err(span, "`args` expects 0 arguments"));
+            }
+            let list_id = self.mono.instantiate_list(Type::String);
+            return Ok(TypedExpr {
+                kind: TypedExprKind::ProgramArgs { list_id },
+                ty: Type::List(list_id),
+            });
+        }
+
+        if let Some(ext) = self.mono.extern_funcs.get(callee).cloned() {
+            if self.unsafe_depth == 0 {
+                return Err(err(
+                    span,
+                    &format!("calling extern C function '{}' requires an `unsafe {{ ... }}` block", callee),
+                ));
+            }
+            if !type_args.is_empty() {
+                return Err(err(
+                    span,
+                    &format!("extern function '{}' does not take generic type arguments", callee),
+                ));
+            }
+            let sig_params: Vec<FuncParamSig> = ext
+                .params
+                .iter()
+                .map(|(pname, _, pty)| FuncParamSig::Value {
+                    mode: ParamMode::In,
+                    name: pname.clone(),
+                    ty: *pty,
+                })
+                .collect();
+            let typed_args = self.check_call_args(callee, &sig_params, args, None, span)?;
+            let call_args: Vec<TypedExpr> = typed_args
+                .into_iter()
+                .map(|a| match a {
+                    TypedCallArg::Value { expr, .. } => expr,
+                    TypedCallArg::Callback { .. } => unreachable!(),
+                })
+                .collect();
+            let arg_abis: Vec<ExternAbiType> = ext.params.iter().map(|(_, abi, _)| *abi).collect();
+            return Ok(TypedExpr {
+                kind: TypedExprKind::ExternCall {
+                    name: ext.name,
+                    args: call_args,
+                    arg_abis,
+                    ret_abi: ext.return_abi,
+                },
+                ty: ext.return_type,
+            });
+        }
+
         if callee == "spawn_thread" {
             if type_args.len() > 1 {
                 return Err(err(span, "`spawn_thread` takes at most 1 return type argument"));
@@ -5101,11 +5615,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
             self.return_targets.push(target);
             let saved_loop = self.loop_depth;
+            let saved_unsafe = self.unsafe_depth;
             self.loop_depth = 0;
+            self.unsafe_depth = 0;
 
             let body_res = self.check_block(body, false);
 
             self.loop_depth = saved_loop;
+            self.unsafe_depth = saved_unsafe;
             let popped_target = self.return_targets.pop().expect("return target");
             let frame = self.capture_frames.pop().expect("capture frame");
             self.scopes.pop();
@@ -5329,6 +5846,66 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             len: Box::new(len),
                         },
                         ty: Type::Span,
+                    });
+                }
+
+                if name == "Ptr" {
+                    if method != "null"
+                        || !receiver_type_args.is_empty()
+                        || !method_type_args.is_empty()
+                        || !args.is_empty()
+                    {
+                        return Err(err(span, "`Ptr` only supports `Ptr.null()` as an associated constructor"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrNull,
+                        ty: Type::Ptr,
+                    });
+                }
+
+                if name == "File" {
+                    if method != "open" || !receiver_type_args.is_empty() || !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`File` only supports `File.open(path, mode)` as an associated constructor",
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "File.open",
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "path".to_string(),
+                                ty: Type::String,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "mode".to_string(),
+                                ty: Type::String,
+                            },
+                        ],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let mode = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let path = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let result_enum = self
+                        .mono
+                        .instantiate_enum("Result", &[Type::File, Type::String], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::FileOpen {
+                            path: Box::new(path),
+                            mode: Box::new(mode),
+                            result_enum,
+                        },
+                        ty: Type::Enum(result_enum),
                     });
                 }
 
@@ -5834,6 +6411,67 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::String,
                     });
                 }
+                "byte_at" => {
+                    let mut typed_args = self.check_call_args(
+                        "String.byte_at",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "index".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let index_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringByteAt {
+                            s: Box::new(typed_receiver),
+                            index: Box::new(index_arg),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "with_cstr" => {
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::In,
+                            ty: Type::Ptr,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let self_place = extract_place(receiver).map(|p| PlaceArg {
+                        group: 0,
+                        is_mut: false,
+                        place: Some(p),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    });
+                    let mut typed_args = self.check_call_args(
+                        "String.with_cstr",
+                        &[FuncParamSig::Callback {
+                            name: "cb".to_string(),
+                            sig: cb_sig,
+                        }],
+                        args,
+                        self_place,
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringWithCstr {
+                            s: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
                 "slice" => {
                     let mut typed_args = self.check_call_args(
                         "String.slice",
@@ -5863,6 +6501,280 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         span,
                         &format!("type 'String' has no method '{method}'"),
                     ));
+                }
+            }
+        }
+
+        // Built-in `Ptr` methods.
+        if target_ty == Type::Ptr && method_type_args.is_empty() {
+            match method {
+                "is_null" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Ptr.is_null` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrIsNull {
+                            ptr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "offset" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.offset` requires an `unsafe { ... }` block"));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Ptr.offset",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "bytes".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let bytes = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrOffset {
+                            ptr: Box::new(typed_receiver),
+                            bytes: Box::new(bytes),
+                        },
+                        ty: Type::Ptr,
+                    });
+                }
+                "read_byte" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.read_byte` requires an `unsafe { ... }` block"));
+                    }
+                    if !args.is_empty() {
+                        return Err(err(span, "`Ptr.read_byte` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrReadByte {
+                            ptr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "write_byte" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.write_byte` requires an `unsafe { ... }` block"));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Ptr.write_byte",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "byte".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let byte = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrWriteByte {
+                            ptr: Box::new(typed_receiver),
+                            byte: Box::new(byte),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "read_int" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.read_int` requires an `unsafe { ... }` block"));
+                    }
+                    if !args.is_empty() {
+                        return Err(err(span, "`Ptr.read_int` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrReadInt {
+                            ptr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "write_int" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.write_int` requires an `unsafe { ... }` block"));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Ptr.write_int",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "val".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrWriteInt {
+                            ptr: Box::new(typed_receiver),
+                            val: Box::new(val),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "to_string" => {
+                    if self.unsafe_depth == 0 {
+                        return Err(err(span, "`Ptr.to_string` requires an `unsafe { ... }` block"));
+                    }
+                    if !args.is_empty() {
+                        return Err(err(span, "`Ptr.to_string` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PtrToString {
+                            ptr: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Ptr.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Ptr,
+                    });
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'Ptr' has no method '{method}'")));
+                }
+            }
+        }
+
+        // Built-in `File` methods.
+        if target_ty == Type::File && method_type_args.is_empty() {
+            match method {
+                "read_all" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`File.read_all` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::FileReadAll {
+                            file: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                "read_line" | "write_str" | "flush" | "close" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, &format!("`File.{method}` requires a mutable File binding"))
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `File.{method}` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    match method {
+                        "read_line" => {
+                            if !args.is_empty() {
+                                return Err(err(span, "`File.read_line` expects 0 arguments"));
+                            }
+                            let option_enum = self
+                                .mono
+                                .instantiate_enum("Option", &[Type::String], span)?;
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::FileReadLine {
+                                    file: Box::new(typed_receiver),
+                                    option_enum,
+                                },
+                                ty: Type::Enum(option_enum),
+                            });
+                        }
+                        "write_str" => {
+                            let mut typed_args = self.check_call_args(
+                                "File.write_str",
+                                &[FuncParamSig::Value {
+                                    mode: ParamMode::In,
+                                    name: "s".to_string(),
+                                    ty: Type::String,
+                                }],
+                                args,
+                                Some(self_place),
+                                span,
+                            )?;
+                            let s = match typed_args.pop().unwrap() {
+                                TypedCallArg::Value { expr, .. } => expr,
+                                TypedCallArg::Callback { .. } => unreachable!(),
+                            };
+                            let result_enum = self
+                                .mono
+                                .instantiate_enum("Result", &[Type::Int, Type::String], span)?;
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::FileWriteStr {
+                                    file: Box::new(typed_receiver),
+                                    s: Box::new(s),
+                                    result_enum,
+                                },
+                                ty: Type::Enum(result_enum),
+                            });
+                        }
+                        "flush" => {
+                            if !args.is_empty() {
+                                return Err(err(span, "`File.flush` expects 0 arguments"));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::FileFlush {
+                                    file: Box::new(typed_receiver),
+                                },
+                                ty: Type::Void,
+                            });
+                        }
+                        "close" => {
+                            if !args.is_empty() {
+                                return Err(err(span, "`File.close` expects 0 arguments"));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::FileClose {
+                                    file: Box::new(typed_receiver),
+                                },
+                                ty: Type::Void,
+                            });
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                "clone" => {
+                    return Err(err(span, "cannot clone `File` handle"));
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'File' has no method '{method}'")));
                 }
             }
         }
@@ -5937,6 +6849,67 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             s: Box::new(s_arg),
                         },
                         ty: Type::Span,
+                    });
+                }
+                "byte_at" => {
+                    let mut typed_args = self.check_call_args(
+                        "String.byte_at",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "index".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let index_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringByteAt {
+                            s: Box::new(typed_receiver),
+                            index: Box::new(index_arg),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "with_cstr" => {
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::In,
+                            ty: Type::Ptr,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let self_place = extract_place(receiver).map(|p| PlaceArg {
+                        group: 0,
+                        is_mut: false,
+                        place: Some(p),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    });
+                    let mut typed_args = self.check_call_args(
+                        "String.with_cstr",
+                        &[FuncParamSig::Callback {
+                            name: "cb".to_string(),
+                            sig: cb_sig,
+                        }],
+                        args,
+                        self_place,
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringWithCstr {
+                            s: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
                     });
                 }
                 "slice" => {

@@ -2,12 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
 use crate::typecheck::{
-    ArenaRefId, CallbackSig, ChannelId, EnumId, HandleId, ListId, MapId, MonoArenaRefDef,
-    MonoChannelDef, MonoEnumDef, MonoHandleDef, MonoListDef, MonoMapDef, MonoMutexDef, MonoPoolDef,
-    MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoSharedDef, MonoStructDef, MonoThreadDef,
-    MonoWeakDef, MutexId, PoolId, ReceiverId, RwLockId, SenderId, SharedId, StructId, ThreadId,
-    Type, TypeDecl, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldInit, TypedFunction,
-    TypedMatchArm, TypedParam, TypedPattern, TypedProgram, TypedStmt, WeakId,
+    ArenaRefId, CallbackSig, ChannelId, EnumId, ExternAbiType, HandleId, ListId, MapId,
+    MonoArenaRefDef, MonoChannelDef, MonoEnumDef, MonoHandleDef, MonoListDef, MonoMapDef,
+    MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoSharedDef,
+    MonoStructDef, MonoThreadDef, MonoWeakDef, MutexId, PoolId, ReceiverId, RwLockId, SenderId,
+    SharedId, StructId, ThreadId, Type, TypeDecl, TypedCallArg, TypedExpr, TypedExprKind,
+    TypedExternFunc, TypedFieldInit, TypedFunction, TypedMatchArm, TypedParam, TypedPattern,
+    TypedProgram, TypedStmt, WeakId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -21,6 +22,7 @@ pub struct FlagKey {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrProgram {
+    pub externs: Vec<TypedExternFunc>,
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
     pub lists: Vec<MonoListDef>,
@@ -545,6 +547,92 @@ pub enum IrExprKind {
     Println {
         arg: Box<IrExpr>,
     },
+    StringByteAt {
+        s: Box<IrExpr>,
+        index: Box<IrExpr>,
+    },
+    StringWithCstr {
+        s: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+    },
+    PtrNull,
+    PtrIsNull {
+        ptr: Box<IrExpr>,
+    },
+    PtrOffset {
+        ptr: Box<IrExpr>,
+        bytes: Box<IrExpr>,
+    },
+    PtrReadByte {
+        ptr: Box<IrExpr>,
+    },
+    PtrWriteByte {
+        ptr: Box<IrExpr>,
+        byte: Box<IrExpr>,
+    },
+    PtrReadInt {
+        ptr: Box<IrExpr>,
+    },
+    PtrWriteInt {
+        ptr: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    PtrToString {
+        ptr: Box<IrExpr>,
+    },
+    ExternCall {
+        name: String,
+        args: Vec<IrExpr>,
+        arg_abis: Vec<ExternAbiType>,
+        ret_abi: ExternAbiType,
+    },
+    FileOpen {
+        path: Box<IrExpr>,
+        mode: Box<IrExpr>,
+        result_enum: EnumId,
+    },
+    FileReadAll {
+        file: Box<IrExpr>,
+    },
+    FileReadLine {
+        file: Box<IrExpr>,
+        option_enum: EnumId,
+    },
+    FileWriteStr {
+        file: Box<IrExpr>,
+        s: Box<IrExpr>,
+        result_enum: EnumId,
+    },
+    FileFlush {
+        file: Box<IrExpr>,
+    },
+    FileClose {
+        file: Box<IrExpr>,
+    },
+    ReadFile {
+        path: Box<IrExpr>,
+        result_enum: EnumId,
+    },
+    WriteFile {
+        path: Box<IrExpr>,
+        contents: Box<IrExpr>,
+        result_enum: EnumId,
+    },
+    StdinReadLine {
+        option_enum: EnumId,
+    },
+    ProgramArgs {
+        list_id: ListId,
+    },
+    EnumVariantTagIs {
+        expr: Box<IrExpr>,
+        tag: usize,
+    },
+    EnumVariantField {
+        expr: Box<IrExpr>,
+        variant_idx: usize,
+        field_idx: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -598,6 +686,7 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
     callbacks.sort_by_key(|c| c.id);
     lifted_threads.sort_by_key(|t| t.id);
     Ok(IrProgram {
+        externs: program.externs.clone(),
         structs: program.structs.clone(),
         enums: program.enums.clone(),
         lists: program.lists.clone(),
@@ -647,6 +736,7 @@ fn lower_function(
         active_for_borrows: HashMap::new(),
         temp_counter: 0,
         suppress_flag_writes: false,
+        in_flight_try_drops: Vec::new(),
     };
 
     let mut ir_params = Vec::with_capacity(func.params.len());
@@ -736,6 +826,7 @@ struct LowerCtx<'a> {
     active_for_borrows: HashMap<LocalId, usize>,
     temp_counter: usize,
     suppress_flag_writes: bool,
+    in_flight_try_drops: Vec<(IrExpr, Type)>,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -753,7 +844,8 @@ impl<'a> LowerCtx<'a> {
             | Type::Channel(_)
             | Type::Sender(_)
             | Type::Receiver(_)
-            | Type::Arena => true,
+            | Type::Arena
+            | Type::File => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
             Type::Enum(eid) => self.enums[eid.0].needs_drop,
             _ => false,
@@ -1186,6 +1278,7 @@ impl<'a> LowerCtx<'a> {
                     &mut cond_writes,
                     &mut cond_drops,
                 )?;
+                let has_cond_pre = !cond_pre.is_empty();
                 out.extend(cond_pre);
                 out.extend(cond_writes);
 
@@ -1240,7 +1333,7 @@ impl<'a> LowerCtx<'a> {
                 }
                 self.states = post_loop;
 
-                if cond_drops.is_empty() {
+                if cond_drops.is_empty() && !has_cond_pre {
                     out.push(IrStmt::While {
                         cond: ir_cond,
                         body: ir_body,
@@ -1453,6 +1546,22 @@ impl<'a> LowerCtx<'a> {
                 });
                 wrapped.extend(inner_ir);
                 out.push(IrStmt::Scope(wrapped));
+                Ok(inner_term)
+            }
+
+            TypedStmt::Unsafe { body } => {
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let (mut inner_ir, inner_term) = self.lower_block(body, false)?;
+                let scope_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                if !inner_term {
+                    inner_ir.extend(self.emit_drops_for_locals(&scope_locals));
+                }
+                for id in scope_locals {
+                    self.states.remove(&id);
+                }
+                out.push(IrStmt::Scope(inner_ir));
                 Ok(inner_term)
             }
 
@@ -1937,12 +2046,73 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedExprKind::Binary { left, op, right } => {
-                let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
-                let ir_right = self.lower_expr(right, false, pre, post_writes, temp_drops)?;
-                IrExprKind::Binary {
-                    left: Box::new(ir_left),
-                    op: *op,
-                    right: Box::new(ir_right),
+                if matches!(op, BinaryOp::And | BinaryOp::Or) {
+                    let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
+                    let mut r_pre = Vec::new();
+                    let mut r_post = Vec::new();
+                    let mut r_drops = Vec::new();
+                    let ir_right =
+                        self.lower_expr(right, false, &mut r_pre, &mut r_post, &mut r_drops)?;
+                    if r_pre.is_empty() && r_post.is_empty() && r_drops.is_empty() {
+                        IrExprKind::Binary {
+                            left: Box::new(ir_left),
+                            op: *op,
+                            right: Box::new(ir_right),
+                        }
+                    } else {
+                        let sc_name = self.next_temp_name("__noor_sc");
+                        pre.push(IrStmt::Let {
+                            local: LocalId(usize::MAX),
+                            c_name: sc_name.clone(),
+                            ty: Type::Bool,
+                            value: ir_left,
+                            drop_flags: Vec::new(),
+                        });
+                        let sc_var = IrExpr {
+                            kind: IrExprKind::Var {
+                                c_name: sc_name.clone(),
+                                is_mut_param: false,
+                            },
+                            ty: Type::Bool,
+                        };
+                        let guard = if *op == BinaryOp::And {
+                            sc_var.clone()
+                        } else {
+                            IrExpr {
+                                kind: IrExprKind::Unary {
+                                    op: UnaryOp::Not,
+                                    expr: Box::new(sc_var.clone()),
+                                },
+                                ty: Type::Bool,
+                            }
+                        };
+                        let mut branch = r_pre;
+                        branch.push(IrStmt::Assign {
+                            target: sc_var,
+                            op: AssignOp::Assign,
+                            value: ir_right,
+                            drop_old: false,
+                        });
+                        branch.extend(r_post);
+                        branch.extend(r_drops);
+                        pre.push(IrStmt::If {
+                            cond: guard,
+                            then_body: branch,
+                            else_body: None,
+                        });
+                        IrExprKind::Var {
+                            c_name: sc_name,
+                            is_mut_param: false,
+                        }
+                    }
+                } else {
+                    let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
+                    let ir_right = self.lower_expr(right, false, pre, post_writes, temp_drops)?;
+                    IrExprKind::Binary {
+                        left: Box::new(ir_left),
+                        op: *op,
+                        right: Box::new(ir_right),
+                    }
                 }
             }
 
@@ -2542,6 +2712,7 @@ impl<'a> LowerCtx<'a> {
                         active_for_borrows: HashMap::new(),
                         temp_counter: 0,
                         suppress_flag_writes: false,
+                        in_flight_try_drops: Vec::new(),
                     };
 
                     let mut cap_local_ids = Vec::with_capacity(lifted_caps.len());
@@ -2701,6 +2872,320 @@ impl<'a> LowerCtx<'a> {
                     arg: Box::new(ir_arg),
                 }
             }
+
+            TypedExprKind::StringByteAt { s, index } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_idx = self.lower_expr(index, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringByteAt {
+                    s: Box::new(ir_s),
+                    index: Box::new(ir_idx),
+                }
+            }
+
+            TypedExprKind::StringWithCstr { s, callback } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::StringWithCstr {
+                    s: Box::new(ir_s),
+                    callback: Box::new(ir_cb),
+                }
+            }
+
+            TypedExprKind::PtrNull => IrExprKind::PtrNull,
+
+            TypedExprKind::PtrIsNull { ptr } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PtrIsNull { ptr: Box::new(ir_p) }
+            }
+
+            TypedExprKind::PtrOffset { ptr, bytes } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                let ir_b = self.lower_expr(bytes, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PtrOffset {
+                    ptr: Box::new(ir_p),
+                    bytes: Box::new(ir_b),
+                }
+            }
+
+            TypedExprKind::PtrReadByte { ptr } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PtrReadByte { ptr: Box::new(ir_p) }
+            }
+
+            TypedExprKind::PtrWriteByte { ptr, byte } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                let ir_b = self.lower_expr(byte, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PtrWriteByte {
+                    ptr: Box::new(ir_p),
+                    byte: Box::new(ir_b),
+                }
+            }
+
+            TypedExprKind::PtrReadInt { ptr } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PtrReadInt { ptr: Box::new(ir_p) }
+            }
+
+            TypedExprKind::PtrWriteInt { ptr, val } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                let ir_v = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PtrWriteInt {
+                    ptr: Box::new(ir_p),
+                    val: Box::new(ir_v),
+                }
+            }
+
+            TypedExprKind::PtrToString { ptr } => {
+                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::PtrToString { ptr: Box::new(ir_p) }
+            }
+
+            TypedExprKind::ExternCall {
+                name,
+                args,
+                arg_abis,
+                ret_abi,
+            } => {
+                let mut ir_args = Vec::with_capacity(args.len());
+                for a in args {
+                    ir_args.push(self.lower_expr(a, false, pre, post_writes, temp_drops)?);
+                }
+                IrExprKind::ExternCall {
+                    name: name.clone(),
+                    args: ir_args,
+                    arg_abis: arg_abis.clone(),
+                    ret_abi: *ret_abi,
+                }
+            }
+
+            TypedExprKind::FileOpen {
+                path,
+                mode,
+                result_enum,
+            } => {
+                let ir_path = self.lower_expr(path, false, pre, post_writes, temp_drops)?;
+                let ir_mode = self.lower_expr(mode, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::FileOpen {
+                    path: Box::new(ir_path),
+                    mode: Box::new(ir_mode),
+                    result_enum: *result_enum,
+                }
+            }
+
+            TypedExprKind::FileReadAll { file } => {
+                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::FileReadAll {
+                    file: Box::new(ir_f),
+                }
+            }
+
+            TypedExprKind::FileReadLine { file, option_enum } => {
+                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::FileReadLine {
+                    file: Box::new(ir_f),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::FileWriteStr { file, s, result_enum } => {
+                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::FileWriteStr {
+                    file: Box::new(ir_f),
+                    s: Box::new(ir_s),
+                    result_enum: *result_enum,
+                }
+            }
+
+            TypedExprKind::FileFlush { file } => {
+                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
+                IrExprKind::FileFlush {
+                    file: Box::new(ir_f),
+                }
+            }
+
+            TypedExprKind::FileClose { file } => {
+                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
+                IrExprKind::FileClose {
+                    file: Box::new(ir_f),
+                }
+            }
+
+            TypedExprKind::ReadFile { path, result_enum } => {
+                let ir_p = self.lower_expr(path, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::ReadFile {
+                    path: Box::new(ir_p),
+                    result_enum: *result_enum,
+                }
+            }
+
+            TypedExprKind::WriteFile {
+                path,
+                contents,
+                result_enum,
+            } => {
+                let ir_p = self.lower_expr(path, false, pre, post_writes, temp_drops)?;
+                let ir_c = self.lower_expr(contents, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::WriteFile {
+                    path: Box::new(ir_p),
+                    contents: Box::new(ir_c),
+                    result_enum: *result_enum,
+                }
+            }
+
+            TypedExprKind::StdinReadLine { option_enum } => {
+                is_owned_rvalue = true;
+                IrExprKind::StdinReadLine {
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::ProgramArgs { list_id } => {
+                is_owned_rvalue = true;
+                IrExprKind::ProgramArgs { list_id: *list_id }
+            }
+
+            TypedExprKind::TryResult {
+                expr: inner,
+                src_enum,
+                dst_enum,
+                ok_ty: _,
+                err_ty: _,
+            } => {
+                let src_ty = Type::Enum(*src_enum);
+                let consume_inner = self.type_needs_drop(src_ty);
+                let ir_inner = self.lower_expr(inner, consume_inner, pre, post_writes, temp_drops)?;
+                let tmp_name = self.next_temp_name("__noor_try");
+                pre.push(IrStmt::Let {
+                    local: LocalId(usize::MAX),
+                    c_name: tmp_name.clone(),
+                    ty: src_ty,
+                    value: ir_inner,
+                    drop_flags: Vec::new(),
+                });
+                let tmp_var = IrExpr {
+                    kind: IrExprKind::Var {
+                        c_name: tmp_name,
+                        is_mut_param: false,
+                    },
+                    ty: src_ty,
+                };
+                let mut err_drops = temp_drops.clone();
+                for (in_flight_expr, _) in &self.in_flight_try_drops {
+                    err_drops.push(IrStmt::DropTemp {
+                        expr: in_flight_expr.clone(),
+                    });
+                }
+                for scope in self.scopes.iter().rev() {
+                    err_drops.extend(self.emit_drops_for_locals(scope));
+                }
+                let err_payload = IrExpr {
+                    kind: IrExprKind::EnumVariantField {
+                        expr: Box::new(tmp_var.clone()),
+                        variant_idx: 1,
+                        field_idx: 0,
+                    },
+                    ty: self.enums[src_enum.0].variants[1].fields[0],
+                };
+                let ret_err = IrExpr {
+                    kind: IrExprKind::EnumLit {
+                        enum_id: *dst_enum,
+                        variant_idx: 1,
+                        fields: vec![err_payload],
+                    },
+                    ty: Type::Enum(*dst_enum),
+                };
+                pre.push(IrStmt::If {
+                    cond: IrExpr {
+                        kind: IrExprKind::EnumVariantTagIs {
+                            expr: Box::new(tmp_var.clone()),
+                            tag: 1,
+                        },
+                        ty: Type::Bool,
+                    },
+                    then_body: vec![IrStmt::Return {
+                        value: Some((ret_err, Type::Enum(*dst_enum))),
+                        drops: err_drops,
+                    }],
+                    else_body: None,
+                });
+                is_owned_rvalue = true;
+                IrExprKind::EnumVariantField {
+                    expr: Box::new(tmp_var),
+                    variant_idx: 0,
+                    field_idx: 0,
+                }
+            }
+
+            TypedExprKind::TryOption {
+                expr: inner,
+                src_enum,
+                dst_enum,
+                some_ty: _,
+            } => {
+                let src_ty = Type::Enum(*src_enum);
+                let consume_inner = self.type_needs_drop(src_ty);
+                let ir_inner = self.lower_expr(inner, consume_inner, pre, post_writes, temp_drops)?;
+                let tmp_name = self.next_temp_name("__noor_try");
+                pre.push(IrStmt::Let {
+                    local: LocalId(usize::MAX),
+                    c_name: tmp_name.clone(),
+                    ty: src_ty,
+                    value: ir_inner,
+                    drop_flags: Vec::new(),
+                });
+                let tmp_var = IrExpr {
+                    kind: IrExprKind::Var {
+                        c_name: tmp_name,
+                        is_mut_param: false,
+                    },
+                    ty: src_ty,
+                };
+                let mut err_drops = temp_drops.clone();
+                for (in_flight_expr, _) in &self.in_flight_try_drops {
+                    err_drops.push(IrStmt::DropTemp {
+                        expr: in_flight_expr.clone(),
+                    });
+                }
+                for scope in self.scopes.iter().rev() {
+                    err_drops.extend(self.emit_drops_for_locals(scope));
+                }
+                let ret_none = IrExpr {
+                    kind: IrExprKind::EnumLit {
+                        enum_id: *dst_enum,
+                        variant_idx: 1,
+                        fields: Vec::new(),
+                    },
+                    ty: Type::Enum(*dst_enum),
+                };
+                pre.push(IrStmt::If {
+                    cond: IrExpr {
+                        kind: IrExprKind::EnumVariantTagIs {
+                            expr: Box::new(tmp_var.clone()),
+                            tag: 1,
+                        },
+                        ty: Type::Bool,
+                    },
+                    then_body: vec![IrStmt::Return {
+                        value: Some((ret_none, Type::Enum(*dst_enum))),
+                        drops: err_drops,
+                    }],
+                    else_body: None,
+                });
+                is_owned_rvalue = true;
+                IrExprKind::EnumVariantField {
+                    expr: Box::new(tmp_var),
+                    variant_idx: 0,
+                    field_idx: 0,
+                }
+            }
         };
 
         let built = IrExpr { kind, ty };
@@ -2736,6 +3221,11 @@ impl<'a> LowerCtx<'a> {
         post_writes: &mut Vec<IrStmt>,
         temp_drops: &mut Vec<IrStmt>,
     ) -> Result<Vec<IrCallArg>, String> {
+        let track_in_flight = args.iter().any(|a| match a {
+            TypedCallArg::Value { expr, .. } => typed_expr_has_try(expr),
+            TypedCallArg::Callback { .. } => false,
+        });
+        let saved_in_flight = self.in_flight_try_drops.len();
         let mut ir_args = Vec::with_capacity(args.len());
         for arg in args {
             match arg {
@@ -2746,6 +3236,7 @@ impl<'a> LowerCtx<'a> {
                                 && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0
                                 && !self.locals[root.0].is_mut_param
                             {
+                                self.in_flight_try_drops.truncate(saved_in_flight);
                                 return Err(format!(
                                     "in function '{}': cannot pass '{}' as `mut` while it is borrowed by a `for` loop",
                                     self.func_name, self.locals[root.0].name
@@ -2756,9 +3247,30 @@ impl<'a> LowerCtx<'a> {
                     let consume = *mode == ParamMode::Move && !arg_expr.ty.is_copy();
                     let ir_arg =
                         self.lower_expr(arg_expr, consume, pre, post_writes, temp_drops)?;
+                    let arg_final = if track_in_flight && consume && self.type_needs_drop(arg_expr.ty) {
+                        let tmp_arg = self.next_temp_name("__noor_arg");
+                        pre.push(IrStmt::Let {
+                            local: LocalId(usize::MAX),
+                            c_name: tmp_arg.clone(),
+                            ty: arg_expr.ty,
+                            value: ir_arg,
+                            drop_flags: Vec::new(),
+                        });
+                        let v = IrExpr {
+                            kind: IrExprKind::Var {
+                                c_name: tmp_arg,
+                                is_mut_param: false,
+                            },
+                            ty: arg_expr.ty,
+                        };
+                        self.in_flight_try_drops.push((v.clone(), arg_expr.ty));
+                        v
+                    } else {
+                        ir_arg
+                    };
                     ir_args.push(IrCallArg::Value {
                         mode: *mode,
-                        expr: ir_arg,
+                        expr: arg_final,
                     });
                 }
                 TypedCallArg::Callback { expr } => {
@@ -2766,6 +3278,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
         }
+        self.in_flight_try_drops.truncate(saved_in_flight);
         Ok(ir_args)
     }
 
@@ -2858,6 +3371,7 @@ impl<'a> LowerCtx<'a> {
                         active_for_borrows: HashMap::new(),
                         temp_counter: 0,
                         suppress_flag_writes: false,
+                        in_flight_try_drops: Vec::new(),
                     };
 
                     for (cap_spec, ir_cap) in captures.iter().zip(ir_captures.iter()) {
@@ -3436,6 +3950,61 @@ fn prune_unused_flags(stmts: &mut Vec<IrStmt>, active: &HashSet<String>) {
             }
             _ => {}
         }
+    }
+}
+
+fn typed_expr_has_try(expr: &TypedExpr) -> bool {
+    match &expr.kind {
+        TypedExprKind::TryResult { .. } | TypedExprKind::TryOption { .. } => true,
+        TypedExprKind::ListLit { items, .. } => items.iter().any(typed_expr_has_try),
+        TypedExprKind::Index { base, index } => {
+            typed_expr_has_try(base) || typed_expr_has_try(index)
+        }
+        TypedExprKind::StringConcat { left, right } | TypedExprKind::Binary { left, right, .. } => {
+            typed_expr_has_try(left) || typed_expr_has_try(right)
+        }
+        TypedExprKind::StringLen { expr: e }
+        | TypedExprKind::ListLen { expr: e }
+        | TypedExprKind::ListPop { list: e, .. }
+        | TypedExprKind::FieldAccess { base: e, .. }
+        | TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Move { expr: e }
+        | TypedExprKind::Clone { expr: e }
+        | TypedExprKind::SpanStart { expr: e }
+        | TypedExprKind::SpanLen { expr: e }
+        | TypedExprKind::ArenaBytesUsed { arena: e }
+        | TypedExprKind::PtrIsNull { ptr: e }
+        | TypedExprKind::PtrReadByte { ptr: e }
+        | TypedExprKind::PtrReadInt { ptr: e }
+        | TypedExprKind::PtrToString { ptr: e }
+        | TypedExprKind::FileReadAll { file: e }
+        | TypedExprKind::FileReadLine { file: e, .. }
+        | TypedExprKind::FileFlush { file: e }
+        | TypedExprKind::FileClose { file: e }
+        | TypedExprKind::ReadFile { path: e, .. }
+        | TypedExprKind::Println { arg: e } => typed_expr_has_try(e),
+        TypedExprKind::StringByteAt { s: a, index: b }
+        | TypedExprKind::StringWithCstr { s: a, callback: b }
+        | TypedExprKind::PtrOffset { ptr: a, bytes: b }
+        | TypedExprKind::PtrWriteByte { ptr: a, byte: b }
+        | TypedExprKind::PtrWriteInt { ptr: a, val: b }
+        | TypedExprKind::FileOpen { path: a, mode: b, .. }
+        | TypedExprKind::WriteFile { path: a, contents: b, .. }
+        | TypedExprKind::SpanNew { start: a, len: b }
+        | TypedExprKind::StringSlice { s: a, span: b } => {
+            typed_expr_has_try(a) || typed_expr_has_try(b)
+        }
+        TypedExprKind::FileWriteStr { file: a, s: b, .. } => {
+            typed_expr_has_try(a) || typed_expr_has_try(b)
+        }
+        TypedExprKind::Call { args, .. } | TypedExprKind::CallbackCall { args, .. } => args
+            .iter()
+            .any(|a| matches!(a, TypedCallArg::Value { expr, .. } if typed_expr_has_try(expr))),
+        TypedExprKind::ExternCall { args, .. } | TypedExprKind::EnumLit { fields: args, .. } => {
+            args.iter().any(typed_expr_has_try)
+        }
+        TypedExprKind::StructLit { fields, .. } => fields.iter().any(|f| typed_expr_has_try(&f.value)),
+        _ => false,
     }
 }
 

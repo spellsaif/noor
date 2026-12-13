@@ -1,8 +1,9 @@
-use noor::{codegen, ir, lexer, parser, typecheck};
+use noor::{codegen, ir, lexer, load_program_from_file, typecheck};
 
 use std::env;
 use std::fs;
 use std::io;
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -21,12 +22,15 @@ enum Mode {
         no_restrict: bool,
         allocator: Allocator,
         cc: Option<String>,
+        links: Vec<String>,
     },
     Run {
         release: bool,
         no_restrict: bool,
         allocator: Allocator,
         cc: Option<String>,
+        links: Vec<String>,
+        prog_args: Vec<String>,
     },
 }
 
@@ -43,7 +47,7 @@ fn main() -> ExitCode {
 fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
+            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor> [-- <args>...]\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--link <lib>]... <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
             args[0]
         )
     };
@@ -64,10 +68,16 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let mut no_restrict = false;
     let mut allocator = Allocator::System;
     let mut cc: Option<String> = None;
+    let mut links: Vec<String> = Vec::new();
+    let mut prog_args: Vec<String> = Vec::new();
     let mut input_path: Option<String> = None;
 
     while idx < args.len() {
         match args[idx].as_str() {
+            "--" => {
+                prog_args.extend(args[idx + 1..].iter().cloned());
+                break;
+            }
             "--tokens" => inspect_mode = Some("tokens"),
             "--ast" => inspect_mode = Some("ast"),
             "--release" => release = true,
@@ -96,6 +106,13 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
                 }
                 cc = Some(args[idx].clone());
             }
+            "--link" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected library name after '--link'".to_string());
+                }
+                links.push(args[idx].clone());
+            }
             flag if flag.starts_with('-') => {
                 return Err(format!("unknown flag '{flag}'\n{}", usage()));
             }
@@ -118,12 +135,15 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
             no_restrict,
             allocator,
             cc,
+            links,
+            prog_args,
         },
         _ => Mode::Build {
             release,
             no_restrict,
             allocator,
             cc,
+            links,
         },
     };
 
@@ -134,21 +154,19 @@ fn run_cli() -> Result<u8, String> {
     let args: Vec<String> = env::args().collect();
     let (mode, input_path) = parse_cli(&args)?;
 
-    // Stage 0: Read source file
-    let source = fs::read_to_string(&input_path)
-        .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
-
-    // Stage 1: Lexer (text -> tokens)
-    let tokens = lexer::tokenize(&source)?;
+    // Stage 1: Token inspection if requested
     if matches!(mode, Mode::Tokens) {
+        let source = fs::read_to_string(&input_path)
+            .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
+        let tokens = lexer::tokenize(&source)?;
         for token in &tokens {
             println!("{:>3}:{:<3} {:?}", token.line, token.col, token.kind);
         }
         return Ok(0);
     }
 
-    // Stage 2: Parser (tokens -> AST)
-    let program = parser::parse(tokens)?;
+    // Stage 2: Load & parse entry module plus recursive `import` dependencies
+    let program = load_program_from_file(Path::new(&input_path))?;
     if matches!(mode, Mode::Ast) {
         println!("{program:#?}");
         return Ok(0);
@@ -163,19 +181,22 @@ fn run_cli() -> Result<u8, String> {
     // Stage 4: Lowered Ownership IR & Drop Insertion
     let ir = ir::lower_and_check(&typed)?;
 
-    let (release, no_restrict, allocator, cc_override, should_run) = match mode {
+    let (release, no_restrict, allocator, cc_override, links, prog_args, should_run) = match mode {
         Mode::Build {
             release,
             no_restrict,
             allocator,
             cc,
-        } => (release, no_restrict, allocator, cc, false),
+            links,
+        } => (release, no_restrict, allocator, cc, links, Vec::new(), false),
         Mode::Run {
             release,
             no_restrict,
             allocator,
             cc,
-        } => (release, no_restrict, allocator, cc, true),
+            links,
+            prog_args,
+        } => (release, no_restrict, allocator, cc, links, prog_args, true),
         _ => unreachable!(),
     };
 
@@ -204,10 +225,12 @@ fn run_cli() -> Result<u8, String> {
         use_pthread,
         allocator,
         cc_override.as_deref(),
+        &links,
     )?;
 
     if should_run {
         let status = Command::new(&bin_path)
+            .args(&prog_args)
             .status()
             .map_err(|e| format!("Failed to run '{bin_path}': {e}"))?;
         let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
@@ -264,6 +287,7 @@ fn compile_c(
     use_pthread: bool,
     allocator: Allocator,
     cc_override: Option<&str>,
+    links: &[String],
 ) -> Result<(), String> {
     let alloc_args = allocator_link_args(allocator);
     let candidates: Vec<&str> = if let Some(cc) = cc_override {
@@ -284,6 +308,13 @@ fn compile_c(
             cmd.arg("-DNOOR_USE_MIMALLOC");
         }
         cmd.args(&alloc_args);
+        for lib in links {
+            if lib.starts_with('-') {
+                cmd.arg(lib);
+            } else {
+                cmd.arg(format!("-l{lib}"));
+            }
+        }
         if release && compiler != "tcc" {
             cmd.arg("-O3");
         }

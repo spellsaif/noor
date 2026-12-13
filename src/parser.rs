@@ -1,9 +1,9 @@
 use crate::{
     ast::{
         ArgMode, AssignOp, BinaryOp, Block, CallArg, CallbackParam, CallbackParamSpec, EnumDef,
-        Expr, ExprKind, FieldDef, Function, GenericParam, ImplBlock, MatchArm, Param, ParamMode,
-        Pattern, PatternKind, Program, Span, Stmt, StructDef, StructFieldInit, TypeRef,
-        TypeRefKind, UnaryOp, VariantDef,
+        Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam, ImplBlock, ImportDecl,
+        MatchArm, Param, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef,
+        StructFieldInit, TypeRef, TypeRefKind, UnaryOp, VariantDef,
     },
     lexer::{Token, TokenKind},
 };
@@ -78,6 +78,8 @@ impl Parser {
     }
 
     fn parse_program(&mut self) -> Result<Program, String> {
+        let mut imports = Vec::new();
+        let mut externs = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
         let mut impls = Vec::new();
@@ -85,6 +87,8 @@ impl Parser {
 
         while self.peek().kind != TokenKind::Eof {
             match self.peek().kind {
+                TokenKind::Import => imports.push(self.parse_import_decl()?),
+                TokenKind::Extern => externs.push(self.parse_extern_func()?),
                 TokenKind::Struct => structs.push(self.parse_struct_def()?),
                 TokenKind::Enum => enums.push(self.parse_enum_def()?),
                 TokenKind::Impl => impls.push(self.parse_impl_block()?),
@@ -92,7 +96,7 @@ impl Parser {
                 ref other => {
                     let tok = self.peek();
                     return Err(format!(
-                        "line {}, col {}: expected top-level 'struct', 'enum', 'impl', or 'fun', found {:?}",
+                        "line {}, col {}: expected top-level 'import', 'extern', 'struct', 'enum', 'impl', or 'fun', found {:?}",
                         tok.line, tok.col, other
                     ));
                 }
@@ -100,10 +104,73 @@ impl Parser {
         }
 
         Ok(Program {
+            imports,
+            externs,
             structs,
             enums,
             impls,
             functions,
+        })
+    }
+
+    fn parse_import_decl(&mut self) -> Result<ImportDecl, String> {
+        let kw = self.expect(&TokenKind::Import, "'import'")?;
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        let path = match self.peek().kind.clone() {
+            TokenKind::String(s) => {
+                self.advance();
+                s
+            }
+            _ => {
+                let tok = self.peek();
+                return Err(format!(
+                    "line {}, col {}: expected file path string after 'import'",
+                    tok.line, tok.col
+                ));
+            }
+        };
+        self.expect(&TokenKind::Semicolon, "';' after import path")?;
+        Ok(ImportDecl { path, span })
+    }
+
+    fn parse_extern_func(&mut self) -> Result<ExternFunc, String> {
+        let kw = self.expect(&TokenKind::Extern, "'extern'")?;
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        self.expect(&TokenKind::Fun, "'fun' after 'extern'")?;
+        let (name, _) = self.expect_ident("extern function name")?;
+        self.expect(&TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        if self.peek().kind != TokenKind::RParen {
+            loop {
+                params.push(self.parse_param()?);
+                if self.peek().kind == TokenKind::Comma {
+                    self.advance();
+                    if self.peek().kind == TokenKind::RParen {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "')'")?;
+        let return_type = if self.peek().kind == TokenKind::Semicolon {
+            None
+        } else {
+            Some(self.parse_type_ref()?)
+        };
+        self.expect(&TokenKind::Semicolon, "';' after extern function signature")?;
+        Ok(ExternFunc {
+            name,
+            params,
+            return_type,
+            span,
         })
     }
 
@@ -449,6 +516,12 @@ impl Parser {
             TokenKind::For => self.parse_for_stmt(),
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::With => self.parse_with_stmt(),
+            TokenKind::Unsafe => {
+                let span = self.span();
+                self.advance();
+                let body = self.parse_block()?;
+                Ok(Stmt::Unsafe { body, span })
+            }
             TokenKind::Break => {
                 let span = self.span();
                 self.advance();
@@ -1026,8 +1099,22 @@ impl Parser {
     fn parse_postfix(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
         let (mut expr, mut pending_recv_type_args) = self.parse_primary(allow_struct_lit)?;
 
-        while matches!(self.peek().kind, TokenKind::Dot | TokenKind::LBracket) {
+        while matches!(
+            self.peek().kind,
+            TokenKind::Dot | TokenKind::LBracket | TokenKind::Question
+        ) {
             let span = expr.span;
+            if self.peek().kind == TokenKind::Question {
+                pending_recv_type_args.clear();
+                self.advance();
+                expr = Expr {
+                    kind: ExprKind::Try {
+                        expr: Box::new(expr),
+                    },
+                    span,
+                };
+                continue;
+            }
             if self.peek().kind == TokenKind::LBracket {
                 pending_recv_type_args.clear();
                 self.advance(); // consume '['
