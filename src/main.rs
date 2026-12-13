@@ -108,6 +108,9 @@ fn run_cli() -> Result<u8, String> {
 
     // Stage 3: Type Checker (AST -> TypedProgram)
     let typed = typecheck::check(&program)?;
+    for warning in &typed.warnings {
+        eprintln!("noorc warning: {warning}");
+    }
 
     // Stage 4: Lowered Ownership IR & Drop Insertion
     let ir = ir::lower_and_check(&typed)?;

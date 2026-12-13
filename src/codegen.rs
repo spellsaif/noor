@@ -7,7 +7,8 @@ use crate::ir::{
     IrPattern, IrProgram, IrStmt,
 };
 use crate::typecheck::{
-    CallbackSig, EnumId, MonoEnumDef, MonoListDef, MonoStructDef, Type, TypeDecl,
+    CallbackSig, EnumId, MapId, MonoEnumDef, MonoListDef, MonoMapDef, MonoPoolDef,
+    MonoSharedDef, MonoStructDef, MonoWeakDef, PoolId, Type, TypeDecl, WeakId,
 };
 
 /// Generates minimal-header C code (forward declarations only) from lowered ownership IR.
@@ -27,7 +28,10 @@ pub fn emit_program(program: &IrProgram) -> String {
         writeln!(out, "extern void abort(void);").unwrap();
         writeln!(out).unwrap();
         emit_panic_macro_and_fn(&mut out);
-    } else if !program.decl_order.is_empty() || !program.callbacks.is_empty() {
+    } else if !program.decl_order.is_empty()
+        || !program.callbacks.is_empty()
+        || !program.arena_refs.is_empty()
+    {
         writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
         writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
         writeln!(out, "#else").unwrap();
@@ -40,7 +44,15 @@ pub fn emit_program(program: &IrProgram) -> String {
         emit_string_runtime(&mut out);
     }
 
-    // Forward typedefs for all concrete structs, enums, and lists.
+    if uses_span(program) || uses_arena(program) {
+        emit_span_runtime(&mut out, uses_string(program));
+    }
+
+    if uses_arena(program) {
+        emit_arena_runtime(&mut out, uses_string(program));
+    }
+
+    // Forward typedefs for all concrete structs, enums, lists, and arena refs.
     for s in &program.structs {
         writeln!(out, "typedef struct noor_{0} noor_{0};", s.c_name).unwrap();
     }
@@ -50,7 +62,45 @@ pub fn emit_program(program: &IrProgram) -> String {
     for l in &program.lists {
         writeln!(out, "typedef struct noor_{0} noor_{0};", l.c_name).unwrap();
     }
-    if !program.structs.is_empty() || !program.enums.is_empty() || !program.lists.is_empty() {
+    for m in &program.maps {
+        writeln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", m.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} noor_{0};", m.c_name).unwrap();
+    }
+    for ar in &program.arena_refs {
+        writeln!(
+            out,
+            "typedef struct {{ unsigned long long gen; unsigned int chunk; unsigned int off; }} noor_{};",
+            ar.c_name
+        )
+        .unwrap();
+    }
+    for h in &program.handles {
+        writeln!(
+            out,
+            "typedef struct {{ unsigned int idx; unsigned int gen; }} noor_{};",
+            h.c_name
+        )
+        .unwrap();
+    }
+    for p in &program.pools {
+        writeln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", p.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} noor_{0};", p.c_name).unwrap();
+    }
+    for s in &program.shares {
+        let w = &program.weaks[s.weak_id.0];
+        writeln!(out, "typedef struct noor_{0}_Ctrl noor_{0}_Ctrl;", s.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Ctrl *ctrl; }} noor_{0};", s.c_name).unwrap();
+        writeln!(out, "typedef struct noor_{0} {{ noor_{1}_Ctrl *ctrl; }} noor_{0};", w.c_name, s.c_name).unwrap();
+    }
+    if !program.structs.is_empty()
+        || !program.enums.is_empty()
+        || !program.lists.is_empty()
+        || !program.maps.is_empty()
+        || !program.arena_refs.is_empty()
+        || !program.handles.is_empty()
+        || !program.pools.is_empty()
+        || !program.shares.is_empty()
+    {
         writeln!(out).unwrap();
     }
 
@@ -85,7 +135,55 @@ pub fn emit_program(program: &IrProgram) -> String {
                 writeln!(out, "}};").unwrap();
                 writeln!(out).unwrap();
             }
+            TypeDecl::Map(mid) => {
+                let m = &program.maps[mid.0];
+                let key_c = c_type(m.key_ty, program);
+                let val_c = c_type(m.val_ty, program);
+                writeln!(out, "struct noor_{}_Slot {{", m.c_name).unwrap();
+                writeln!(out, "    unsigned long long hash;").unwrap();
+                writeln!(out, "    unsigned int dist;").unwrap();
+                writeln!(out, "    {key_c} key;").unwrap();
+                writeln!(out, "    {val_c} val;").unwrap();
+                writeln!(out, "}};").unwrap();
+                writeln!(out, "struct noor_{} {{", m.c_name).unwrap();
+                writeln!(out, "    noor_{}_Slot *slots;", m.c_name).unwrap();
+                writeln!(out, "    long long len;").unwrap();
+                writeln!(out, "    long long cap;").unwrap();
+                writeln!(out, "}};").unwrap();
+                writeln!(out).unwrap();
+            }
+            TypeDecl::Pool(pid) => {
+                let p = &program.pools[pid.0];
+                let elem_c = c_type(p.elem_ty, program);
+                writeln!(out, "struct noor_{}_Slot {{", p.c_name).unwrap();
+                writeln!(out, "    unsigned int gen;").unwrap();
+                writeln!(out, "    unsigned int dense_idx;").unwrap();
+                writeln!(out, "}};").unwrap();
+                writeln!(out, "struct noor_{} {{", p.c_name).unwrap();
+                writeln!(out, "    noor_{}_Slot *slots;", p.c_name).unwrap();
+                writeln!(out, "    {elem_c} *values;").unwrap();
+                writeln!(out, "    unsigned int *dense_to_slot;").unwrap();
+                writeln!(out, "    long long len;").unwrap();
+                writeln!(out, "    long long dense_cap;").unwrap();
+                writeln!(out, "    long long slot_len;").unwrap();
+                writeln!(out, "    long long slot_cap;").unwrap();
+                writeln!(out, "    unsigned int free_head;").unwrap();
+                writeln!(out, "}};").unwrap();
+                writeln!(out).unwrap();
+            }
+            TypeDecl::Shared(_) | TypeDecl::Weak(_) => {}
         }
+    }
+
+    // Complete Shared<T> control blocks after all value types have been defined.
+    for s in &program.shares {
+        let elem_c = c_type(s.elem_ty, program);
+        writeln!(out, "struct noor_{}_Ctrl {{", s.c_name).unwrap();
+        writeln!(out, "    long long strong;").unwrap();
+        writeln!(out, "    long long weak;").unwrap();
+        writeln!(out, "    {elem_c} val;").unwrap();
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
     }
 
     // Callback capture environment structs.
@@ -132,6 +230,18 @@ pub fn emit_program(program: &IrProgram) -> String {
             TypeDecl::List(lid) => {
                 writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.lists[lid.0].c_name).unwrap();
             }
+            TypeDecl::Map(mid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.maps[mid.0].c_name).unwrap();
+            }
+            TypeDecl::Pool(pid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.pools[pid.0].c_name).unwrap();
+            }
+            TypeDecl::Shared(sid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.shares[sid.0].c_name).unwrap();
+            }
+            TypeDecl::Weak(wid) => {
+                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.weaks[wid.0].c_name).unwrap();
+            }
             _ => {}
         }
     }
@@ -158,11 +268,53 @@ pub fn emit_program(program: &IrProgram) -> String {
                 let l = &program.lists[lid.0];
                 emit_list_drop_helper(&mut out, l, program);
             }
+            TypeDecl::Map(mid) => {
+                let m = &program.maps[mid.0];
+                emit_map_drop_helper(&mut out, m, program);
+            }
+            TypeDecl::Pool(pid) => {
+                let p = &program.pools[pid.0];
+                emit_pool_drop_helper(&mut out, p, program);
+            }
+            TypeDecl::Shared(sid) => {
+                let s = &program.shares[sid.0];
+                emit_shared_drop_helper(&mut out, s, program);
+            }
+            TypeDecl::Weak(wid) => {
+                let w = &program.weaks[wid.0];
+                emit_weak_drop_helper(&mut out, w, program);
+            }
         }
     }
 
     // Synthesized `clone` helpers only for types actually cloned (including transitive fields).
     let used_clones = collect_used_clones(program);
+    for decl in &program.decl_order {
+        match decl {
+            TypeDecl::Struct(sid) if used_clones.contains(&Type::Struct(*sid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.structs[sid.0].c_name).unwrap();
+            }
+            TypeDecl::Enum(eid) if used_clones.contains(&Type::Enum(*eid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.enums[eid.0].c_name).unwrap();
+            }
+            TypeDecl::List(lid) if used_clones.contains(&Type::List(*lid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.lists[lid.0].c_name).unwrap();
+            }
+            TypeDecl::Map(mid) if used_clones.contains(&Type::Map(*mid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.maps[mid.0].c_name).unwrap();
+            }
+            TypeDecl::Pool(pid) if used_clones.contains(&Type::Pool(*pid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.pools[pid.0].c_name).unwrap();
+            }
+            TypeDecl::Shared(sid) if used_clones.contains(&Type::Shared(*sid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.shares[sid.0].c_name).unwrap();
+            }
+            TypeDecl::Weak(wid) if used_clones.contains(&Type::Weak(*wid)) => {
+                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.weaks[wid.0].c_name).unwrap();
+            }
+            _ => {}
+        }
+    }
     for decl in &program.decl_order {
         match decl {
             TypeDecl::Struct(sid) if used_clones.contains(&Type::Struct(*sid)) => {
@@ -177,6 +329,22 @@ pub fn emit_program(program: &IrProgram) -> String {
                 let l = &program.lists[lid.0];
                 emit_list_clone_helper(&mut out, l, program);
             }
+            TypeDecl::Map(mid) if used_clones.contains(&Type::Map(*mid)) => {
+                let m = &program.maps[mid.0];
+                emit_map_clone_helper(&mut out, m, program);
+            }
+            TypeDecl::Pool(pid) if used_clones.contains(&Type::Pool(*pid)) => {
+                let p = &program.pools[pid.0];
+                emit_pool_clone_helper(&mut out, p, program);
+            }
+            TypeDecl::Shared(sid) if used_clones.contains(&Type::Shared(*sid)) => {
+                let s = &program.shares[sid.0];
+                emit_shared_clone_helper(&mut out, s);
+            }
+            TypeDecl::Weak(wid) if used_clones.contains(&Type::Weak(*wid)) => {
+                let w = &program.weaks[wid.0];
+                emit_weak_clone_helper(&mut out, w, program);
+            }
             _ => {}
         }
     }
@@ -184,6 +352,29 @@ pub fn emit_program(program: &IrProgram) -> String {
     // List runtime helpers (`new`, `push`, `pop`, `swap`, `with_pair_mut`, `at`).
     for l in &program.lists {
         emit_list_runtime_helpers(&mut out, l, program);
+    }
+
+    // Map<K, V> open-addressing Robin Hood runtime helpers.
+    for m in &program.maps {
+        emit_map_runtime_helpers(&mut out, m, program);
+    }
+
+    // Pool<T> 3-array generational SlotMap runtime helpers.
+    for p in &program.pools {
+        emit_pool_runtime_helpers(&mut out, p, program);
+    }
+
+    // Shared<T> / Weak<T> atomic refcounting runtime helpers.
+    for s in &program.shares {
+        emit_shared_runtime_helpers(&mut out, s, program);
+    }
+    for w in &program.weaks {
+        emit_weak_runtime_helpers(&mut out, w, program);
+    }
+
+    // ArenaRef<T> typed runtime helpers.
+    for ar in &program.arena_refs {
+        emit_arena_ref_helpers(&mut out, ar, program);
     }
 
     // Lifted non-escaping scoped callback helpers.
@@ -395,8 +586,351 @@ fn emit_string_runtime(out: &mut String) {
 }
 
 fn uses_string_or_list(program: &IrProgram) -> bool {
-    !program.lists.is_empty() || uses_string(program)
+    !program.lists.is_empty()
+        || !program.maps.is_empty()
+        || !program.pools.is_empty()
+        || !program.handles.is_empty()
+        || !program.shares.is_empty()
+        || !program.weaks.is_empty()
+        || !program.arena_refs.is_empty()
+        || uses_span(program)
+        || uses_arena(program)
+        || uses_string(program)
 }
+
+fn uses_span(program: &IrProgram) -> bool {
+    fn ty_has_span(ty: Type) -> bool {
+        ty == Type::Span
+    }
+    fn expr_has_span(expr: &IrExpr) -> bool {
+        if ty_has_span(expr.ty) {
+            return true;
+        }
+        match &expr.kind {
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base }
+            | IrExprKind::SpanStart { expr: base }
+            | IrExprKind::SpanLen { expr: base }
+            | IrExprKind::ArenaBytesUsed { arena: base } => expr_has_span(base),
+            IrExprKind::ListLit { items, .. } => items.iter().any(expr_has_span),
+            IrExprKind::Index { base, index } => expr_has_span(base) || expr_has_span(index),
+            IrExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_has_span(&f.value)),
+            IrExprKind::EnumLit { fields, .. } => fields.iter().any(expr_has_span),
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => expr_has_span(left) || expr_has_span(right),
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+                args.iter().any(|a| match a {
+                    IrCallArg::Value { expr, .. } => expr_has_span(expr),
+                    _ => false,
+                })
+            }
+            IrExprKind::SpanNew { .. }
+            | IrExprKind::StringSlice { .. }
+            | IrExprKind::ArenaAllocStr { .. }
+            | IrExprKind::ArenaSlice { .. } => true,
+            _ => false,
+        }
+    }
+    fn stmts_have_span(stmts: &[IrStmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            IrStmt::Let { ty, value, .. } => ty_has_span(*ty) || expr_has_span(value),
+            IrStmt::Assign { target, value, .. } => expr_has_span(target) || expr_has_span(value),
+            IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => expr_has_span(expr),
+            IrStmt::Return { value, drops } => {
+                value.as_ref().is_some_and(|(e, t)| ty_has_span(*t) || expr_has_span(e))
+                    || stmts_have_span(drops)
+            }
+            IrStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                expr_has_span(cond)
+                    || stmts_have_span(then_body)
+                    || else_body.as_deref().is_some_and(stmts_have_span)
+            }
+            IrStmt::While { cond, body } => expr_has_span(cond) || stmts_have_span(body),
+            IrStmt::For {
+                elem_ty,
+                iter,
+                body,
+                ..
+            } => ty_has_span(*elem_ty) || expr_has_span(iter) || stmts_have_span(body),
+            IrStmt::Match {
+                expr,
+                scrutinee_ty,
+                arms,
+                ..
+            } => {
+                ty_has_span(*scrutinee_ty)
+                    || expr_has_span(expr)
+                    || arms.iter().any(|a| stmts_have_span(&a.body))
+            }
+            IrStmt::Scope(body) => stmts_have_span(body),
+            _ => false,
+        })
+    }
+
+    program
+        .structs
+        .iter()
+        .any(|s| s.fields.iter().any(|f| f.ty == Type::Span))
+        || program
+            .enums
+            .iter()
+            .any(|e| e.variants.iter().any(|v| v.fields.contains(&Type::Span)))
+        || program.lists.iter().any(|l| l.elem_ty == Type::Span)
+        || program
+            .maps
+            .iter()
+            .any(|m| m.key_ty == Type::Span || m.val_ty == Type::Span)
+        || program.pools.iter().any(|p| p.elem_ty == Type::Span)
+        || program.handles.iter().any(|h| h.elem_ty == Type::Span)
+        || program.arena_refs.iter().any(|a| a.elem_ty == Type::Span)
+        || program.functions.iter().any(|f| {
+            ty_has_span(f.return_type) || stmts_have_span(&f.body)
+        })
+        || program
+            .callbacks
+            .iter()
+            .any(|cb| ty_has_span(cb.return_type) || stmts_have_span(&cb.body))
+}
+
+fn uses_arena(program: &IrProgram) -> bool {
+    fn stmts_have_arena(stmts: &[IrStmt]) -> bool {
+        stmts.iter().any(|s| match s {
+            IrStmt::Let { ty, value, .. } => {
+                *ty == Type::Arena || matches!(value.kind, IrExprKind::ArenaNew)
+            }
+            IrStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => stmts_have_arena(then_body) || else_body.as_deref().is_some_and(stmts_have_arena),
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
+                stmts_have_arena(body)
+            }
+            IrStmt::Match { arms, .. } => arms.iter().any(|a| stmts_have_arena(&a.body)),
+            _ => false,
+        })
+    }
+    !program.arena_refs.is_empty()
+        || program.functions.iter().any(|f| {
+            f.params
+                .iter()
+                .any(|p| matches!(p, IrParam::Value { ty: Type::Arena, .. }))
+                || stmts_have_arena(&f.body)
+        })
+        || program
+            .callbacks
+            .iter()
+            .any(|cb| stmts_have_arena(&cb.body))
+}
+
+fn emit_span_runtime(out: &mut String, has_string: bool) {
+    writeln!(
+        out,
+        "typedef struct {{ unsigned int start; unsigned int len; }} noor_Span;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_Span noor_span_new(long long start, long long len) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(start < 0LL || len < 0LL || (unsigned long long)start > 0xFFFFFFFFULL || (unsigned long long)len > 0xFFFFFFFFULL)) noor_panic(\"invalid span\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return (noor_Span){{ (unsigned int)start, (unsigned int)len }};"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline _Bool noor_span_eq(noor_Span a, noor_Span b) {{ return a.start == b.start && a.len == b.len; }}"
+    )
+    .unwrap();
+    if has_string {
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_String noor_str_slice(const noor_String *s, noor_Span sp) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    unsigned long long s_len = (unsigned long long)noor_str_len(s);"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    unsigned long long end = (unsigned long long)sp.start + (unsigned long long)sp.len;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    if (NOOR_UNLIKELY(end > s_len)) noor_panic(\"span out of bounds\");"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    return noor_str_from_bytes(noor_str_ptr(s) + sp.start, (noor_usize)sp.len);"
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn emit_arena_runtime(out: &mut String, has_string: bool) {
+    writeln!(out, "typedef struct {{ char *data; noor_usize used; noor_usize cap; }} noor_ArenaChunk;").unwrap();
+    writeln!(out, "typedef struct {{ unsigned long long gen; noor_ArenaChunk *chunks; noor_usize num_chunks; noor_usize cap_chunks; char *str_buf; noor_usize str_used; noor_usize str_cap; }} noor_ArenaState;").unwrap();
+    writeln!(out, "typedef struct {{ noor_ArenaState *state; }} noor_Arena;").unwrap();
+    writeln!(out, "static unsigned long long __noor_arena_next_gen = 1ULL;").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline noor_Arena noor_arena_new(void) {{").unwrap();
+    writeln!(out, "    noor_ArenaState *st = (noor_ArenaState *)malloc(sizeof(noor_ArenaState));").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!st)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    st->gen = __atomic_fetch_add(&__noor_arena_next_gen, 1ULL, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "    st->chunks = 0; st->num_chunks = 0; st->cap_chunks = 0;").unwrap();
+    writeln!(out, "    st->str_buf = 0; st->str_used = 0; st->str_cap = 0;").unwrap();
+    writeln!(out, "    return (noor_Arena){{ st }};").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline void noor_drop_arena(noor_Arena *a) {{").unwrap();
+    writeln!(out, "    noor_ArenaState *st = a->state;").unwrap();
+    writeln!(out, "    if (!st) return;").unwrap();
+    writeln!(out, "    for (noor_usize i = 0; i < st->num_chunks; i++) free(st->chunks[i].data);").unwrap();
+    writeln!(out, "    free(st->chunks);").unwrap();
+    writeln!(out, "    free(st->str_buf);").unwrap();
+    writeln!(out, "    st->gen = 0ULL;").unwrap();
+    writeln!(out, "    free(st);").unwrap();
+    writeln!(out, "    a->state = 0;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline long long noor_arena_bytes_used(noor_Arena a) {{").unwrap();
+    writeln!(out, "    noor_ArenaState *st = a.state;").unwrap();
+    writeln!(out, "    noor_usize total = st->str_used;").unwrap();
+    writeln!(out, "    for (noor_usize i = 0; i < st->num_chunks; i++) total += st->chunks[i].used;").unwrap();
+    writeln!(out, "    return (long long)total;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out, "NOOR_UNUSED static inline char *noor_arena_alloc_raw(noor_Arena a, noor_usize size, noor_usize align, unsigned long long *out_gen, unsigned int *out_chunk, unsigned int *out_off) {{").unwrap();
+    writeln!(out, "    noor_ArenaState *st = a.state;").unwrap();
+    writeln!(out, "    if (st->num_chunks > 0) {{").unwrap();
+    writeln!(out, "        noor_ArenaChunk *cur = &st->chunks[st->num_chunks - 1];").unwrap();
+    writeln!(out, "        noor_usize off = (cur->used + align - 1) & ~(align - 1);").unwrap();
+    writeln!(out, "        if (off + size <= cur->cap) {{").unwrap();
+    writeln!(out, "            cur->used = off + size;").unwrap();
+    writeln!(out, "            *out_gen = st->gen; *out_chunk = (unsigned int)(st->num_chunks - 1); *out_off = (unsigned int)off;").unwrap();
+    writeln!(out, "            return cur->data + off;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    noor_usize slab_cap = (st->num_chunks == 0) ? 4096 : (st->chunks[st->num_chunks - 1].cap * 2);").unwrap();
+    writeln!(out, "    if (slab_cap > 1048576) slab_cap = 1048576;").unwrap();
+    writeln!(out, "    if (size > slab_cap) slab_cap = size;").unwrap();
+    writeln!(out, "    if (st->num_chunks == st->cap_chunks) {{").unwrap();
+    writeln!(out, "        noor_usize nc = (st->cap_chunks == 0) ? 4 : (st->cap_chunks * 2);").unwrap();
+    writeln!(out, "        noor_ArenaChunk *arr = (noor_ArenaChunk *)realloc(st->chunks, nc * sizeof(noor_ArenaChunk));").unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!arr)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        st->chunks = arr; st->cap_chunks = nc;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    char *buf = (char *)malloc(slab_cap);").unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!buf)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    noor_usize idx = st->num_chunks++;").unwrap();
+    writeln!(out, "    st->chunks[idx] = (noor_ArenaChunk){{ buf, size, slab_cap }};").unwrap();
+    writeln!(out, "    *out_gen = st->gen; *out_chunk = (unsigned int)idx; *out_off = 0U;").unwrap();
+    writeln!(out, "    return buf;").unwrap();
+    writeln!(out, "}}").unwrap();
+    if has_string {
+        writeln!(out, "NOOR_UNUSED static inline noor_Span noor_arena_alloc_str(noor_Arena a, const noor_String *s) {{").unwrap();
+        writeln!(out, "    noor_ArenaState *st = a.state;").unwrap();
+        writeln!(out, "    unsigned long long len = (unsigned long long)noor_str_len(s);").unwrap();
+        writeln!(out, "    unsigned long long start = (unsigned long long)st->str_used;").unwrap();
+        writeln!(out, "    if (NOOR_UNLIKELY(start + len > 0xFFFFFFFFULL)) noor_panic(\"arena string buffer overflow\");").unwrap();
+        writeln!(out, "    if (st->str_used + (noor_usize)len > st->str_cap) {{").unwrap();
+        writeln!(out, "        noor_usize nc = (st->str_cap == 0) ? 256 : st->str_cap;").unwrap();
+        writeln!(out, "        while (nc < st->str_used + (noor_usize)len) nc *= 2;").unwrap();
+        writeln!(out, "        char *nb = (char *)realloc(st->str_buf, nc);").unwrap();
+        writeln!(out, "        if (NOOR_UNLIKELY(!nb)) noor_panic(\"out of memory\");").unwrap();
+        writeln!(out, "        st->str_buf = nb; st->str_cap = nc;").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    if (len > 0ULL) memcpy(st->str_buf + st->str_used, noor_str_ptr(s), (noor_usize)len);").unwrap();
+        writeln!(out, "    st->str_used += (noor_usize)len;").unwrap();
+        writeln!(out, "    return (noor_Span){{ (unsigned int)start, (unsigned int)len }};").unwrap();
+        writeln!(out, "}}").unwrap();
+        writeln!(out, "NOOR_UNUSED static inline noor_String noor_arena_slice(noor_Arena a, noor_Span sp) {{").unwrap();
+        writeln!(out, "    noor_ArenaState *st = a.state;").unwrap();
+        writeln!(out, "    unsigned long long end = (unsigned long long)sp.start + (unsigned long long)sp.len;").unwrap();
+        writeln!(out, "    if (NOOR_UNLIKELY(end > (unsigned long long)st->str_used)) noor_panic(\"span out of bounds\");").unwrap();
+        writeln!(out, "    return noor_str_from_bytes(st->str_buf + sp.start, (noor_usize)sp.len);").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn emit_arena_ref_helpers(
+    out: &mut String,
+    ar: &crate::typecheck::MonoArenaRefDef,
+    program: &IrProgram,
+) {
+    let rc = &ar.c_name;
+    let elem_c = c_type(ar.elem_ty, program);
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{rc} noor_arena_alloc_{rc}(noor_Arena a, {elem_c} val) {{"
+    )
+    .unwrap();
+    writeln!(out, "    noor_{rc} r = {{ 0ULL, 0U, 0U }};").unwrap();
+    writeln!(
+        out,
+        "    {elem_c} *slot = ({elem_c} *)noor_arena_alloc_raw(a, sizeof({elem_c}), __alignof__({elem_c}), &r.gen, &r.chunk, &r.off);"
+    )
+    .unwrap();
+    writeln!(out, "    *slot = val;").unwrap();
+    writeln!(out, "    return r;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline {elem_c} *noor_arena_ptr_{rc}(noor_Arena a, noor_{rc} r) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    noor_ArenaState *st = a.state; if (NOOR_UNLIKELY(!st || r.gen == 0ULL || r.gen != st->gen || (noor_usize)r.chunk >= st->num_chunks || (noor_usize)r.off + sizeof({elem_c}) > st->chunks[r.chunk].used)) noor_panic(\"stale or invalid ArenaRef\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return ({elem_c} *)(st->chunks[r.chunk].data + r.off);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_arena_set_{rc}(noor_Arena a, noor_{rc} r, {elem_c} val) {{"
+    )
+    .unwrap();
+    writeln!(out, "    *noor_arena_ptr_{rc}(a, r) = val;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_arena_with_mut_{rc}(noor_Arena a, noor_{rc} r, void *__env, void (*__cb)(void *, {elem_c} *)) {{"
+    )
+    .unwrap();
+    writeln!(out, "    {elem_c} *p = noor_arena_ptr_{rc}(a, r);").unwrap();
+    writeln!(out, "    __cb(__env, p);").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+
 
 fn uses_string(program: &IrProgram) -> bool {
     fn ty_has_str(ty: Type) -> bool {
@@ -435,6 +969,45 @@ fn uses_string(program: &IrProgram) -> bool {
                 elem_ty,
                 ..
             } => ty_has_str(*elem_ty) || expr_has_str(list) || expr_has_str(i) || expr_has_str(j),
+            IrExprKind::StringSlice { s, span } => expr_has_str(s) || expr_has_str(span),
+            IrExprKind::ArenaAllocStr { arena, s } => expr_has_str(arena) || expr_has_str(s),
+            IrExprKind::ArenaSlice { arena, span } => expr_has_str(arena) || expr_has_str(span),
+            IrExprKind::ArenaBytesUsed { arena } => expr_has_str(arena),
+            IrExprKind::ArenaAlloc { arena, val, .. } => expr_has_str(arena) || expr_has_str(val),
+            IrExprKind::ArenaGet { arena, r, .. } => expr_has_str(arena) || expr_has_str(r),
+            IrExprKind::ArenaSet { arena, r, val, .. } => {
+                expr_has_str(arena) || expr_has_str(r) || expr_has_str(val)
+            }
+            IrExprKind::ArenaWithMut { arena, r, .. } => expr_has_str(arena) || expr_has_str(r),
+            IrExprKind::SpanNew { start, len } => expr_has_str(start) || expr_has_str(len),
+            IrExprKind::SpanStart { expr }
+            | IrExprKind::SpanLen { expr }
+            | IrExprKind::MapLen { expr } => expr_has_str(expr),
+            IrExprKind::MapContains { map, key }
+            | IrExprKind::MapRemove { map, key, .. }
+            | IrExprKind::MapWith { map, key, .. }
+            | IrExprKind::MapWithMut { map, key, .. } => expr_has_str(map) || expr_has_str(key),
+            IrExprKind::MapInsert { map, key, val } => {
+                expr_has_str(map) || expr_has_str(key) || expr_has_str(val)
+            }
+            IrExprKind::MapUpsert {
+                map,
+                key,
+                default_val,
+                ..
+            } => expr_has_str(map) || expr_has_str(key) || expr_has_str(default_val),
+            IrExprKind::PoolLen { expr } => expr_has_str(expr),
+            IrExprKind::PoolInsert { pool, val, .. } => expr_has_str(pool) || expr_has_str(val),
+            IrExprKind::PoolContains { pool, handle }
+            | IrExprKind::PoolRemove { pool, handle, .. }
+            | IrExprKind::PoolGet { pool, handle }
+            | IrExprKind::PoolWith { pool, handle, .. }
+            | IrExprKind::PoolWithMut { pool, handle, .. } => {
+                expr_has_str(pool) || expr_has_str(handle)
+            }
+            IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => {
+                expr_has_str(pool) || expr_has_str(h1) || expr_has_str(h2)
+            }
             _ => false,
         }
     }
@@ -464,6 +1037,7 @@ fn uses_string(program: &IrProgram) -> bool {
                 body,
                 ..
             } => ty_has_str(*elem_ty) || expr_has_str(iter) || stmts_have_str(body),
+            IrStmt::Scope(body) => stmts_have_str(body),
             IrStmt::Match {
                 expr,
                 scrutinee_ty,
@@ -496,6 +1070,14 @@ fn uses_string(program: &IrProgram) -> bool {
             .iter()
             .any(|e| e.variants.iter().any(|v| v.fields.contains(&Type::String)))
         || program.lists.iter().any(|l| l.elem_ty == Type::String)
+        || program
+            .maps
+            .iter()
+            .any(|m| m.key_ty == Type::String || m.val_ty == Type::String)
+        || program.pools.iter().any(|p| p.elem_ty == Type::String)
+        || program.handles.iter().any(|h| h.elem_ty == Type::String)
+        || program.shares.iter().any(|s| s.elem_ty == Type::String)
+        || program.weaks.iter().any(|w| w.elem_ty == Type::String)
         || program.functions.iter().any(|f| {
             ty_has_str(f.return_type)
                 || f.params.iter().any(param_has_str)
@@ -512,7 +1094,14 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     fn mark_type(ty: Type, program: &IrProgram, set: &mut HashSet<Type>) {
         if !matches!(
             ty,
-            Type::String | Type::Struct(_) | Type::Enum(_) | Type::List(_)
+            Type::String
+                | Type::Struct(_)
+                | Type::Enum(_)
+                | Type::List(_)
+                | Type::Map(_)
+                | Type::Pool(_)
+                | Type::Shared(_)
+                | Type::Weak(_)
         ) || !set.insert(ty)
         {
             return;
@@ -532,6 +1121,14 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
             }
             Type::List(lid) => {
                 mark_type(program.lists[lid.0].elem_ty, program, set);
+            }
+            Type::Map(mid) => {
+                let m = &program.maps[mid.0];
+                mark_type(m.key_ty, program, set);
+                mark_type(m.val_ty, program, set);
+            }
+            Type::Pool(pid) => {
+                mark_type(program.pools[pid.0].elem_ty, program, set);
             }
             _ => {}
         }
@@ -589,6 +1186,85 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 scan_expr(i, program, set);
                 scan_expr(j, program, set);
             }
+            IrExprKind::StringSlice { s, span } => {
+                scan_expr(s, program, set);
+                scan_expr(span, program, set);
+            }
+            IrExprKind::ArenaAllocStr { arena, s } => {
+                scan_expr(arena, program, set);
+                scan_expr(s, program, set);
+            }
+            IrExprKind::ArenaSlice { arena, span } => {
+                scan_expr(arena, program, set);
+                scan_expr(span, program, set);
+            }
+            IrExprKind::ArenaAlloc { arena, val, .. } => {
+                scan_expr(arena, program, set);
+                scan_expr(val, program, set);
+            }
+            IrExprKind::ArenaGet { arena, r, .. } => {
+                scan_expr(arena, program, set);
+                scan_expr(r, program, set);
+            }
+            IrExprKind::ArenaSet { arena, r, val, .. } => {
+                scan_expr(arena, program, set);
+                scan_expr(r, program, set);
+                scan_expr(val, program, set);
+            }
+            IrExprKind::ArenaWithMut { arena, r, .. } => {
+                scan_expr(arena, program, set);
+                scan_expr(r, program, set);
+            }
+            IrExprKind::MapLen { expr } => scan_expr(expr, program, set),
+            IrExprKind::MapContains { map, key }
+            | IrExprKind::MapRemove { map, key, .. }
+            | IrExprKind::MapWith { map, key, .. }
+            | IrExprKind::MapWithMut { map, key, .. } => {
+                scan_expr(map, program, set);
+                scan_expr(key, program, set);
+            }
+            IrExprKind::MapInsert { map, key, val } => {
+                scan_expr(map, program, set);
+                scan_expr(key, program, set);
+                scan_expr(val, program, set);
+            }
+            IrExprKind::MapUpsert {
+                map,
+                key,
+                default_val,
+                ..
+            } => {
+                scan_expr(map, program, set);
+                scan_expr(key, program, set);
+                scan_expr(default_val, program, set);
+            }
+            IrExprKind::PoolLen { expr } => scan_expr(expr, program, set),
+            IrExprKind::PoolInsert { pool, val, .. } => {
+                scan_expr(pool, program, set);
+                scan_expr(val, program, set);
+            }
+            IrExprKind::PoolContains { pool, handle }
+            | IrExprKind::PoolRemove { pool, handle, .. }
+            | IrExprKind::PoolGet { pool, handle }
+            | IrExprKind::PoolWith { pool, handle, .. }
+            | IrExprKind::PoolWithMut { pool, handle, .. } => {
+                scan_expr(pool, program, set);
+                scan_expr(handle, program, set);
+            }
+            IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => {
+                scan_expr(pool, program, set);
+                scan_expr(h1, program, set);
+                scan_expr(h2, program, set);
+            }
+            IrExprKind::SharedNew { val, .. } => scan_expr(val, program, set),
+            IrExprKind::SharedWith { shared, .. } => scan_expr(shared, program, set),
+            IrExprKind::SharedGet { expr }
+            | IrExprKind::SharedDowngrade { expr, .. }
+            | IrExprKind::SharedStrongCount { expr }
+            | IrExprKind::SharedWeakCount { expr }
+            | IrExprKind::WeakStrongCount { expr }
+            | IrExprKind::WeakWeakCount { expr } => scan_expr(expr, program, set),
+            IrExprKind::WeakUpgrade { weak, .. } => scan_expr(weak, program, set),
             _ => {}
         }
     }
@@ -623,6 +1299,9 @@ fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 }
                 IrStmt::For { iter, body, .. } => {
                     scan_expr(iter, program, set);
+                    scan_stmts(body, program, set);
+                }
+                IrStmt::Scope(body) => {
                     scan_stmts(body, program, set);
                 }
                 IrStmt::Match { expr, arms, .. } => {
@@ -680,10 +1359,15 @@ fn emit_enum_def(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
 fn drop_fn_name(ty: Type, program: &IrProgram) -> String {
     match ty {
         Type::String => "noor_drop_String".to_string(),
+        Type::Arena => "noor_drop_arena".to_string(),
         Type::Struct(sid) => format!("noor_drop_{}", program.structs[sid.0].c_name),
         Type::Enum(eid) => format!("noor_drop_{}", program.enums[eid.0].c_name),
         Type::List(lid) => format!("noor_drop_{}", program.lists[lid.0].c_name),
-        _ => unreachable!("only String/Struct/Enum/List have drop helpers"),
+        Type::Map(mid) => format!("noor_drop_{}", program.maps[mid.0].c_name),
+        Type::Pool(pid) => format!("noor_drop_{}", program.pools[pid.0].c_name),
+        Type::Shared(sid) => format!("noor_drop_{}", program.shares[sid.0].c_name),
+        Type::Weak(wid) => format!("noor_drop_{}", program.weaks[wid.0].c_name),
+        _ => unreachable!("only String/Arena/Struct/Enum/List/Map/Pool/Shared/Weak have drop helpers"),
     }
 }
 
@@ -693,13 +1377,23 @@ fn clone_fn_name(ty: Type, program: &IrProgram) -> String {
         Type::Struct(sid) => format!("noor_clone_{}", program.structs[sid.0].c_name),
         Type::Enum(eid) => format!("noor_clone_{}", program.enums[eid.0].c_name),
         Type::List(lid) => format!("noor_clone_{}", program.lists[lid.0].c_name),
-        _ => unreachable!("only String/Struct/Enum/List have clone helpers"),
+        Type::Map(mid) => format!("noor_clone_{}", program.maps[mid.0].c_name),
+        Type::Pool(pid) => format!("noor_clone_{}", program.pools[pid.0].c_name),
+        Type::Shared(sid) => format!("noor_clone_{}", program.shares[sid.0].c_name),
+        Type::Weak(wid) => format!("noor_clone_{}", program.weaks[wid.0].c_name),
+        _ => unreachable!("only String/Struct/Enum/List/Map/Pool/Shared/Weak have clone helpers"),
     }
 }
 
 fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
     match ty {
-        Type::String | Type::List(_) => true,
+        Type::String
+        | Type::List(_)
+        | Type::Map(_)
+        | Type::Pool(_)
+        | Type::Shared(_)
+        | Type::Weak(_)
+        | Type::Arena => true,
         Type::Struct(sid) => program.structs[sid.0].needs_drop,
         Type::Enum(eid) => program.enums[eid.0].needs_drop,
         _ => false,
@@ -709,7 +1403,14 @@ fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
 fn type_needs_clone_helper(ty: Type) -> bool {
     matches!(
         ty,
-        Type::String | Type::Struct(_) | Type::Enum(_) | Type::List(_)
+        Type::String
+            | Type::Struct(_)
+            | Type::Enum(_)
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Pool(_)
+            | Type::Shared(_)
+            | Type::Weak(_)
     )
 }
 
@@ -893,6 +1594,260 @@ fn emit_list_clone_helper(out: &mut String, l: &MonoListDef, program: &IrProgram
     writeln!(out).unwrap();
 }
 
+fn emit_map_drop_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
+    let mc = &m.c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_drop_{mc}(noor_{mc} *v) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (!v->slots) return;").unwrap();
+    let drop_k = type_needs_drop(m.key_ty, program);
+    let drop_v = type_needs_drop(m.val_ty, program);
+    if drop_k || drop_v {
+        writeln!(out, "    for (long long i = 0LL; i < v->cap; i++) {{").unwrap();
+        writeln!(out, "        if (v->slots[i].dist != 0U) {{").unwrap();
+        if drop_k {
+            let hk = drop_fn_name(m.key_ty, program);
+            writeln!(out, "            {hk}(&v->slots[i].key);").unwrap();
+        }
+        if drop_v {
+            let hv = drop_fn_name(m.val_ty, program);
+            writeln!(out, "            {hv}(&v->slots[i].val);").unwrap();
+        }
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}").unwrap();
+    }
+    writeln!(out, "    free(v->slots);").unwrap();
+    writeln!(out, "    v->slots = 0; v->len = 0LL; v->cap = 0LL;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_map_clone_helper(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
+    let mc = &m.c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{mc} noor_clone_{mc}(noor_{mc} v) {{"
+    )
+    .unwrap();
+    writeln!(out, "    noor_{mc} out = {{ 0, v.len, v.cap }};").unwrap();
+    writeln!(out, "    if (v.cap > 0LL) {{").unwrap();
+    writeln!(
+        out,
+        "        out.slots = (noor_{mc}_Slot *)malloc((noor_usize)v.cap * sizeof(noor_{mc}_Slot));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!out.slots)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(out, "        for (long long i = 0LL; i < v.cap; i++) {{").unwrap();
+    writeln!(out, "            out.slots[i].dist = v.slots[i].dist;").unwrap();
+    writeln!(out, "            if (v.slots[i].dist != 0U) {{").unwrap();
+    writeln!(out, "                out.slots[i].hash = v.slots[i].hash;").unwrap();
+    if type_needs_clone_helper(m.key_ty) {
+        let ck = clone_fn_name(m.key_ty, program);
+        writeln!(out, "                out.slots[i].key = {ck}(v.slots[i].key);").unwrap();
+    } else {
+        writeln!(out, "                out.slots[i].key = v.slots[i].key;").unwrap();
+    }
+    if type_needs_clone_helper(m.val_ty) {
+        let cv = clone_fn_name(m.val_ty, program);
+        writeln!(out, "                out.slots[i].val = {cv}(v.slots[i].val);").unwrap();
+    } else {
+        writeln!(out, "                out.slots[i].val = v.slots[i].val;").unwrap();
+    }
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return out;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_pool_drop_helper(out: &mut String, p: &MonoPoolDef, program: &IrProgram) {
+    let pc = &p.c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_drop_{pc}(noor_{pc} *p) {{"
+    )
+    .unwrap();
+    if type_needs_drop(p.elem_ty, program) {
+        let h = drop_fn_name(p.elem_ty, program);
+        writeln!(out, "    for (long long i = 0LL; i < p->len; i++) {{").unwrap();
+        writeln!(out, "        {h}(&p->values[i]);").unwrap();
+        writeln!(out, "    }}").unwrap();
+    }
+    writeln!(out, "    free(p->slots);").unwrap();
+    writeln!(out, "    free(p->values);").unwrap();
+    writeln!(out, "    free(p->dense_to_slot);").unwrap();
+    writeln!(
+        out,
+        "    p->slots = 0; p->values = 0; p->dense_to_slot = 0; p->len = 0LL; p->dense_cap = 0LL; p->slot_len = 0LL; p->slot_cap = 0LL; p->free_head = 0xFFFFFFFFU;"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_pool_clone_helper(out: &mut String, p: &MonoPoolDef, program: &IrProgram) {
+    let pc = &p.c_name;
+    let elem_c = c_type(p.elem_ty, program);
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{pc} noor_clone_{pc}(noor_{pc} v) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    noor_{pc} out = {{ 0, 0, 0, v.len, v.len, v.slot_len, v.slot_len, v.free_head }};"
+    )
+    .unwrap();
+    writeln!(out, "    if (v.slot_len > 0LL) {{").unwrap();
+    writeln!(
+        out,
+        "        out.slots = (noor_{pc}_Slot *)malloc((noor_usize)v.slot_len * sizeof(noor_{pc}_Slot));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!out.slots)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        memcpy(out.slots, v.slots, (noor_usize)v.slot_len * sizeof(noor_{pc}_Slot));"
+    )
+    .unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (v.len > 0LL) {{").unwrap();
+    writeln!(
+        out,
+        "        out.values = ({elem_c} *)malloc((noor_usize)v.len * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        out.dense_to_slot = (unsigned int *)malloc((noor_usize)v.len * sizeof(unsigned int));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!out.values || !out.dense_to_slot)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        memcpy(out.dense_to_slot, v.dense_to_slot, (noor_usize)v.len * sizeof(unsigned int));"
+    )
+    .unwrap();
+    if type_needs_clone_helper(p.elem_ty) {
+        let ch = clone_fn_name(p.elem_ty, program);
+        writeln!(out, "        for (long long i = 0LL; i < v.len; i++) {{").unwrap();
+        writeln!(out, "            out.values[i] = {ch}(v.values[i]);").unwrap();
+        writeln!(out, "        }}").unwrap();
+    } else {
+        writeln!(
+            out,
+            "        memcpy(out.values, v.values, (noor_usize)v.len * sizeof({elem_c}));"
+        )
+        .unwrap();
+    }
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    return out;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_shared_drop_helper(out: &mut String, s: &MonoSharedDef, program: &IrProgram) {
+    let sc = &s.c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_drop_{sc}(noor_{sc} *v) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (!v || !v->ctrl) return;").unwrap();
+    writeln!(out, "    noor_{sc}_Ctrl *c = v->ctrl;").unwrap();
+    writeln!(out, "    v->ctrl = 0;").unwrap();
+    writeln!(
+        out,
+        "    if (__atomic_fetch_sub(&c->strong, 1LL, __ATOMIC_ACQ_REL) == 1LL) {{"
+    )
+    .unwrap();
+    if type_needs_drop(s.elem_ty, program) {
+        let h = drop_fn_name(s.elem_ty, program);
+        writeln!(out, "        {h}(&c->val);").unwrap();
+    }
+    writeln!(
+        out,
+        "        if (__atomic_fetch_sub(&c->weak, 1LL, __ATOMIC_ACQ_REL) == 1LL) {{"
+    )
+    .unwrap();
+    writeln!(out, "            free(c);").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_weak_drop_helper(out: &mut String, w: &MonoWeakDef, program: &IrProgram) {
+    let wc = &w.c_name;
+    let sc = &program.shares[w.shared_id.0].c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_drop_{wc}(noor_{wc} *v) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (!v || !v->ctrl) return;").unwrap();
+    writeln!(out, "    noor_{sc}_Ctrl *c = v->ctrl;").unwrap();
+    writeln!(out, "    v->ctrl = 0;").unwrap();
+    writeln!(
+        out,
+        "    if (__atomic_fetch_sub(&c->weak, 1LL, __ATOMIC_ACQ_REL) == 1LL) {{"
+    )
+    .unwrap();
+    writeln!(out, "        free(c);").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_shared_clone_helper(out: &mut String, s: &MonoSharedDef) {
+    let sc = &s.c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{sc} noor_clone_{sc}(noor_{sc} v) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (v.ctrl) __atomic_fetch_add(&v.ctrl->strong, 1LL, __ATOMIC_RELAXED);"
+    )
+    .unwrap();
+    writeln!(out, "    return v;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_weak_clone_helper(out: &mut String, w: &MonoWeakDef, _program: &IrProgram) {
+    let wc = &w.c_name;
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{wc} noor_clone_{wc}(noor_{wc} v) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (v.ctrl) __atomic_fetch_add(&v.ctrl->weak, 1LL, __ATOMIC_RELAXED);"
+    )
+    .unwrap();
+    writeln!(out, "    return v;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
 fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, program: &IrProgram) {
     let elem_c = c_type(l.elem_ty, program);
     let lc = &l.c_name;
@@ -1004,6 +1959,1025 @@ fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, program: &IrProg
     writeln!(out).unwrap();
 }
 
+fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
+    let mc = &m.c_name;
+    let key_c = c_type(m.key_ty, program);
+    let val_c = c_type(m.val_ty, program);
+    let drop_k = type_needs_drop(m.key_ty, program);
+    let drop_v = type_needs_drop(m.val_ty, program);
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline unsigned long long noor_map_hash_{mc}(const {key_c} *k) {{"
+    )
+    .unwrap();
+    match m.key_ty {
+        Type::Int => {
+            writeln!(out, "    unsigned long long x = (unsigned long long)(*k);").unwrap();
+            writeln!(out, "    x += 0x9e3779b97f4a7c15ULL;").unwrap();
+            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
+            writeln!(out, "    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;").unwrap();
+            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+        }
+        Type::Bool => {
+            writeln!(
+                out,
+                "    return (*k) ? 0x9e3779b97f4a7c15ULL : 0xbf58476d1ce4e5b9ULL;"
+            )
+            .unwrap();
+        }
+        Type::String => {
+            writeln!(out, "    unsigned long long h = 14695981039346656037ULL;").unwrap();
+            writeln!(out, "    const char *p = noor_str_ptr(k);").unwrap();
+            writeln!(out, "    long long n = noor_str_len(k);").unwrap();
+            writeln!(out, "    for (long long i = 0LL; i < n; i++) {{").unwrap();
+            writeln!(out, "        h ^= (unsigned long long)(unsigned char)p[i];").unwrap();
+            writeln!(out, "        h *= 1099511628211ULL;").unwrap();
+            writeln!(out, "    }}").unwrap();
+            writeln!(out, "    h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;").unwrap();
+            writeln!(out, "    return h;").unwrap();
+        }
+        Type::Span => {
+            writeln!(
+                out,
+                "    unsigned long long x = (((unsigned long long)k->start) << 32) | (unsigned long long)k->len;"
+            )
+            .unwrap();
+            writeln!(out, "    x += 0x9e3779b97f4a7c15ULL;").unwrap();
+            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
+            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+        }
+        Type::ArenaRef(_) => {
+            writeln!(
+                out,
+                "    unsigned long long x = k->gen ^ ((((unsigned long long)k->chunk) << 32) | (unsigned long long)k->off);"
+            )
+            .unwrap();
+            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
+            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+        }
+        Type::Handle(_) => {
+            writeln!(
+                out,
+                "    unsigned long long x = (((unsigned long long)k->idx) << 32) | (unsigned long long)k->gen;"
+            )
+            .unwrap();
+            writeln!(out, "    x += 0x9e3779b97f4a7c15ULL;").unwrap();
+            writeln!(out, "    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;").unwrap();
+            writeln!(out, "    return x ^ (x >> 31);").unwrap();
+        }
+        _ => unreachable!("hashable key check rejects non-hashable types"),
+    }
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline _Bool noor_map_eq_{mc}(const {key_c} *a, const {key_c} *b) {{"
+    )
+    .unwrap();
+    match m.key_ty {
+        Type::Int | Type::Bool => writeln!(out, "    return *a == *b;").unwrap(),
+        Type::String => writeln!(out, "    return noor_str_eq(*a, *b);").unwrap(),
+        Type::Span => writeln!(out, "    return noor_span_eq(*a, *b);").unwrap(),
+        Type::ArenaRef(_) => {
+            writeln!(
+                out,
+                "    return a->gen == b->gen && a->chunk == b->chunk && a->off == b->off;"
+            )
+            .unwrap();
+        }
+        Type::Handle(_) => {
+            writeln!(out, "    return a->idx == b->idx && a->gen == b->gen;").unwrap();
+        }
+        _ => unreachable!(),
+    }
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{mc} noor_map_new_{mc}(void) {{ return (noor_{mc}){{ 0, 0LL, 0LL }}; }}"
+    )
+    .unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_map_grow_{mc}(noor_{mc} *m) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long old_cap = m->cap; noor_{mc}_Slot *old = m->slots;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long new_cap = (old_cap == 0LL) ? 8LL : (old_cap * 2LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    noor_{mc}_Slot *ns = (noor_{mc}_Slot *)malloc((noor_usize)new_cap * sizeof(noor_{mc}_Slot));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!ns)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    for (long long i = 0LL; i < new_cap; i++) ns[i].dist = 0U;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long mask = (unsigned long long)(new_cap - 1LL);"
+    )
+    .unwrap();
+    writeln!(out, "    for (long long i = 0LL; i < old_cap; i++) {{").unwrap();
+    writeln!(out, "        if (old[i].dist == 0U) continue;").unwrap();
+    writeln!(
+        out,
+        "        unsigned long long h = old[i].hash; unsigned int d = 1U; {key_c} ck = old[i].key; {val_c} cv = old[i].val;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        unsigned long long idx = h & mask;"
+    )
+    .unwrap();
+    writeln!(out, "        while (1) {{").unwrap();
+    writeln!(out, "            if (ns[idx].dist == 0U) {{").unwrap();
+    writeln!(
+        out,
+        "                ns[idx].hash = h; ns[idx].dist = d; ns[idx].key = ck; ns[idx].val = cv; break;"
+    )
+    .unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "            if (ns[idx].dist < d) {{").unwrap();
+    writeln!(
+        out,
+        "                unsigned long long th = ns[idx].hash; unsigned int td = ns[idx].dist; {key_c} tk = ns[idx].key; {val_c} tv = ns[idx].val;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "                ns[idx].hash = h; ns[idx].dist = d; ns[idx].key = ck; ns[idx].val = cv;"
+    )
+    .unwrap();
+    writeln!(out, "                h = th; d = td; ck = tk; cv = tv;").unwrap();
+    writeln!(out, "            }}").unwrap();
+    writeln!(out, "            idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    free(old); m->slots = ns; m->cap = new_cap;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_map_find_{mc}(const noor_{mc} *m, const {key_c} *key) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (m->len == 0LL) return -1LL;").unwrap();
+    writeln!(
+        out,
+        "    unsigned long long h = noor_map_hash_{mc}(key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long idx = h & mask; unsigned int d = 1U;"
+    )
+    .unwrap();
+    writeln!(out, "    while (1) {{").unwrap();
+    writeln!(
+        out,
+        "        if (m->slots[idx].dist == 0U || m->slots[idx].dist < d) return -1LL;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (m->slots[idx].hash == h && noor_map_eq_{mc}(&m->slots[idx].key, key)) return (long long)idx;"
+    )
+    .unwrap();
+    writeln!(out, "        idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline _Bool noor_map_contains_{mc}(const noor_{mc} *m, {key_c} key) {{"
+    )
+    .unwrap();
+    writeln!(out, "    return noor_map_find_{mc}(m, &key) >= 0LL;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_map_insert_{mc}(noor_{mc} *m, {key_c} key, {val_c} val) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (m->cap == 0LL || (m->len + 1LL) * 10LL > m->cap * 8LL) noor_map_grow_{mc}(m);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long h = noor_map_hash_{mc}(&key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long idx = h & mask; unsigned int d = 1U; {key_c} ck = key; {val_c} cv = val;"
+    )
+    .unwrap();
+    writeln!(out, "    while (1) {{").unwrap();
+    writeln!(out, "        if (m->slots[idx].dist == 0U) {{").unwrap();
+    writeln!(
+        out,
+        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv; m->len++; return;"
+    )
+    .unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        if (m->slots[idx].hash == h && noor_map_eq_{mc}(&m->slots[idx].key, &ck)) {{"
+    )
+    .unwrap();
+    if drop_k {
+        let hk = drop_fn_name(m.key_ty, program);
+        writeln!(out, "            {hk}(&ck);").unwrap();
+    }
+    if drop_v {
+        let hv = drop_fn_name(m.val_ty, program);
+        writeln!(out, "            {hv}(&m->slots[idx].val);").unwrap();
+    }
+    writeln!(out, "            m->slots[idx].val = cv; return;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        if (m->slots[idx].dist < d) {{").unwrap();
+    writeln!(
+        out,
+        "            unsigned long long th = m->slots[idx].hash; unsigned int td = m->slots[idx].dist; {key_c} tk = m->slots[idx].key; {val_c} tv = m->slots[idx].val;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv;"
+    )
+    .unwrap();
+    writeln!(out, "            h = th; d = td; ck = tk; cv = tv;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_map_with_{mc}(const noor_{mc} *m, {key_c} key, void *__env, void (*__cb)(void *, {val_c})) {{"
+    )
+    .unwrap();
+    writeln!(out, "    long long idx = noor_map_find_{mc}(m, &key);").unwrap();
+    writeln!(
+        out,
+        "    if (idx >= 0LL) __cb(__env, m->slots[idx].val);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_map_with_mut_{mc}(noor_{mc} *m, {key_c} key, void *__env, void (*__cb)(void *, {val_c} *)) {{"
+    )
+    .unwrap();
+    writeln!(out, "    long long idx = noor_map_find_{mc}(m, &key);").unwrap();
+    writeln!(
+        out,
+        "    if (idx >= 0LL) __cb(__env, &m->slots[idx].val);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_map_upsert_{mc}(noor_{mc} *m, {key_c} key, {val_c} def_val, void *__env, void (*__cb)(void *, {val_c} *)) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (m->cap == 0LL || (m->len + 1LL) * 10LL > m->cap * 8LL) noor_map_grow_{mc}(m);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long h = noor_map_hash_{mc}(&key); unsigned long long mask = (unsigned long long)(m->cap - 1LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    unsigned long long idx = h & mask; unsigned int d = 1U; {key_c} ck = key; {val_c} cv = def_val;"
+    )
+    .unwrap();
+    writeln!(out, "    while (1) {{").unwrap();
+    writeln!(out, "        if (m->slots[idx].dist == 0U) {{").unwrap();
+    writeln!(
+        out,
+        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv; m->len++; return;"
+    )
+    .unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(
+        out,
+        "        if (m->slots[idx].hash == h && noor_map_eq_{mc}(&m->slots[idx].key, &ck)) {{"
+    )
+    .unwrap();
+    if drop_k {
+        let hk = drop_fn_name(m.key_ty, program);
+        writeln!(out, "            {hk}(&ck);").unwrap();
+    }
+    if drop_v {
+        let hv = drop_fn_name(m.val_ty, program);
+        writeln!(out, "            {hv}(&cv);").unwrap();
+    }
+    writeln!(
+        out,
+        "            __cb(__env, &m->slots[idx].val); return;"
+    )
+    .unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        if (m->slots[idx].dist < d) {{").unwrap();
+    writeln!(
+        out,
+        "            unsigned long long th = m->slots[idx].hash; unsigned int td = m->slots[idx].dist; {key_c} tk = m->slots[idx].key; {val_c} tv = m->slots[idx].val;"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            m->slots[idx].hash = h; m->slots[idx].dist = d; m->slots[idx].key = ck; m->slots[idx].val = cv;"
+    )
+    .unwrap();
+    writeln!(out, "            h = th; d = td; ck = tk; cv = tv;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        idx = (idx + 1ULL) & mask; d++;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    if let Some(opt_eid) = find_map_remove_enum(m.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_map_remove_{mc}(noor_{mc} *m, {key_c} key) {{"
+        )
+        .unwrap();
+        writeln!(out, "    long long found = noor_map_find_{mc}(m, &key);").unwrap();
+        writeln!(
+            out,
+            "    if (found < 0LL) return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
+        )
+        .unwrap();
+        writeln!(out, "    unsigned long long idx = (unsigned long long)found;").unwrap();
+        writeln!(out, "    unsigned long long mask = (unsigned long long)(m->cap - 1LL);").unwrap();
+        writeln!(out, "    {val_c} out_val = m->slots[idx].val;").unwrap();
+        if drop_k {
+            let hk = drop_fn_name(m.key_ty, program);
+            writeln!(out, "    {hk}(&m->slots[idx].key);").unwrap();
+        }
+        writeln!(out, "    m->len--;").unwrap();
+        writeln!(out, "    while (1) {{").unwrap();
+        writeln!(out, "        unsigned long long next = (idx + 1ULL) & mask;").unwrap();
+        writeln!(out, "        if (m->slots[next].dist <= 1U) {{ m->slots[idx].dist = 0U; break; }}").unwrap();
+        writeln!(out, "        m->slots[idx] = m->slots[next]; m->slots[idx].dist--; idx = next;").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(
+            out,
+            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = out_val }} }} }};"
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
+    writeln!(out).unwrap();
+}
+
+fn find_map_remove_enum(map_id: MapId, program: &IrProgram) -> Option<EnumId> {
+    fn in_expr(expr: &IrExpr, map_id: MapId) -> Option<EnumId> {
+        match &expr.kind {
+            IrExprKind::MapRemove {
+                map, option_enum, ..
+            } => {
+                if map.ty == Type::Map(map_id) {
+                    return Some(*option_enum);
+                }
+                in_expr(map, map_id)
+            }
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base }
+            | IrExprKind::MapLen { expr: base } => in_expr(base, map_id),
+            IrExprKind::ListLit { items, .. } => items.iter().find_map(|i| in_expr(i, map_id)),
+            IrExprKind::Index { base, index } => {
+                in_expr(base, map_id).or_else(|| in_expr(index, map_id))
+            }
+            IrExprKind::StructLit { fields, .. } => {
+                fields.iter().find_map(|f| in_expr(&f.value, map_id))
+            }
+            IrExprKind::EnumLit { fields, .. } => fields.iter().find_map(|f| in_expr(f, map_id)),
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => {
+                in_expr(left, map_id).or_else(|| in_expr(right, map_id))
+            }
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+                args.iter().find_map(|a| match a {
+                    IrCallArg::Value { expr, .. } => in_expr(expr, map_id),
+                    _ => None,
+                })
+            }
+            IrExprKind::MapInsert { map, key, val } => in_expr(map, map_id)
+                .or_else(|| in_expr(key, map_id))
+                .or_else(|| in_expr(val, map_id)),
+            IrExprKind::MapContains { map, key }
+            | IrExprKind::MapWith { map, key, .. }
+            | IrExprKind::MapWithMut { map, key, .. } => {
+                in_expr(map, map_id).or_else(|| in_expr(key, map_id))
+            }
+            IrExprKind::MapUpsert {
+                map,
+                key,
+                default_val,
+                ..
+            } => in_expr(map, map_id)
+                .or_else(|| in_expr(key, map_id))
+                .or_else(|| in_expr(default_val, map_id)),
+            _ => None,
+        }
+    }
+    fn in_stmts(stmts: &[IrStmt], map_id: MapId) -> Option<EnumId> {
+        for s in stmts {
+            let found = match s {
+                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
+                    in_expr(value, map_id)
+                }
+                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, map_id),
+                IrStmt::Return { value, drops } => value
+                    .as_ref()
+                    .and_then(|(e, _)| in_expr(e, map_id))
+                    .or_else(|| in_stmts(drops, map_id)),
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => in_expr(cond, map_id)
+                    .or_else(|| in_stmts(then_body, map_id))
+                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, map_id))),
+                IrStmt::While { cond, body } => {
+                    in_expr(cond, map_id).or_else(|| in_stmts(body, map_id))
+                }
+                IrStmt::For { iter, body, .. } => {
+                    in_expr(iter, map_id).or_else(|| in_stmts(body, map_id))
+                }
+                IrStmt::Match { expr, arms, .. } => in_expr(expr, map_id)
+                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, map_id))),
+                IrStmt::Scope(body) => in_stmts(body, map_id),
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    program
+        .callbacks
+        .iter()
+        .find_map(|cb| in_stmts(&cb.body, map_id))
+        .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, map_id)))
+}
+
+fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, program: &IrProgram) {
+    let pc = &p.c_name;
+    let hc = &program.handles[p.handle_id.0].c_name;
+    let elem_c = c_type(p.elem_ty, program);
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{pc} noor_pool_new_{pc}(void) {{ return (noor_{pc}){{ 0, 0, 0, 0LL, 0LL, 0LL, 0LL, 0xFFFFFFFFU }}; }}"
+    )
+    .unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline _Bool noor_pool_contains_{pc}(const noor_{pc} *p, noor_{hc} h) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return (long long)h.idx < p->slot_len && h.gen != 0U && (p->slots[h.idx].gen & 1U) != 0U && p->slots[h.idx].gen == h.gen;"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline {elem_c} *noor_pool_ptr_{pc}(const noor_{pc} *p, noor_{hc} h) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(!noor_pool_contains_{pc}(p, h))) noor_panic(\"stale or invalid Handle\");"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return ({elem_c} *)&p->values[p->slots[h.idx].dense_idx];"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{hc} noor_pool_insert_{pc}(noor_{pc} *p, {elem_c} item) {{"
+    )
+    .unwrap();
+    writeln!(out, "    if (p->len == p->dense_cap) {{").unwrap();
+    writeln!(
+        out,
+        "        long long nc = (p->dense_cap == 0LL) ? 4LL : (p->dense_cap * 2LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        {elem_c} *nv = ({elem_c} *)realloc(p->values, (noor_usize)nc * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        unsigned int *nd = (unsigned int *)realloc(p->dense_to_slot, (noor_usize)nc * sizeof(unsigned int));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "        if (NOOR_UNLIKELY(!nv || !nd)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(out, "        p->values = nv; p->dense_to_slot = nd; p->dense_cap = nc;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    unsigned int sidx = 0U; unsigned int gen = 1U;").unwrap();
+    writeln!(out, "    if (p->free_head != 0xFFFFFFFFU) {{").unwrap();
+    writeln!(out, "        sidx = p->free_head;").unwrap();
+    writeln!(out, "        p->free_head = p->slots[sidx].dense_idx;").unwrap();
+    writeln!(out, "        gen = p->slots[sidx].gen + 1U;").unwrap();
+    writeln!(out, "        if (gen == 0U) gen = 1U;").unwrap();
+    writeln!(out, "        p->slots[sidx].gen = gen;").unwrap();
+    writeln!(
+        out,
+        "        p->slots[sidx].dense_idx = (unsigned int)p->len;"
+    )
+    .unwrap();
+    writeln!(out, "    }} else {{").unwrap();
+    writeln!(out, "        if (p->slot_len == p->slot_cap) {{").unwrap();
+    writeln!(
+        out,
+        "            long long nsc = (p->slot_cap == 0LL) ? 4LL : (p->slot_cap * 2LL);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            noor_{pc}_Slot *ns = (noor_{pc}_Slot *)realloc(p->slots, (noor_usize)nsc * sizeof(noor_{pc}_Slot));"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "            if (NOOR_UNLIKELY(!ns)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
+    writeln!(out, "            p->slots = ns; p->slot_cap = nsc;").unwrap();
+    writeln!(out, "        }}").unwrap();
+    writeln!(out, "        sidx = (unsigned int)(p->slot_len++);").unwrap();
+    writeln!(out, "        gen = 1U;").unwrap();
+    writeln!(
+        out,
+        "        p->slots[sidx] = (noor_{pc}_Slot){{ 1U, (unsigned int)p->len }};"
+    )
+    .unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(
+        out,
+        "    p->values[p->len] = item; p->dense_to_slot[p->len] = sidx; p->len++;"
+    )
+    .unwrap();
+    writeln!(out, "    return (noor_{hc}){{ sidx, gen }};").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_pool_with_{pc}(const noor_{pc} *p, noor_{hc} h, void *__env, void (*__cb)(void *, {elem_c})) {{"
+    )
+    .unwrap();
+    writeln!(out, "    __cb(__env, *noor_pool_ptr_{pc}(p, h));").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_pool_with_mut_{pc}(noor_{pc} *p, noor_{hc} h, void *__env, void (*__cb)(void *, {elem_c} *)) {{"
+    )
+    .unwrap();
+    writeln!(out, "    __cb(__env, noor_pool_ptr_{pc}(p, h));").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_pool_with_pair_mut_{pc}(noor_{pc} *p, noor_{hc} h1, noor_{hc} h2, void *__env, void (*__cb)(void *, {elem_c} *, {elem_c} *)) {{"
+    )
+    .unwrap();
+    writeln!(out, "    {elem_c} *p1 = noor_pool_ptr_{pc}(p, h1);").unwrap();
+    writeln!(out, "    {elem_c} *p2 = noor_pool_ptr_{pc}(p, h2);").unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(h1.idx == h2.idx)) noor_panic(\"with_pair_mut handles must be distinct\");"
+    )
+    .unwrap();
+    writeln!(out, "    __cb(__env, p1, p2);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    if let Some(opt_eid) = find_pool_remove_enum(p.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_pool_remove_{pc}(noor_{pc} *p, noor_{hc} h) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    if (!noor_pool_contains_{pc}(p, h)) return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
+        )
+        .unwrap();
+        writeln!(out, "    unsigned int d = p->slots[h.idx].dense_idx;").unwrap();
+        writeln!(out, "    {elem_c} out_val = p->values[d];").unwrap();
+        writeln!(out, "    unsigned int last = (unsigned int)(--p->len);").unwrap();
+        writeln!(out, "    if (d != last) {{").unwrap();
+        writeln!(out, "        unsigned int moved = p->dense_to_slot[last];").unwrap();
+        writeln!(out, "        p->values[d] = p->values[last];").unwrap();
+        writeln!(out, "        p->dense_to_slot[d] = moved;").unwrap();
+        writeln!(out, "        p->slots[moved].dense_idx = d;").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    p->slots[h.idx].gen += 1U;").unwrap();
+        writeln!(
+            out,
+            "    p->slots[h.idx].dense_idx = p->free_head; p->free_head = h.idx;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = out_val }} }} }};"
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
+    writeln!(out).unwrap();
+}
+
+fn find_pool_remove_enum(pool_id: PoolId, program: &IrProgram) -> Option<EnumId> {
+    fn in_expr(expr: &IrExpr, pool_id: PoolId) -> Option<EnumId> {
+        match &expr.kind {
+            IrExprKind::PoolRemove {
+                pool, option_enum, ..
+            } => {
+                if pool.ty == Type::Pool(pool_id) {
+                    return Some(*option_enum);
+                }
+                in_expr(pool, pool_id)
+            }
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base }
+            | IrExprKind::MapLen { expr: base }
+            | IrExprKind::PoolLen { expr: base } => in_expr(base, pool_id),
+            IrExprKind::ListLit { items, .. } => items.iter().find_map(|i| in_expr(i, pool_id)),
+            IrExprKind::Index { base, index } => {
+                in_expr(base, pool_id).or_else(|| in_expr(index, pool_id))
+            }
+            IrExprKind::StructLit { fields, .. } => {
+                fields.iter().find_map(|f| in_expr(&f.value, pool_id))
+            }
+            IrExprKind::EnumLit { fields, .. } => fields.iter().find_map(|f| in_expr(f, pool_id)),
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => {
+                in_expr(left, pool_id).or_else(|| in_expr(right, pool_id))
+            }
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+                args.iter().find_map(|a| match a {
+                    IrCallArg::Value { expr, .. } => in_expr(expr, pool_id),
+                    _ => None,
+                })
+            }
+            IrExprKind::PoolInsert { pool, val, .. } => {
+                in_expr(pool, pool_id).or_else(|| in_expr(val, pool_id))
+            }
+            IrExprKind::PoolContains { pool, handle }
+            | IrExprKind::PoolGet { pool, handle }
+            | IrExprKind::PoolWith { pool, handle, .. }
+            | IrExprKind::PoolWithMut { pool, handle, .. } => {
+                in_expr(pool, pool_id).or_else(|| in_expr(handle, pool_id))
+            }
+            IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => in_expr(pool, pool_id)
+                .or_else(|| in_expr(h1, pool_id))
+                .or_else(|| in_expr(h2, pool_id)),
+            _ => None,
+        }
+    }
+    fn in_stmts(stmts: &[IrStmt], pool_id: PoolId) -> Option<EnumId> {
+        for s in stmts {
+            let found = match s {
+                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
+                    in_expr(value, pool_id)
+                }
+                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, pool_id),
+                IrStmt::Return { value, drops } => value
+                    .as_ref()
+                    .and_then(|(e, _)| in_expr(e, pool_id))
+                    .or_else(|| in_stmts(drops, pool_id)),
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => in_expr(cond, pool_id)
+                    .or_else(|| in_stmts(then_body, pool_id))
+                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, pool_id))),
+                IrStmt::While { cond, body } => {
+                    in_expr(cond, pool_id).or_else(|| in_stmts(body, pool_id))
+                }
+                IrStmt::For { iter, body, .. } => {
+                    in_expr(iter, pool_id).or_else(|| in_stmts(body, pool_id))
+                }
+                IrStmt::Match { expr, arms, .. } => in_expr(expr, pool_id)
+                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, pool_id))),
+                IrStmt::Scope(body) => in_stmts(body, pool_id),
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    program
+        .callbacks
+        .iter()
+        .find_map(|cb| in_stmts(&cb.body, pool_id))
+        .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, pool_id)))
+}
+
+fn emit_shared_runtime_helpers(out: &mut String, s: &MonoSharedDef, program: &IrProgram) {
+    let sc = &s.c_name;
+    let wc = &program.weaks[s.weak_id.0].c_name;
+    let elem_c = c_type(s.elem_ty, program);
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{sc} noor_shared_new_{sc}({elem_c} val) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    noor_{sc}_Ctrl *c = (noor_{sc}_Ctrl *)malloc(sizeof(noor_{sc}_Ctrl));"
+    )
+    .unwrap();
+    writeln!(out, "    if (NOOR_UNLIKELY(!c)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "    __atomic_store_n(&c->strong, 1LL, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "    __atomic_store_n(&c->weak, 1LL, __ATOMIC_RELAXED);").unwrap();
+    writeln!(out, "    c->val = val;").unwrap();
+    writeln!(out, "    return (noor_{sc}){{ c }};").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_shared_with_{sc}(noor_{sc} s, void *__env, void (*__cb)(void *, {elem_c})) {{"
+    )
+    .unwrap();
+    writeln!(out, "    __cb(__env, s.ctrl->val);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    if s.elem_ty.is_copy() {
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline {elem_c} noor_shared_get_{sc}(noor_{sc} s) {{"
+        )
+        .unwrap();
+        writeln!(out, "    return s.ctrl->val;").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline noor_{wc} noor_shared_downgrade_{sc}(noor_{sc} s) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    __atomic_fetch_add(&s.ctrl->weak, 1LL, __ATOMIC_RELAXED);"
+    )
+    .unwrap();
+    writeln!(out, "    return (noor_{wc}){{ s.ctrl }};").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_shared_strong_count_{sc}(noor_{sc} s) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return __atomic_load_n(&s.ctrl->strong, __ATOMIC_ACQUIRE);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_shared_weak_count_{sc}(noor_{sc} s) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long w = __atomic_load_n(&s.ctrl->weak, __ATOMIC_ACQUIRE);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long st = __atomic_load_n(&s.ctrl->strong, __ATOMIC_ACQUIRE);"
+    )
+    .unwrap();
+    writeln!(out, "    return (st > 0LL && w > 0LL) ? (w - 1LL) : w;").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+}
+
+fn emit_weak_runtime_helpers(out: &mut String, w: &MonoWeakDef, program: &IrProgram) {
+    let wc = &w.c_name;
+    let sc = &program.shares[w.shared_id.0].c_name;
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_weak_strong_count_{wc}(noor_{wc} w) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    return __atomic_load_n(&w.ctrl->strong, __ATOMIC_ACQUIRE);"
+    )
+    .unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline long long noor_weak_weak_count_{wc}(noor_{wc} w) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long wc = __atomic_load_n(&w.ctrl->weak, __ATOMIC_ACQUIRE);"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    long long st = __atomic_load_n(&w.ctrl->strong, __ATOMIC_ACQUIRE);"
+    )
+    .unwrap();
+    writeln!(out, "    return (st > 0LL && wc > 0LL) ? (wc - 1LL) : wc;").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    if let Some(opt_eid) = find_weak_upgrade_enum(w.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_weak_upgrade_{wc}(noor_{wc} w) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    long long cur = __atomic_load_n(&w.ctrl->strong, __ATOMIC_ACQUIRE);"
+        )
+        .unwrap();
+        writeln!(out, "    while (cur > 0LL) {{").unwrap();
+        writeln!(
+            out,
+            "        if (__atomic_compare_exchange_n(&w.ctrl->strong, &cur, cur + 1LL, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "            return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = (noor_{sc}){{ w.ctrl }} }} }} }};"
+        )
+        .unwrap();
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(
+            out,
+            "    return (noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }};"
+        )
+        .unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    writeln!(out).unwrap();
+}
+
+fn find_weak_upgrade_enum(weak_id: WeakId, program: &IrProgram) -> Option<EnumId> {
+    fn in_expr(expr: &IrExpr, weak_id: WeakId) -> Option<EnumId> {
+        match &expr.kind {
+            IrExprKind::WeakUpgrade {
+                weak, option_enum, ..
+            } => {
+                if weak.ty == Type::Weak(weak_id) {
+                    return Some(*option_enum);
+                }
+                in_expr(weak, weak_id)
+            }
+            IrExprKind::FieldAccess { base, .. }
+            | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Clone { expr: base }
+            | IrExprKind::Println { arg: base }
+            | IrExprKind::StringLen { expr: base }
+            | IrExprKind::ListLen { expr: base }
+            | IrExprKind::MapLen { expr: base }
+            | IrExprKind::PoolLen { expr: base }
+            | IrExprKind::SharedGet { expr: base }
+            | IrExprKind::SharedDowngrade { expr: base, .. }
+            | IrExprKind::SharedStrongCount { expr: base }
+            | IrExprKind::SharedWeakCount { expr: base }
+            | IrExprKind::WeakStrongCount { expr: base }
+            | IrExprKind::WeakWeakCount { expr: base } => in_expr(base, weak_id),
+            IrExprKind::SharedNew { val, .. } => in_expr(val, weak_id),
+            IrExprKind::SharedWith { shared, .. } => in_expr(shared, weak_id),
+            IrExprKind::ListLit { items, .. } => items.iter().find_map(|i| in_expr(i, weak_id)),
+            IrExprKind::Index { base, index } => {
+                in_expr(base, weak_id).or_else(|| in_expr(index, weak_id))
+            }
+            IrExprKind::StructLit { fields, .. } => {
+                fields.iter().find_map(|f| in_expr(&f.value, weak_id))
+            }
+            IrExprKind::EnumLit { fields, .. } => fields.iter().find_map(|f| in_expr(f, weak_id)),
+            IrExprKind::Binary { left, right, .. }
+            | IrExprKind::StringConcat { left, right } => {
+                in_expr(left, weak_id).or_else(|| in_expr(right, weak_id))
+            }
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+                args.iter().find_map(|a| match a {
+                    IrCallArg::Value { expr, .. } => in_expr(expr, weak_id),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+    fn in_stmts(stmts: &[IrStmt], weak_id: WeakId) -> Option<EnumId> {
+        for s in stmts {
+            let found = match s {
+                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
+                    in_expr(value, weak_id)
+                }
+                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, weak_id),
+                IrStmt::Return { value, drops } => value
+                    .as_ref()
+                    .and_then(|(e, _)| in_expr(e, weak_id))
+                    .or_else(|| in_stmts(drops, weak_id)),
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => in_expr(cond, weak_id)
+                    .or_else(|| in_stmts(then_body, weak_id))
+                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, weak_id))),
+                IrStmt::While { cond, body } => {
+                    in_expr(cond, weak_id).or_else(|| in_stmts(body, weak_id))
+                }
+                IrStmt::For { iter, body, .. } => {
+                    in_expr(iter, weak_id).or_else(|| in_stmts(body, weak_id))
+                }
+                IrStmt::Match { expr, arms, .. } => in_expr(expr, weak_id)
+                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, weak_id))),
+                IrStmt::Scope(body) => in_stmts(body, weak_id),
+                _ => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
+    }
+    program
+        .callbacks
+        .iter()
+        .find_map(|cb| in_stmts(&cb.body, weak_id))
+        .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, weak_id)))
+}
+
 fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &IrProgram) -> Option<EnumId> {
     fn in_expr(expr: &IrExpr, list_id: crate::typecheck::ListId) -> Option<EnumId> {
         match &expr.kind {
@@ -1072,6 +3046,7 @@ fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &IrProgram) ->
                 }
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, list_id)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, list_id))),
+                IrStmt::Scope(body) => in_stmts(body, list_id),
                 _ => None,
             };
             if found.is_some() {
@@ -1093,10 +3068,18 @@ fn c_type(ty: Type, program: &IrProgram) -> String {
         Type::Float => "double".to_string(),
         Type::Bool => "_Bool".to_string(),
         Type::String => "noor_String".to_string(),
+        Type::Span => "noor_Span".to_string(),
+        Type::Arena => "noor_Arena".to_string(),
         Type::Void => "void".to_string(),
         Type::Struct(id) => format!("noor_{}", program.structs[id.0].c_name),
         Type::Enum(id) => format!("noor_{}", program.enums[id.0].c_name),
         Type::List(id) => format!("noor_{}", program.lists[id.0].c_name),
+        Type::ArenaRef(id) => format!("noor_{}", program.arena_refs[id.0].c_name),
+        Type::Map(id) => format!("noor_{}", program.maps[id.0].c_name),
+        Type::Handle(id) => format!("noor_{}", program.handles[id.0].c_name),
+        Type::Pool(id) => format!("noor_{}", program.pools[id.0].c_name),
+        Type::Shared(id) => format!("noor_{}", program.shares[id.0].c_name),
+        Type::Weak(id) => format!("noor_{}", program.weaks[id.0].c_name),
     }
 }
 
@@ -1355,9 +3338,18 @@ fn emit_block(
                     iter_expr_c
                 };
 
-                // Counted loop lowering: cache local `len` and `data` pointers before loop.
+                // Counted loop lowering: cache local `len` and `data`/`values` pointers before loop.
+                let data_field = if matches!(iter.ty, Type::Pool(_)) {
+                    "values"
+                } else {
+                    "data"
+                };
                 writeln!(out, "{pad}long long __noor_len_{loop_id} = {iter_ref}.len;").unwrap();
-                writeln!(out, "{pad}{elem_c_ty} *__noor_data_{loop_id} = {iter_ref}.data;").unwrap();
+                writeln!(
+                    out,
+                    "{pad}{elem_c_ty} *__noor_data_{loop_id} = {iter_ref}.{data_field};"
+                )
+                .unwrap();
                 writeln!(
                     out,
                     "{pad}for (long long __noor_i_{loop_id} = 0LL; __noor_i_{loop_id} < __noor_len_{loop_id}; __noor_i_{loop_id}++) {{"
@@ -1451,6 +3443,11 @@ fn emit_block(
             }
             IrStmt::Continue => {
                 writeln!(out, "{pad}continue;").unwrap();
+            }
+            IrStmt::Scope(body) => {
+                writeln!(out, "{pad}{{").unwrap();
+                emit_block(out, body, indent + 1, program, temp_counter);
+                writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::Expr(expr) => {
                 let expr_c = emit_expr(expr, program);
@@ -1715,6 +3712,308 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_list_with_pair_mut_{lc}({ptr}, {i_c}, {j_c}, {cb_c})")
         }
+        IrExprKind::SpanNew { start, len } => {
+            format!(
+                "noor_span_new({}, {})",
+                emit_expr(start, program),
+                emit_expr(len, program)
+            )
+        }
+        IrExprKind::SpanStart { expr } => {
+            format!("((long long)({}).start)", emit_expr(expr, program))
+        }
+        IrExprKind::SpanLen { expr } => {
+            format!("((long long)({}).len)", emit_expr(expr, program))
+        }
+        IrExprKind::StringSlice { s, span } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let sp_c = emit_expr(span, program);
+            format!("noor_str_slice({ptr}, {sp_c})")
+        }
+        IrExprKind::ArenaNew => "noor_arena_new()".to_string(),
+        IrExprKind::ArenaAllocStr { arena, s } => {
+            let a_c = emit_expr(arena, program);
+            let ptr = emit_place_or_temp_addr(s, program);
+            format!("noor_arena_alloc_str({a_c}, {ptr})")
+        }
+        IrExprKind::ArenaSlice { arena, span } => {
+            let a_c = emit_expr(arena, program);
+            let sp_c = emit_expr(span, program);
+            format!("noor_arena_slice({a_c}, {sp_c})")
+        }
+        IrExprKind::ArenaBytesUsed { arena } => {
+            format!("noor_arena_bytes_used({})", emit_expr(arena, program))
+        }
+        IrExprKind::ArenaAlloc {
+            arena,
+            ref_id,
+            val,
+            ..
+        } => {
+            let rc = &program.arena_refs[ref_id.0].c_name;
+            let a_c = emit_expr(arena, program);
+            let val_c = emit_expr(val, program);
+            format!("noor_arena_alloc_{rc}({a_c}, {val_c})")
+        }
+        IrExprKind::ArenaGet { arena, r, .. } => {
+            let Type::ArenaRef(rid) = r.ty else {
+                unreachable!();
+            };
+            let rc = &program.arena_refs[rid.0].c_name;
+            let a_c = emit_expr(arena, program);
+            let r_c = emit_expr(r, program);
+            format!("(*noor_arena_ptr_{rc}({a_c}, {r_c}))")
+        }
+        IrExprKind::ArenaSet { arena, r, val, .. } => {
+            let Type::ArenaRef(rid) = r.ty else {
+                unreachable!();
+            };
+            let rc = &program.arena_refs[rid.0].c_name;
+            let a_c = emit_expr(arena, program);
+            let r_c = emit_expr(r, program);
+            let val_c = emit_expr(val, program);
+            format!("noor_arena_set_{rc}({a_c}, {r_c}, {val_c})")
+        }
+        IrExprKind::ArenaWithMut {
+            arena, r, callback, ..
+        } => {
+            let Type::ArenaRef(rid) = r.ty else {
+                unreachable!();
+            };
+            let rc = &program.arena_refs[rid.0].c_name;
+            let a_c = emit_expr(arena, program);
+            let r_c = emit_expr(r, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_arena_with_mut_{rc}({a_c}, {r_c}, {cb_c})")
+        }
+        IrExprKind::MapNew { map_id } => {
+            let mc = &program.maps[map_id.0].c_name;
+            format!("noor_map_new_{mc}()")
+        }
+        IrExprKind::MapLen { expr } => {
+            format!("({}).len", emit_expr(expr, program))
+        }
+        IrExprKind::MapContains { map, key } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_or_temp_addr(map, program);
+            let key_c = emit_expr(key, program);
+            format!("noor_map_contains_{mc}({ptr}, {key_c})")
+        }
+        IrExprKind::MapInsert { map, key, val } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_addr(map, program);
+            let key_c = emit_expr(key, program);
+            let val_c = emit_expr(val, program);
+            format!("noor_map_insert_{mc}({ptr}, {key_c}, {val_c})")
+        }
+        IrExprKind::MapRemove { map, key, .. } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_addr(map, program);
+            let key_c = emit_expr(key, program);
+            format!("noor_map_remove_{mc}({ptr}, {key_c})")
+        }
+        IrExprKind::MapWith { map, key, callback } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_or_temp_addr(map, program);
+            let key_c = emit_expr(key, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_map_with_{mc}({ptr}, {key_c}, {cb_c})")
+        }
+        IrExprKind::MapWithMut { map, key, callback } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_addr(map, program);
+            let key_c = emit_expr(key, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_map_with_mut_{mc}({ptr}, {key_c}, {cb_c})")
+        }
+        IrExprKind::MapUpsert {
+            map,
+            key,
+            default_val,
+            callback,
+        } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_addr(map, program);
+            let key_c = emit_expr(key, program);
+            let def_c = emit_expr(default_val, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_map_upsert_{mc}({ptr}, {key_c}, {def_c}, {cb_c})")
+        }
+        IrExprKind::PoolNew { pool_id } => {
+            let pc = &program.pools[pool_id.0].c_name;
+            format!("noor_pool_new_{pc}()")
+        }
+        IrExprKind::PoolLen { expr } => {
+            format!("({}).len", emit_expr(expr, program))
+        }
+        IrExprKind::PoolInsert { pool, val, .. } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_addr(pool, program);
+            let val_c = emit_expr(val, program);
+            format!("noor_pool_insert_{pc}({ptr}, {val_c})")
+        }
+        IrExprKind::PoolContains { pool, handle } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_or_temp_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            format!("noor_pool_contains_{pc}({ptr}, {h_c})")
+        }
+        IrExprKind::PoolRemove { pool, handle, .. } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            format!("noor_pool_remove_{pc}({ptr}, {h_c})")
+        }
+        IrExprKind::PoolGet { pool, handle } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_or_temp_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            format!("(*noor_pool_ptr_{pc}({ptr}, {h_c}))")
+        }
+        IrExprKind::PoolWith {
+            pool,
+            handle,
+            callback,
+        } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_or_temp_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_pool_with_{pc}({ptr}, {h_c}, {cb_c})")
+        }
+        IrExprKind::PoolWithMut {
+            pool,
+            handle,
+            callback,
+        } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_pool_with_mut_{pc}({ptr}, {h_c}, {cb_c})")
+        }
+        IrExprKind::PoolWithPairMut {
+            pool,
+            h1,
+            h2,
+            callback,
+        } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_addr(pool, program);
+            let h1_c = emit_expr(h1, program);
+            let h2_c = emit_expr(h2, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_pool_with_pair_mut_{pc}({ptr}, {h1_c}, {h2_c}, {cb_c})")
+        }
+        IrExprKind::SharedNew { shared_id, val } => {
+            let sc = &program.shares[shared_id.0].c_name;
+            let val_c = emit_expr(val, program);
+            format!("noor_shared_new_{sc}({val_c})")
+        }
+        IrExprKind::SharedWith { shared, callback } => {
+            let Type::Shared(sid) = shared.ty else {
+                unreachable!();
+            };
+            let sc = &program.shares[sid.0].c_name;
+            let s_c = emit_expr(shared, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_shared_with_{sc}({s_c}, {cb_c})")
+        }
+        IrExprKind::SharedGet { expr } => {
+            let Type::Shared(sid) = expr.ty else {
+                unreachable!();
+            };
+            let sc = &program.shares[sid.0].c_name;
+            let s_c = emit_expr(expr, program);
+            format!("noor_shared_get_{sc}({s_c})")
+        }
+        IrExprKind::SharedDowngrade { expr, .. } => {
+            let Type::Shared(sid) = expr.ty else {
+                unreachable!();
+            };
+            let sc = &program.shares[sid.0].c_name;
+            let s_c = emit_expr(expr, program);
+            format!("noor_shared_downgrade_{sc}({s_c})")
+        }
+        IrExprKind::SharedStrongCount { expr } => {
+            let Type::Shared(sid) = expr.ty else {
+                unreachable!();
+            };
+            let sc = &program.shares[sid.0].c_name;
+            let s_c = emit_expr(expr, program);
+            format!("noor_shared_strong_count_{sc}({s_c})")
+        }
+        IrExprKind::SharedWeakCount { expr } => {
+            let Type::Shared(sid) = expr.ty else {
+                unreachable!();
+            };
+            let sc = &program.shares[sid.0].c_name;
+            let s_c = emit_expr(expr, program);
+            format!("noor_shared_weak_count_{sc}({s_c})")
+        }
+        IrExprKind::WeakUpgrade { weak, .. } => {
+            let Type::Weak(wid) = weak.ty else {
+                unreachable!();
+            };
+            let wc = &program.weaks[wid.0].c_name;
+            let w_c = emit_expr(weak, program);
+            format!("noor_weak_upgrade_{wc}({w_c})")
+        }
+        IrExprKind::WeakStrongCount { expr } => {
+            let Type::Weak(wid) = expr.ty else {
+                unreachable!();
+            };
+            let wc = &program.weaks[wid.0].c_name;
+            let w_c = emit_expr(expr, program);
+            format!("noor_weak_strong_count_{wc}({w_c})")
+        }
+        IrExprKind::WeakWeakCount { expr } => {
+            let Type::Weak(wid) = expr.ty else {
+                unreachable!();
+            };
+            let wc = &program.weaks[wid.0].c_name;
+            let w_c = emit_expr(expr, program);
+            format!("noor_weak_weak_count_{wc}({w_c})")
+        }
         IrExprKind::StructLit { struct_id, fields } => {
             let s = &program.structs[struct_id.0];
             if fields.is_empty() {
@@ -1764,6 +4063,42 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                     "noor_str_eq({}, {})",
                     emit_expr(left, program),
                     emit_expr(right, program)
+                );
+                return match op {
+                    BinaryOp::Eq => eq_call,
+                    BinaryOp::Neq => format!("(!{eq_call})"),
+                    _ => unreachable!(),
+                };
+            }
+            if left.ty == Type::Span {
+                let eq_call = format!(
+                    "noor_span_eq({}, {})",
+                    emit_expr(left, program),
+                    emit_expr(right, program)
+                );
+                return match op {
+                    BinaryOp::Eq => eq_call,
+                    BinaryOp::Neq => format!("(!{eq_call})"),
+                    _ => unreachable!(),
+                };
+            }
+            if matches!(left.ty, Type::ArenaRef(_)) {
+                let l_c = emit_expr(left, program);
+                let r_c = emit_expr(right, program);
+                let eq_call = format!(
+                    "(__extension__ ({{ __typeof__({l_c}) __ra = {l_c}; __typeof__({r_c}) __rb = {r_c}; (__ra.gen == __rb.gen && __ra.chunk == __rb.chunk && __ra.off == __rb.off); }}))"
+                );
+                return match op {
+                    BinaryOp::Eq => eq_call,
+                    BinaryOp::Neq => format!("(!{eq_call})"),
+                    _ => unreachable!(),
+                };
+            }
+            if matches!(left.ty, Type::Handle(_)) {
+                let l_c = emit_expr(left, program);
+                let r_c = emit_expr(right, program);
+                let eq_call = format!(
+                    "(__extension__ ({{ __typeof__({l_c}) __ha = {l_c}; __typeof__({r_c}) __hb = {r_c}; (__ha.idx == __hb.idx && __ha.gen == __hb.gen); }}))"
                 );
                 return match op {
                     BinaryOp::Eq => eq_call,
@@ -1826,7 +4161,18 @@ fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                         "(__extension__ ({{ const noor_String *__ps = {ptr}; printf(\"%.*s\\n\", (int)noor_str_len(__ps), noor_str_ptr(__ps)); }}))"
                     )
                 }
-                Type::Void | Type::Struct(_) | Type::Enum(_) | Type::List(_) => {
+                Type::Void
+                | Type::Span
+                | Type::Arena
+                | Type::Struct(_)
+                | Type::Enum(_)
+                | Type::List(_)
+                | Type::Map(_)
+                | Type::Pool(_)
+                | Type::Handle(_)
+                | Type::Shared(_)
+                | Type::Weak(_)
+                | Type::ArenaRef(_) => {
                     unreachable!("typecheck rejects unsupported types in println")
                 }
             }
