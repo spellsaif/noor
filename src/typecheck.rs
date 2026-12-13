@@ -16,21 +16,64 @@ pub struct EnumId(pub usize);
 pub struct ListId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ArenaRefId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MapId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HandleId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PoolId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SharedId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WeakId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
     Bool,
     String,
+    Span,
+    Arena,
     Void,
     Struct(StructId),
     Enum(EnumId),
     List(ListId),
+    ArenaRef(ArenaRefId),
+    Map(MapId),
+    Handle(HandleId),
+    Pool(PoolId),
+    Shared(SharedId),
+    Weak(WeakId),
 }
 
 impl Type {
     pub fn is_copy(self) -> bool {
-        matches!(self, Type::Int | Type::Float | Type::Bool | Type::Void)
+        matches!(
+            self,
+            Type::Int
+                | Type::Float
+                | Type::Bool
+                | Type::Span
+                | Type::ArenaRef(_)
+                | Type::Handle(_)
+                | Type::Void
+        )
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoArenaRefDef {
+    pub id: ArenaRefId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +81,45 @@ pub enum TypeDecl {
     Struct(StructId),
     Enum(EnumId),
     List(ListId),
+    Map(MapId),
+    Pool(PoolId),
+    Shared(SharedId),
+    Weak(WeakId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoSharedDef {
+    pub id: SharedId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+    pub weak_id: WeakId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoWeakDef {
+    pub id: WeakId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+    pub shared_id: SharedId,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoHandleDef {
+    pub id: HandleId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoPoolDef {
+    pub id: PoolId,
+    pub c_name: String,
+    pub display_name: String,
+    pub elem_ty: Type,
+    pub handle_id: HandleId,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +128,15 @@ pub struct MonoListDef {
     pub c_name: String,
     pub display_name: String,
     pub elem_ty: Type,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoMapDef {
+    pub id: MapId,
+    pub c_name: String,
+    pub display_name: String,
+    pub key_ty: Type,
+    pub val_ty: Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -85,8 +176,15 @@ pub struct TypedProgram {
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
     pub lists: Vec<MonoListDef>,
+    pub arena_refs: Vec<MonoArenaRefDef>,
+    pub maps: Vec<MonoMapDef>,
+    pub handles: Vec<MonoHandleDef>,
+    pub pools: Vec<MonoPoolDef>,
+    pub shares: Vec<MonoSharedDef>,
+    pub weaks: Vec<MonoWeakDef>,
     pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<TypedFunction>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,6 +283,11 @@ pub enum TypedStmt {
     Match {
         expr: TypedExpr,
         arms: Vec<TypedMatchArm>,
+    },
+    With {
+        var_name: String,
+        init: TypedExpr,
+        body: Vec<TypedStmt>,
     },
     Break,
     Continue,
@@ -333,6 +436,163 @@ pub enum TypedExprKind {
         elem_ty: Type,
         callback: Box<TypedExpr>,
     },
+    SpanNew {
+        start: Box<TypedExpr>,
+        len: Box<TypedExpr>,
+    },
+    SpanStart {
+        expr: Box<TypedExpr>,
+    },
+    SpanLen {
+        expr: Box<TypedExpr>,
+    },
+    StringSlice {
+        s: Box<TypedExpr>,
+        span: Box<TypedExpr>,
+    },
+    ArenaNew,
+    ArenaAllocStr {
+        arena: Box<TypedExpr>,
+        s: Box<TypedExpr>,
+    },
+    ArenaSlice {
+        arena: Box<TypedExpr>,
+        span: Box<TypedExpr>,
+    },
+    ArenaBytesUsed {
+        arena: Box<TypedExpr>,
+    },
+    ArenaAlloc {
+        arena: Box<TypedExpr>,
+        elem_ty: Type,
+        ref_id: ArenaRefId,
+        val: Box<TypedExpr>,
+    },
+    ArenaGet {
+        arena: Box<TypedExpr>,
+        elem_ty: Type,
+        r: Box<TypedExpr>,
+    },
+    ArenaSet {
+        arena: Box<TypedExpr>,
+        elem_ty: Type,
+        r: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    ArenaWithMut {
+        arena: Box<TypedExpr>,
+        elem_ty: Type,
+        r: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    MapNew {
+        map_id: MapId,
+    },
+    MapLen {
+        expr: Box<TypedExpr>,
+    },
+    MapContains {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+    },
+    MapInsert {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    MapRemove {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
+    MapWith {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    MapWithMut {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    MapUpsert {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        default_val: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    PoolNew {
+        pool_id: PoolId,
+    },
+    PoolLen {
+        expr: Box<TypedExpr>,
+    },
+    PoolInsert {
+        pool: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+        handle_id: HandleId,
+    },
+    PoolContains {
+        pool: Box<TypedExpr>,
+        handle: Box<TypedExpr>,
+    },
+    PoolRemove {
+        pool: Box<TypedExpr>,
+        handle: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
+    PoolGet {
+        pool: Box<TypedExpr>,
+        handle: Box<TypedExpr>,
+    },
+    PoolWith {
+        pool: Box<TypedExpr>,
+        handle: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    PoolWithMut {
+        pool: Box<TypedExpr>,
+        handle: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    SharedNew {
+        shared_id: SharedId,
+        val: Box<TypedExpr>,
+    },
+    SharedWith {
+        shared: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
+    SharedGet {
+        expr: Box<TypedExpr>,
+    },
+    SharedDowngrade {
+        expr: Box<TypedExpr>,
+        weak_id: WeakId,
+    },
+    SharedStrongCount {
+        expr: Box<TypedExpr>,
+    },
+    SharedWeakCount {
+        expr: Box<TypedExpr>,
+    },
+    WeakUpgrade {
+        weak: Box<TypedExpr>,
+        shared_id: SharedId,
+        option_enum: EnumId,
+    },
+    WeakStrongCount {
+        expr: Box<TypedExpr>,
+    },
+    WeakWeakCount {
+        expr: Box<TypedExpr>,
+    },
+    PoolWithPairMut {
+        pool: Box<TypedExpr>,
+        h1: Box<TypedExpr>,
+        h2: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+    },
     Println {
         arg: Box<TypedExpr>,
     },
@@ -428,7 +688,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                     &format!("duplicate field '{}' in struct '{}'", f.name, s.name),
                 ));
             }
-            reject_callback_type_ref(&f.ty)?;
+            reject_non_field_type_ref(&f.ty)?;
         }
         struct_defs.insert(s.name.clone(), s.clone());
     }
@@ -464,7 +724,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                 ));
             }
             for f_ty in &v.fields {
-                reject_callback_type_ref(f_ty)?;
+                reject_non_field_type_ref(f_ty)?;
             }
         }
         enum_defs.insert(e.name.clone(), e.clone());
@@ -560,10 +820,22 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         mono_structs: Vec::new(),
         mono_enums: Vec::new(),
         mono_lists: Vec::new(),
+        mono_arena_refs: Vec::new(),
+        mono_maps: Vec::new(),
+        mono_handles: Vec::new(),
+        mono_pools: Vec::new(),
+        mono_shares: Vec::new(),
+        mono_weaks: Vec::new(),
         mono_functions: Vec::new(),
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
         list_cache: HashMap::new(),
+        arena_ref_cache: HashMap::new(),
+        map_cache: HashMap::new(),
+        handle_cache: HashMap::new(),
+        pool_cache: HashMap::new(),
+        shared_cache: HashMap::new(),
+        weak_cache: HashMap::new(),
         func_cache: HashMap::new(),
         method_cache: HashMap::new(),
         depth: 0,
@@ -660,22 +932,41 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                 });
                 mono.mono_enums[eid.0].needs_drop = has_custom || variant_drop;
             }
-            TypeDecl::List(_) => {}
+            TypeDecl::List(_)
+            | TypeDecl::Map(_)
+            | TypeDecl::Pool(_)
+            | TypeDecl::Shared(_)
+            | TypeDecl::Weak(_) => {}
         }
     }
+
+    let warnings = mono.compute_shared_cycle_warnings();
 
     Ok(TypedProgram {
         structs: mono.mono_structs,
         enums: mono.mono_enums,
         lists: mono.mono_lists,
+        arena_refs: mono.mono_arena_refs,
+        maps: mono.mono_maps,
+        handles: mono.mono_handles,
+        pools: mono.mono_pools,
+        shares: mono.mono_shares,
+        weaks: mono.mono_weaks,
         decl_order,
         functions: mono.mono_functions,
+        warnings,
     })
 }
 
 fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -> bool {
     match ty {
-        Type::String | Type::List(_) => true,
+        Type::String
+        | Type::List(_)
+        | Type::Map(_)
+        | Type::Pool(_)
+        | Type::Shared(_)
+        | Type::Weak(_)
+        | Type::Arena => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,
         Type::Enum(eid) => enums[eid.0].needs_drop,
         _ => false,
@@ -753,7 +1044,23 @@ fn builtin_enums() -> Vec<EnumDef> {
 }
 
 fn is_reserved_type(name: &str) -> bool {
-    matches!(name, "Int" | "Float" | "Bool" | "String" | "List" | "Void")
+    matches!(
+        name,
+        "Int"
+            | "Float"
+            | "Bool"
+            | "String"
+            | "List"
+            | "Map"
+            | "Pool"
+            | "Handle"
+            | "Shared"
+            | "Weak"
+            | "Span"
+            | "Arena"
+            | "ArenaRef"
+            | "Void"
+    )
 }
 
 fn validate_generic_params(params: &[GenericParam]) -> Result<(), String> {
@@ -794,11 +1101,23 @@ struct MonoCtx<'a> {
     mono_structs: Vec<MonoStructDef>,
     mono_enums: Vec<MonoEnumDef>,
     mono_lists: Vec<MonoListDef>,
+    mono_arena_refs: Vec<MonoArenaRefDef>,
+    mono_maps: Vec<MonoMapDef>,
+    mono_handles: Vec<MonoHandleDef>,
+    mono_pools: Vec<MonoPoolDef>,
+    mono_shares: Vec<MonoSharedDef>,
+    mono_weaks: Vec<MonoWeakDef>,
     mono_functions: Vec<TypedFunction>,
 
     struct_cache: HashMap<(String, Vec<Type>), StructId>,
     enum_cache: HashMap<(String, Vec<Type>), EnumId>,
     list_cache: HashMap<Type, ListId>,
+    arena_ref_cache: HashMap<Type, ArenaRefId>,
+    map_cache: HashMap<(Type, Type), MapId>,
+    handle_cache: HashMap<Type, HandleId>,
+    pool_cache: HashMap<Type, PoolId>,
+    shared_cache: HashMap<Type, SharedId>,
+    weak_cache: HashMap<Type, WeakId>,
     func_cache: HashMap<(String, Vec<Type>), FuncSig>,
     method_cache: HashMap<(TargetTypeKey, String, Vec<Type>), FuncSig>,
     depth: usize,
@@ -811,10 +1130,18 @@ impl<'a> MonoCtx<'a> {
             Type::Float => "Float".to_string(),
             Type::Bool => "Bool".to_string(),
             Type::String => "String".to_string(),
+            Type::Span => "Span".to_string(),
+            Type::Arena => "Arena".to_string(),
             Type::Void => "Void".to_string(),
             Type::Struct(id) => self.mono_structs[id.0].display_name.clone(),
             Type::Enum(id) => self.mono_enums[id.0].display_name.clone(),
             Type::List(id) => self.mono_lists[id.0].display_name.clone(),
+            Type::ArenaRef(id) => self.mono_arena_refs[id.0].display_name.clone(),
+            Type::Map(id) => self.mono_maps[id.0].display_name.clone(),
+            Type::Handle(id) => self.mono_handles[id.0].display_name.clone(),
+            Type::Pool(id) => self.mono_pools[id.0].display_name.clone(),
+            Type::Shared(id) => self.mono_shares[id.0].display_name.clone(),
+            Type::Weak(id) => self.mono_weaks[id.0].display_name.clone(),
         }
     }
 
@@ -829,10 +1156,18 @@ impl<'a> MonoCtx<'a> {
                     Type::Float => "Float".to_string(),
                     Type::Bool => "Bool".to_string(),
                     Type::String => "String".to_string(),
+                    Type::Span => "Span".to_string(),
+                    Type::Arena => "Arena".to_string(),
                     Type::Void => "Void".to_string(),
                     Type::Struct(id) => self.mono_structs[id.0].c_name.clone(),
                     Type::Enum(id) => self.mono_enums[id.0].c_name.clone(),
                     Type::List(id) => self.mono_lists[id.0].c_name.clone(),
+                    Type::ArenaRef(id) => self.mono_arena_refs[id.0].c_name.clone(),
+                    Type::Map(id) => self.mono_maps[id.0].c_name.clone(),
+                    Type::Handle(id) => self.mono_handles[id.0].c_name.clone(),
+                    Type::Pool(id) => self.mono_pools[id.0].c_name.clone(),
+                    Type::Shared(id) => self.mono_shares[id.0].c_name.clone(),
+                    Type::Weak(id) => self.mono_weaks[id.0].c_name.clone(),
                 })
                 .collect::<Vec<_>>()
                 .join("_");
@@ -911,8 +1246,114 @@ impl<'a> MonoCtx<'a> {
                     ));
                 }
                 let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(
+                        args[0].span,
+                        "cannot store scoped `Arena` inside `List`",
+                    ));
+                }
                 let lid = self.instantiate_list(elem_ty);
                 Ok(Type::List(lid))
+            }
+            "Map" => {
+                if args.len() != 2 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Map' expects 2 type arguments, found {}", args.len()),
+                    ));
+                }
+                let key_ty = self.resolve_type_ref(&args[0], type_env)?;
+                let val_ty = self.resolve_type_ref(&args[1], type_env)?;
+                let mid = self.instantiate_map(key_ty, val_ty, ty_ref.span)?;
+                Ok(Type::Map(mid))
+            }
+            "Handle" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Handle' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(args[0].span, "cannot form `Handle<Arena>`"));
+                }
+                let hid = self.instantiate_handle(elem_ty);
+                Ok(Type::Handle(hid))
+            }
+            "Pool" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Pool' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(args[0].span, "cannot store scoped `Arena` inside `Pool`"));
+                }
+                let pid = self.instantiate_pool(elem_ty);
+                Ok(Type::Pool(pid))
+            }
+            "Shared" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Shared' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(args[0].span, "cannot store scoped `Arena` inside `Shared`"));
+                }
+                let sid = self.instantiate_shared(elem_ty);
+                Ok(Type::Shared(sid))
+            }
+            "Weak" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Weak' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if elem_ty == Type::Arena {
+                    return Err(err(args[0].span, "cannot form `Weak<Arena>`"));
+                }
+                let wid = self.instantiate_weak(elem_ty);
+                Ok(Type::Weak(wid))
+            }
+            "Span" => {
+                if !args.is_empty() {
+                    return Err(err(ty_ref.span, "'Span' does not take type arguments"));
+                }
+                Ok(Type::Span)
+            }
+            "Arena" => {
+                if !args.is_empty() {
+                    return Err(err(ty_ref.span, "'Arena' does not take type arguments"));
+                }
+                Ok(Type::Arena)
+            }
+            "ArenaRef" => {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'ArenaRef' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                let elem_ty = self.resolve_type_ref(&args[0], type_env)?;
+                if !self.is_trivial_drop(elem_ty, ty_ref.span)? {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "`ArenaRef` requires a TrivialDrop type, found '{}'",
+                            self.format_type(elem_ty)
+                        ),
+                    ));
+                }
+                let rid = self.instantiate_arena_ref(elem_ty);
+                Ok(Type::ArenaRef(rid))
             }
             "Void" => Err(err(
                 ty_ref.span,
@@ -944,6 +1385,9 @@ impl<'a> MonoCtx<'a> {
         args: &[Type],
         span: Span,
     ) -> Result<StructId, String> {
+        if args.iter().any(|&t| t == Type::Arena) {
+            return Err(err(span, "scoped `Arena` cannot be used as a struct generic argument"));
+        }
         let key = (name.to_string(), args.to_vec());
         if let Some(&id) = self.struct_cache.get(&key) {
             return Ok(id);
@@ -1022,12 +1466,220 @@ impl<'a> MonoCtx<'a> {
         id
     }
 
+    fn instantiate_arena_ref(&mut self, elem_ty: Type) -> ArenaRefId {
+        if let Some(&id) = self.arena_ref_cache.get(&elem_ty) {
+            return id;
+        }
+        let id = ArenaRefId(self.mono_arena_refs.len());
+        let c_name = format!("ArenaRef{}", self.mangle_suffix(&[elem_ty]));
+        let display_name = self.display_with_args("ArenaRef", &[elem_ty]);
+        self.mono_arena_refs.push(MonoArenaRefDef {
+            id,
+            c_name,
+            display_name,
+            elem_ty,
+        });
+        self.arena_ref_cache.insert(elem_ty, id);
+        id
+    }
+
+    fn is_hashable_key(ty: Type) -> bool {
+        matches!(
+            ty,
+            Type::Int
+                | Type::Bool
+                | Type::String
+                | Type::Span
+                | Type::ArenaRef(_)
+                | Type::Handle(_)
+        )
+    }
+
+    fn instantiate_handle(&mut self, elem_ty: Type) -> HandleId {
+        if let Some(&id) = self.handle_cache.get(&elem_ty) {
+            return id;
+        }
+        let id = HandleId(self.mono_handles.len());
+        let c_name = format!("Handle{}", self.mangle_suffix(&[elem_ty]));
+        let display_name = self.display_with_args("Handle", &[elem_ty]);
+        self.mono_handles.push(MonoHandleDef {
+            id,
+            c_name,
+            display_name,
+            elem_ty,
+        });
+        self.handle_cache.insert(elem_ty, id);
+        id
+    }
+
+    fn instantiate_pool(&mut self, elem_ty: Type) -> PoolId {
+        if let Some(&id) = self.pool_cache.get(&elem_ty) {
+            return id;
+        }
+        let handle_id = self.instantiate_handle(elem_ty);
+        let id = PoolId(self.mono_pools.len());
+        let c_name = format!("Pool{}", self.mangle_suffix(&[elem_ty]));
+        let display_name = self.display_with_args("Pool", &[elem_ty]);
+        self.mono_pools.push(MonoPoolDef {
+            id,
+            c_name,
+            display_name,
+            elem_ty,
+            handle_id,
+        });
+        self.pool_cache.insert(elem_ty, id);
+        id
+    }
+
+    fn instantiate_shared(&mut self, elem_ty: Type) -> SharedId {
+        if let Some(&id) = self.shared_cache.get(&elem_ty) {
+            return id;
+        }
+        let sid = SharedId(self.mono_shares.len());
+        let wid = WeakId(self.mono_weaks.len());
+        let suffix = self.mangle_suffix(&[elem_ty]);
+        let s_c_name = format!("Shared{suffix}");
+        let w_c_name = format!("Weak{suffix}");
+        let s_display = self.display_with_args("Shared", &[elem_ty]);
+        let w_display = self.display_with_args("Weak", &[elem_ty]);
+        self.mono_shares.push(MonoSharedDef {
+            id: sid,
+            c_name: s_c_name,
+            display_name: s_display,
+            elem_ty,
+            weak_id: wid,
+        });
+        self.mono_weaks.push(MonoWeakDef {
+            id: wid,
+            c_name: w_c_name,
+            display_name: w_display,
+            elem_ty,
+            shared_id: sid,
+        });
+        self.shared_cache.insert(elem_ty, sid);
+        self.weak_cache.insert(elem_ty, wid);
+        sid
+    }
+
+    fn instantiate_weak(&mut self, elem_ty: Type) -> WeakId {
+        if let Some(&id) = self.weak_cache.get(&elem_ty) {
+            return id;
+        }
+        let sid = self.instantiate_shared(elem_ty);
+        self.mono_shares[sid.0].weak_id
+    }
+
+    fn instantiate_map(&mut self, key_ty: Type, val_ty: Type, span: Span) -> Result<MapId, String> {
+        if !Self::is_hashable_key(key_ty) {
+            return Err(err(
+                span,
+                &format!(
+                    "`Map` key type must be Int, Bool, String, Span, or ArenaRef, found '{}'",
+                    self.format_type(key_ty)
+                ),
+            ));
+        }
+        if val_ty == Type::Arena {
+            return Err(err(span, "cannot store scoped `Arena` inside `Map`"));
+        }
+        if let Some(&id) = self.map_cache.get(&(key_ty, val_ty)) {
+            return Ok(id);
+        }
+        let id = MapId(self.mono_maps.len());
+        let c_name = format!("Map{}", self.mangle_suffix(&[key_ty, val_ty]));
+        let display_name = self.display_with_args("Map", &[key_ty, val_ty]);
+        self.mono_maps.push(MonoMapDef {
+            id,
+            c_name,
+            display_name,
+            key_ty,
+            val_ty,
+        });
+        self.map_cache.insert((key_ty, val_ty), id);
+        Ok(id)
+    }
+
+    fn is_trivial_drop(&mut self, ty: Type, span: Span) -> Result<bool, String> {
+        let mut visiting = HashSet::new();
+        self.is_trivial_drop_inner(ty, span, &mut visiting)
+    }
+
+    fn is_trivial_drop_inner(
+        &mut self,
+        ty: Type,
+        span: Span,
+        visiting: &mut HashSet<Type>,
+    ) -> Result<bool, String> {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::Span | Type::ArenaRef(_) | Type::Handle(_) => {
+                Ok(true)
+            }
+            Type::String
+            | Type::List(_)
+            | Type::Map(_)
+            | Type::Pool(_)
+            | Type::Shared(_)
+            | Type::Weak(_)
+            | Type::Arena
+            | Type::Void => {
+                Ok(false)
+            }
+            Type::Struct(sid) => {
+                if !visiting.insert(ty) {
+                    return Ok(true);
+                }
+                if self.find_impl_method(ty, "drop", &[], span)?.is_some() {
+                    visiting.remove(&ty);
+                    return Ok(false);
+                }
+                let field_types: Vec<Type> = self.mono_structs[sid.0]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty)
+                    .collect();
+                for fty in field_types {
+                    if !self.is_trivial_drop_inner(fty, span, visiting)? {
+                        visiting.remove(&ty);
+                        return Ok(false);
+                    }
+                }
+                visiting.remove(&ty);
+                Ok(true)
+            }
+            Type::Enum(eid) => {
+                if !visiting.insert(ty) {
+                    return Ok(true);
+                }
+                if self.find_impl_method(ty, "drop", &[], span)?.is_some() {
+                    visiting.remove(&ty);
+                    return Ok(false);
+                }
+                let v_fields: Vec<Type> = self.mono_enums[eid.0]
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.fields.iter().copied())
+                    .collect();
+                for fty in v_fields {
+                    if !self.is_trivial_drop_inner(fty, span, visiting)? {
+                        visiting.remove(&ty);
+                        return Ok(false);
+                    }
+                }
+                visiting.remove(&ty);
+                Ok(true)
+            }
+        }
+    }
+
     fn instantiate_enum(
         &mut self,
         name: &str,
         args: &[Type],
         span: Span,
     ) -> Result<EnumId, String> {
+        if args.iter().any(|&t| t == Type::Arena) {
+            return Err(err(span, "scoped `Arena` cannot be used as an enum generic argument"));
+        }
         let key = (name.to_string(), args.to_vec());
         if let Some(&id) = self.enum_cache.get(&key) {
             return Ok(id);
@@ -1406,7 +2058,13 @@ impl<'a> MonoCtx<'a> {
                             });
                         }
                         let cb_ret = match cb_ret_opt {
-                            Some(r) => self.resolve_type_ref(r, type_env)?,
+                            Some(r) => {
+                                let resolved = self.resolve_type_ref(r, type_env)?;
+                                if resolved == Type::Arena {
+                                    return Err(err(r.span, "callbacks cannot return scoped `Arena`"));
+                                }
+                                resolved
+                            }
                             None => Type::Void,
                         };
                         params.push(FuncParamSig::Callback {
@@ -1419,6 +2077,12 @@ impl<'a> MonoCtx<'a> {
                     }
                     TypeRefKind::Named { .. } => {
                         let ty = self.resolve_type_ref(ty_ref, type_env)?;
+                        if ty == Type::Arena && p.mode != ParamMode::In {
+                            return Err(err(
+                                p.span,
+                                "scoped `Arena` parameters can only use `in` mode, not `mut` or `move`",
+                            ));
+                        }
                         params.push(FuncParamSig::Value {
                             mode: p.mode,
                             name: p.name.clone(),
@@ -1430,7 +2094,16 @@ impl<'a> MonoCtx<'a> {
         }
 
         let return_type = match &func.return_type {
-            Some(t) => self.resolve_type_ref(t, type_env)?,
+            Some(t) => {
+                let r = self.resolve_type_ref(t, type_env)?;
+                if r == Type::Arena {
+                    return Err(err(
+                        t.span,
+                        "functions cannot return scoped `Arena`",
+                    ));
+                }
+                r
+            }
             None => Type::Void,
         };
 
@@ -1456,6 +2129,10 @@ impl<'a> MonoCtx<'a> {
             Struct(usize),
             Enum(usize),
             List(usize),
+            Map(usize),
+            Pool(usize),
+            Shared(usize),
+            Weak(usize),
         }
 
         fn dfs(
@@ -1472,6 +2149,10 @@ impl<'a> MonoCtx<'a> {
                         Node::Struct(i) => structs[i].display_name.as_str(),
                         Node::Enum(i) => enums[i].display_name.as_str(),
                         Node::List(_) => "List",
+                        Node::Map(_) => "Map",
+                        Node::Pool(_) => "Pool",
+                        Node::Shared(_) => "Shared",
+                        Node::Weak(_) => "Weak",
                     };
                     return Err(format!(
                         "recursive type definition '{name}' has infinite size by value"
@@ -1488,6 +2169,10 @@ impl<'a> MonoCtx<'a> {
                             Type::Struct(sid) => dfs(Node::Struct(sid.0), structs, enums, state, order)?,
                             Type::Enum(eid) => dfs(Node::Enum(eid.0), structs, enums, state, order)?,
                             Type::List(lid) => dfs(Node::List(lid.0), structs, enums, state, order)?,
+                            Type::Map(mid) => dfs(Node::Map(mid.0), structs, enums, state, order)?,
+                            Type::Pool(pid) => dfs(Node::Pool(pid.0), structs, enums, state, order)?,
+                            Type::Shared(sc) => dfs(Node::Shared(sc.0), structs, enums, state, order)?,
+                            Type::Weak(wc) => dfs(Node::Weak(wc.0), structs, enums, state, order)?,
                             _ => {}
                         }
                     }
@@ -1507,6 +2192,18 @@ impl<'a> MonoCtx<'a> {
                                 Type::List(lid) => {
                                     dfs(Node::List(lid.0), structs, enums, state, order)?
                                 }
+                                Type::Map(mid) => {
+                                    dfs(Node::Map(mid.0), structs, enums, state, order)?
+                                }
+                                Type::Pool(pid) => {
+                                    dfs(Node::Pool(pid.0), structs, enums, state, order)?
+                                }
+                                Type::Shared(sc) => {
+                                    dfs(Node::Shared(sc.0), structs, enums, state, order)?
+                                }
+                                Type::Weak(wc) => {
+                                    dfs(Node::Weak(wc.0), structs, enums, state, order)?
+                                }
                                 _ => {}
                             }
                         }
@@ -1519,17 +2216,79 @@ impl<'a> MonoCtx<'a> {
                     state.insert(node, Visit::Done);
                     order.push(TypeDecl::List(ListId(i)));
                 }
+                Node::Map(i) => {
+                    // Map<K, V> holds a heap pointer `Slot*`, so it has no value-size cycle with K or V.
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Map(MapId(i)));
+                }
+                Node::Pool(i) => {
+                    // Pool<T> holds heap pointers (`slots`, `values`, `dense_to_slot`), so no value-size cycle.
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Pool(PoolId(i)));
+                }
+                Node::Shared(i) => {
+                    // Shared<T> holds a heap pointer `Ctrl*`, so it has no value-size cycle.
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Shared(SharedId(i)));
+                }
+                Node::Weak(i) => {
+                    // Weak<T> holds a heap pointer `Ctrl*`, so it has no value-size cycle.
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Weak(WeakId(i)));
+                }
             }
             Ok(())
         }
 
         let mut state = HashMap::new();
         let mut order = Vec::with_capacity(
-            self.mono_structs.len() + self.mono_enums.len() + self.mono_lists.len(),
+            self.mono_structs.len()
+                + self.mono_enums.len()
+                + self.mono_lists.len()
+                + self.mono_maps.len()
+                + self.mono_pools.len()
+                + self.mono_shares.len()
+                + self.mono_weaks.len(),
         );
         for i in 0..self.mono_lists.len() {
             dfs(
                 Node::List(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
+        for i in 0..self.mono_maps.len() {
+            dfs(
+                Node::Map(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
+        for i in 0..self.mono_pools.len() {
+            dfs(
+                Node::Pool(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
+        for i in 0..self.mono_shares.len() {
+            dfs(
+                Node::Shared(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
+        for i in 0..self.mono_weaks.len() {
+            dfs(
+                Node::Weak(i),
                 &self.mono_structs,
                 &self.mono_enums,
                 &mut state,
@@ -1555,6 +2314,177 @@ impl<'a> MonoCtx<'a> {
             )?;
         }
         Ok(order)
+    }
+
+    fn compute_shared_cycle_warnings(&self) -> Vec<String> {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum CycleNode {
+            Struct(usize),
+            Enum(usize),
+            List(usize),
+            Map(usize),
+            Pool(usize),
+            Shared(usize),
+        }
+
+        let strong_target = |ty: Type| -> Option<CycleNode> {
+            match ty {
+                Type::Struct(sid) => Some(CycleNode::Struct(sid.0)),
+                Type::Enum(eid) => Some(CycleNode::Enum(eid.0)),
+                Type::List(lid) => Some(CycleNode::List(lid.0)),
+                Type::Map(mid) => Some(CycleNode::Map(mid.0)),
+                Type::Pool(pid) => Some(CycleNode::Pool(pid.0)),
+                Type::Shared(sc) => Some(CycleNode::Shared(sc.0)),
+                // `Weak<T>`, `Handle<T>`, and `ArenaRef<T>` are non-owning and break strong cycles.
+                _ => None,
+            }
+        };
+
+        let mut nodes = Vec::new();
+        let mut node_idx = HashMap::new();
+        let mut push_node = |n: CycleNode| {
+            let id = nodes.len();
+            nodes.push(n);
+            node_idx.insert(n, id);
+        };
+        for i in 0..self.mono_structs.len() {
+            push_node(CycleNode::Struct(i));
+        }
+        for i in 0..self.mono_enums.len() {
+            push_node(CycleNode::Enum(i));
+        }
+        for i in 0..self.mono_lists.len() {
+            push_node(CycleNode::List(i));
+        }
+        for i in 0..self.mono_maps.len() {
+            push_node(CycleNode::Map(i));
+        }
+        for i in 0..self.mono_pools.len() {
+            push_node(CycleNode::Pool(i));
+        }
+        for i in 0..self.mono_shares.len() {
+            push_node(CycleNode::Shared(i));
+        }
+
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for (u, &node) in nodes.iter().enumerate() {
+            let mut add_edge = |ty: Type| {
+                if let Some(target) = strong_target(ty) {
+                    if let Some(&v) = node_idx.get(&target) {
+                        if !adj[u].contains(&v) {
+                            adj[u].push(v);
+                        }
+                    }
+                }
+            };
+            match node {
+                CycleNode::Struct(i) => {
+                    for f in &self.mono_structs[i].fields {
+                        add_edge(f.ty);
+                    }
+                }
+                CycleNode::Enum(i) => {
+                    for v in &self.mono_enums[i].variants {
+                        for &ty in &v.fields {
+                            add_edge(ty);
+                        }
+                    }
+                }
+                CycleNode::List(i) => add_edge(self.mono_lists[i].elem_ty),
+                CycleNode::Map(i) => {
+                    add_edge(self.mono_maps[i].key_ty);
+                    add_edge(self.mono_maps[i].val_ty);
+                }
+                CycleNode::Pool(i) => add_edge(self.mono_pools[i].elem_ty),
+                CycleNode::Shared(i) => add_edge(self.mono_shares[i].elem_ty),
+            }
+        }
+
+        struct Tarjan<'a> {
+            adj: &'a [Vec<usize>],
+            next_index: usize,
+            index: Vec<Option<usize>>,
+            lowlink: Vec<usize>,
+            on_stack: Vec<bool>,
+            stack: Vec<usize>,
+            sccs: Vec<Vec<usize>>,
+        }
+
+        impl<'a> Tarjan<'a> {
+            fn strongconnect(&mut self, v: usize) {
+                let idx = self.next_index;
+                self.next_index += 1;
+                self.index[v] = Some(idx);
+                self.lowlink[v] = idx;
+                self.stack.push(v);
+                self.on_stack[v] = true;
+
+                for &w in &self.adj[v] {
+                    if self.index[w].is_none() {
+                        self.strongconnect(w);
+                        self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+                    } else if self.on_stack[w] {
+                        let w_idx = self.index[w].expect("visited node index");
+                        self.lowlink[v] = self.lowlink[v].min(w_idx);
+                    }
+                }
+
+                if self.lowlink[v] == idx {
+                    let mut scc = Vec::new();
+                    while let Some(w) = self.stack.pop() {
+                        self.on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    self.sccs.push(scc);
+                }
+            }
+        }
+
+        let mut tarjan = Tarjan {
+            adj: &adj,
+            next_index: 0,
+            index: vec![None; nodes.len()],
+            lowlink: vec![0; nodes.len()],
+            on_stack: vec![false; nodes.len()],
+            stack: Vec::new(),
+            sccs: Vec::new(),
+        };
+        for v in 0..nodes.len() {
+            if tarjan.index[v].is_none() {
+                tarjan.strongconnect(v);
+            }
+        }
+
+        let node_name = |node: CycleNode| -> String {
+            match node {
+                CycleNode::Struct(i) => self.mono_structs[i].display_name.clone(),
+                CycleNode::Enum(i) => self.mono_enums[i].display_name.clone(),
+                CycleNode::List(i) => self.mono_lists[i].display_name.clone(),
+                CycleNode::Map(i) => self.mono_maps[i].display_name.clone(),
+                CycleNode::Pool(i) => self.mono_pools[i].display_name.clone(),
+                CycleNode::Shared(i) => self.mono_shares[i].display_name.clone(),
+            }
+        };
+
+        let mut warnings = Vec::new();
+        for mut scc in tarjan.sccs {
+            let is_cycle = scc.len() > 1 || (scc.len() == 1 && adj[scc[0]].contains(&scc[0]));
+            let involves_shared = scc
+                .iter()
+                .any(|&idx| matches!(nodes[idx], CycleNode::Shared(_)));
+            if is_cycle && involves_shared {
+                scc.sort_unstable();
+                let involved: Vec<String> = scc.iter().map(|&idx| node_name(nodes[idx])).collect();
+                warnings.push(format!(
+                    "potential strong reference cycle involving Shared types: {}; break strong cycles with Weak<T> or Pool<T>/Handle<T> to avoid memory leaks",
+                    involved.join(", ")
+                ));
+            }
+        }
+        warnings
     }
 
     fn unify_type_ref(
@@ -1591,10 +2521,56 @@ impl<'a> MonoCtx<'a> {
             ("Int", Type::Int)
             | ("Float", Type::Float)
             | ("Bool", Type::Bool)
-            | ("String", Type::String) => Ok(()),
+            | ("String", Type::String)
+            | ("Span", Type::Span)
+            | ("Arena", Type::Arena) => Ok(()),
             ("List", Type::List(lid)) => {
                 if pat_args.len() == 1 {
                     let elem_ty = self.mono_lists[lid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Map", Type::Map(mid)) => {
+                if pat_args.len() == 2 {
+                    let key_ty = self.mono_maps[mid.0].key_ty;
+                    let val_ty = self.mono_maps[mid.0].val_ty;
+                    self.unify_type_ref(&pat_args[0], key_ty, generic_names, inferred, outer_env)?;
+                    self.unify_type_ref(&pat_args[1], val_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Handle", Type::Handle(hid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_handles[hid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Pool", Type::Pool(pid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_pools[pid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("ArenaRef", Type::ArenaRef(rid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_arena_refs[rid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Shared", Type::Shared(sid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_shares[sid.0].elem_ty;
+                    self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
+                }
+                Ok(())
+            }
+            ("Weak", Type::Weak(wid)) => {
+                if pat_args.len() == 1 {
+                    let elem_ty = self.mono_weaks[wid.0].elem_ty;
                     self.unify_type_ref(&pat_args[0], elem_ty, generic_names, inferred, outer_env)?;
                 }
                 Ok(())
@@ -1641,6 +2617,7 @@ struct FuncChecker<'a, 'b> {
     loop_depth: usize,
     return_types: Vec<Type>,
     capture_frames: Vec<CaptureFrame>,
+    in_with_init: bool,
 }
 
 impl<'a, 'b> FuncChecker<'a, 'b> {
@@ -1678,6 +2655,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             loop_depth: 0,
             return_types: vec![sig.return_type],
             capture_frames: Vec::new(),
+            in_with_init: false,
         };
 
         let (body, definitely_returns) = checker.check_block(&func.body, false)?;
@@ -1846,6 +2824,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                 }
                 let var_ty = typed_val.ty;
+                if var_ty == Type::Arena {
+                    return Err(err(
+                        *span,
+                        "scoped `Arena` cannot be bound with `let`; use `with Arena.new() |arena| { ... }`",
+                    ));
+                }
                 self.insert_var(
                     name.clone(),
                     BindingInfo::Value {
@@ -2053,18 +3037,22 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 span,
             } => {
                 let typed_iter = self.check_expr(iter, None)?;
-                let Type::List(lid) = typed_iter.ty else {
-                    return Err(err(
-                        *span,
-                        &format!(
-                            "`for` loop requires List<T>, found {}",
-                            self.mono.format_type(typed_iter.ty)
-                        ),
-                    ));
+                let elem_ty = match typed_iter.ty {
+                    Type::List(lid) => self.mono.mono_lists[lid.0].elem_ty,
+                    Type::Pool(pid) => self.mono.mono_pools[pid.0].elem_ty,
+                    _ => {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "`for` loop requires List<T> or Pool<T>, found {}",
+                                self.mono.format_type(typed_iter.ty)
+                            ),
+                        ));
+                    }
                 };
                 if *mutable {
                     let place = extract_place(iter).ok_or_else(|| {
-                        err(*span, "`for mut` requires a mutable List place expression")
+                        err(*span, "`for mut` requires a mutable List or Pool place expression")
                     })?;
                     let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, *span)?;
                     if !root_mutable {
@@ -2083,7 +3071,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         format_place_or_expr(iter),
                     )?;
                 }
-                let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
 
                 self.scopes.push(HashMap::new());
                 self.insert_var(
@@ -2112,6 +3099,49 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
 
             Stmt::Match { expr, arms, span } => self.check_match(expr, arms, *span),
+
+            Stmt::With {
+                init,
+                var_name,
+                body,
+                span,
+            } => {
+                let prev = self.in_with_init;
+                self.in_with_init = true;
+                let typed_init_res = self.check_expr(init, Some(Type::Arena));
+                self.in_with_init = prev;
+                let typed_init = typed_init_res?;
+                if typed_init.ty != Type::Arena {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "`with` initializer must have type `Arena` (`Arena.new()`), found {}",
+                            self.mono.format_type(typed_init.ty)
+                        ),
+                    ));
+                }
+
+                self.scopes.push(HashMap::new());
+                self.insert_var(
+                    var_name.clone(),
+                    BindingInfo::Value {
+                        ty: Type::Arena,
+                        mutable: false,
+                        is_mut_param: false,
+                    },
+                );
+                let (typed_body, definitely_returns) = self.check_block(body, false)?;
+                self.scopes.pop();
+
+                Ok((
+                    TypedStmt::With {
+                        var_name: var_name.clone(),
+                        init: typed_init,
+                        body: typed_body,
+                    },
+                    definitely_returns,
+                ))
+            }
 
             Stmt::Break { span } => {
                 if self.loop_depth == 0 {
@@ -2529,33 +3559,57 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
                 let typed_base =
                     self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
-                let Type::List(lid) = typed_base.ty else {
-                    return Err(err(
+                match typed_base.ty {
+                    Type::List(lid) => {
+                        let typed_idx = self.check_expr(index, Some(Type::Int))?;
+                        if typed_idx.ty != Type::Int {
+                            return Err(err(
+                                index.span,
+                                &format!(
+                                    "list index must be Int, found {}",
+                                    self.mono.format_type(typed_idx.ty)
+                                ),
+                            ));
+                        }
+                        let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Index {
+                                base: Box::new(typed_base),
+                                index: Box::new(typed_idx),
+                            },
+                            ty: elem_ty,
+                        })
+                    }
+                    Type::Pool(pid) => {
+                        let expected_handle = Type::Handle(self.mono.mono_pools[pid.0].handle_id);
+                        let typed_idx = self.check_expr(index, Some(expected_handle))?;
+                        if typed_idx.ty != expected_handle {
+                            return Err(err(
+                                index.span,
+                                &format!(
+                                    "pool index must be {}, found {}",
+                                    self.mono.format_type(expected_handle),
+                                    self.mono.format_type(typed_idx.ty)
+                                ),
+                            ));
+                        }
+                        let elem_ty = self.mono.mono_pools[pid.0].elem_ty;
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::PoolGet {
+                                pool: Box::new(typed_base),
+                                handle: Box::new(typed_idx),
+                            },
+                            ty: elem_ty,
+                        })
+                    }
+                    other => Err(err(
                         expr.span,
                         &format!(
-                            "cannot index non-List type {}",
-                            self.mono.format_type(typed_base.ty)
+                            "cannot index non-List/Pool type {}",
+                            self.mono.format_type(other)
                         ),
-                    ));
-                };
-                let typed_idx = self.check_expr(index, Some(Type::Int))?;
-                if typed_idx.ty != Type::Int {
-                    return Err(err(
-                        index.span,
-                        &format!(
-                            "list index must be Int, found {}",
-                            self.mono.format_type(typed_idx.ty)
-                        ),
-                    ));
+                    )),
                 }
-                let elem_ty = self.mono.mono_lists[lid.0].elem_ty;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Index {
-                        base: Box::new(typed_base),
-                        index: Box::new(typed_idx),
-                    },
-                    ty: elem_ty,
-                })
             }
             ExprKind::Var(name) => {
                 if let Some((scope_idx, info)) = self.lookup_binding(name) {
@@ -2665,6 +3719,26 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
                 let typed_base =
                     self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
+                if typed_base.ty == Type::Span {
+                    return match field.as_str() {
+                        "start" => Ok(TypedExpr {
+                            kind: TypedExprKind::SpanStart {
+                                expr: Box::new(typed_base),
+                            },
+                            ty: Type::Int,
+                        }),
+                        "len" => Ok(TypedExpr {
+                            kind: TypedExprKind::SpanLen {
+                                expr: Box::new(typed_base),
+                            },
+                            ty: Type::Int,
+                        }),
+                        _ => Err(err(
+                            expr.span,
+                            &format!("`Span` has no field '{field}' (expected `start` or `len`)"),
+                        )),
+                    };
+                }
                 let Type::Struct(sid) = typed_base.ty else {
                     return Err(err(
                         expr.span,
@@ -2746,6 +3820,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if typed_inner.ty == Type::Void {
                     return Err(err(expr.span, "cannot `move` a Void expression"));
                 }
+                if typed_inner.ty == Type::Arena {
+                    return Err(err(expr.span, "scoped `Arena` cannot be moved"));
+                }
                 let ty = typed_inner.ty;
                 Ok(TypedExpr {
                     kind: TypedExprKind::Move {
@@ -2818,7 +3895,16 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Type::Bool
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {
-                        if !matches!(tl.ty, Type::Int | Type::Float | Type::Bool | Type::String) {
+                        if !matches!(
+                            tl.ty,
+                            Type::Int
+                                | Type::Float
+                                | Type::Bool
+                                | Type::String
+                                | Type::Span
+                                | Type::ArenaRef(_)
+                                | Type::Handle(_)
+                        ) {
                             return Err(err(
                                 expr.span,
                                 &format!(
@@ -3350,9 +4436,74 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         expected: Option<Type>,
         span: Span,
     ) -> Result<TypedExpr, String> {
-        // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`, `List<T>.new`).
+        // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`, `List<T>.new`, `Span.new`, `Arena.new`).
         if let ExprKind::Var(name) = &receiver.kind {
             if self.lookup_binding(name).is_none() {
+                if name == "Span" {
+                    if method != "new" || !receiver_type_args.is_empty() || !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`Span` only supports `Span.new(start, len)` as an associated constructor",
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Span.new",
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "start".to_string(),
+                                ty: Type::Int,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "len".to_string(),
+                                ty: Type::Int,
+                            },
+                        ],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let len = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let start = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SpanNew {
+                            start: Box::new(start),
+                            len: Box::new(len),
+                        },
+                        ty: Type::Span,
+                    });
+                }
+
+                if name == "Arena" {
+                    if method != "new"
+                        || !receiver_type_args.is_empty()
+                        || !method_type_args.is_empty()
+                        || !args.is_empty()
+                    {
+                        return Err(err(
+                            span,
+                            "`Arena` only supports `Arena.new()` as an associated constructor",
+                        ));
+                    }
+                    if !self.in_with_init {
+                        return Err(err(
+                            span,
+                            "`Arena.new()` can only be used inside `with Arena.new() |arena| { ... }`",
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaNew,
+                        ty: Type::Arena,
+                    });
+                }
+
                 if name == "List" {
                     if method != "new" || !method_type_args.is_empty() || !args.is_empty() {
                         return Err(err(
@@ -3379,11 +4530,187 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "cannot infer element type for `List.new()`; use `List<T>.new()`",
                         ));
                     };
+                    if elem_ty == Type::Arena {
+                        return Err(err(span, "cannot store scoped `Arena` inside `List`"));
+                    }
                     let lid = self.mono.instantiate_list(elem_ty);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListNew { list_id: lid },
                         ty: Type::List(lid),
                     });
+                }
+
+                if name == "Map" {
+                    if method != "new" || !method_type_args.is_empty() || !args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`Map` only supports `Map<K, V>.new()` as an associated constructor",
+                        ));
+                    }
+                    let (key_ty, val_ty) = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 2 {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "'Map' expects 2 type arguments, found {}",
+                                    receiver_type_args.len()
+                                ),
+                            ));
+                        }
+                        let k = self
+                            .mono
+                            .resolve_type_ref(&receiver_type_args[0], self.type_env)?;
+                        let v = self
+                            .mono
+                            .resolve_type_ref(&receiver_type_args[1], self.type_env)?;
+                        (k, v)
+                    } else if let Some(Type::Map(mid)) = expected {
+                        let m = &self.mono.mono_maps[mid.0];
+                        (m.key_ty, m.val_ty)
+                    } else {
+                        return Err(err(
+                            span,
+                            "cannot infer key/value types for `Map.new()`; use `Map<K, V>.new()`",
+                        ));
+                    };
+                    let mid = self.mono.instantiate_map(key_ty, val_ty, span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapNew { map_id: mid },
+                        ty: Type::Map(mid),
+                    });
+                }
+
+                if name == "Pool" {
+                    if method != "new" || !method_type_args.is_empty() || !args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`Pool` only supports `Pool<T>.new()` as an associated constructor",
+                        ));
+                    }
+                    let elem_ty = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "'Pool' expects 1 type argument, found {}",
+                                    receiver_type_args.len()
+                                ),
+                            ));
+                        }
+                        self.mono
+                            .resolve_type_ref(&receiver_type_args[0], self.type_env)?
+                    } else if let Some(Type::Pool(pid)) = expected {
+                        self.mono.mono_pools[pid.0].elem_ty
+                    } else {
+                        return Err(err(
+                            span,
+                            "cannot infer element type for `Pool.new()`; use `Pool<T>.new()`",
+                        ));
+                    };
+                    if elem_ty == Type::Arena {
+                        return Err(err(span, "cannot store scoped `Arena` inside `Pool`"));
+                    }
+                    let pid = self.mono.instantiate_pool(elem_ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolNew { pool_id: pid },
+                        ty: Type::Pool(pid),
+                    });
+                }
+
+                if name == "Shared" {
+                    if method != "new" || !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`Shared` only supports `Shared<T>.new(val)` or `Shared.new(val)` as an associated constructor",
+                        ));
+                    }
+                    if args.len() != 1 {
+                        return Err(err(
+                            span,
+                            &format!("`Shared.new` expects 1 argument, found {}", args.len()),
+                        ));
+                    }
+                    if args[0].mode == ArgMode::Mut {
+                        return Err(err(
+                            args[0].span,
+                            "parameter 'val' of 'Shared.new' is `move`, not `mut`",
+                        ));
+                    }
+                    let explicit_or_expected_ty = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "'Shared' expects 1 type argument, found {}",
+                                    receiver_type_args.len()
+                                ),
+                            ));
+                        }
+                        Some(
+                            self.mono
+                                .resolve_type_ref(&receiver_type_args[0], self.type_env)?,
+                        )
+                    } else if let Some(Type::Shared(sid)) = expected {
+                        Some(self.mono.mono_shares[sid.0].elem_ty)
+                    } else {
+                        None
+                    };
+
+                    let typed_val = self.check_expr(&args[0].expr, explicit_or_expected_ty)?;
+                    if let Some(expected_ty) = explicit_or_expected_ty {
+                        if typed_val.ty != expected_ty {
+                            return Err(err(
+                                args[0].span,
+                                &format!(
+                                    "argument for 'val' of 'Shared.new': expected {}, found {}",
+                                    self.mono.format_type(expected_ty),
+                                    self.mono.format_type(typed_val.ty)
+                                ),
+                            ));
+                        }
+                    }
+                    let elem_ty = typed_val.ty;
+                    if elem_ty == Type::Arena {
+                        return Err(err(
+                            args[0].span,
+                            "cannot store scoped `Arena` inside `Shared`",
+                        ));
+                    }
+                    if elem_ty == Type::Void {
+                        return Err(err(args[0].span, "cannot store `Void` inside `Shared`"));
+                    }
+                    let place = extract_place(&args[0].expr);
+                    if args[0].mode == ArgMode::In && !elem_ty.is_copy() && place.is_some() {
+                        return Err(err(
+                            args[0].span,
+                            "parameter 'val' of 'Shared.new' is `move`; pass it as `move <place>`",
+                        ));
+                    }
+                    if let Some(p) = &place {
+                        if !elem_ty.is_copy() {
+                            self.record_place_access(
+                                p,
+                                true,
+                                args[0].span,
+                                format_place_or_expr(&args[0].expr),
+                            )?;
+                        }
+                    }
+                    let shared_id = self.mono.instantiate_shared(elem_ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SharedNew {
+                            shared_id,
+                            val: Box::new(typed_val),
+                        },
+                        ty: Type::Shared(shared_id),
+                    });
+                }
+
+                if name == "Weak" {
+                    return Err(err(
+                        span,
+                        "`Weak` cannot be constructed directly; call `.downgrade()` on a `Shared<T>`",
+                    ));
                 }
 
                 if self.mono.enum_defs.contains_key(name) {
@@ -3487,10 +4814,413 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::String,
                     });
                 }
+                "slice" => {
+                    let mut typed_args = self.check_call_args(
+                        "String.slice",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "span".to_string(),
+                            ty: Type::Span,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let span_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringSlice {
+                            s: Box::new(typed_receiver),
+                            span: Box::new(span_arg),
+                        },
+                        ty: Type::String,
+                    });
+                }
                 _ => {
                     return Err(err(
                         span,
                         &format!("type 'String' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Span` methods.
+        if target_ty == Type::Span && method_type_args.is_empty() {
+            match method {
+                "start" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Span.start` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SpanStart {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "len" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Span.len` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SpanLen {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Span.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Span,
+                    });
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'Span' has no method '{method}'")));
+                }
+            }
+        }
+
+        // Built-in `Arena` methods.
+        if target_ty == Type::Arena {
+            match method {
+                "alloc_str" => {
+                    if !method_type_args.is_empty() {
+                        return Err(err(span, "`Arena.alloc_str` does not take type arguments"));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Arena.alloc_str",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "s".to_string(),
+                            ty: Type::String,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let s_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaAllocStr {
+                            arena: Box::new(typed_receiver),
+                            s: Box::new(s_arg),
+                        },
+                        ty: Type::Span,
+                    });
+                }
+                "slice" => {
+                    if !method_type_args.is_empty() {
+                        return Err(err(span, "`Arena.slice` does not take type arguments"));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "Arena.slice",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "span".to_string(),
+                            ty: Type::Span,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let span_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaSlice {
+                            arena: Box::new(typed_receiver),
+                            span: Box::new(span_arg),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                "bytes_used" => {
+                    if !method_type_args.is_empty() || !args.is_empty() {
+                        return Err(err(span, "`Arena.bytes_used` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaBytesUsed {
+                            arena: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "alloc" => {
+                    if method_type_args.len() > 1 {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`Arena.alloc` expects at most 1 type argument, found {}",
+                                method_type_args.len()
+                            ),
+                        ));
+                    }
+                    if args.len() != 1 {
+                        return Err(err(
+                            span,
+                            &format!("`Arena.alloc` expects 1 argument, found {}", args.len()),
+                        ));
+                    }
+                    if args[0].mode != ArgMode::In {
+                        return Err(err(
+                            args[0].span,
+                            "`Arena.alloc` takes an `in` value (TrivialDrop types copy without `mut`/`move`)",
+                        ));
+                    }
+                    let hint = if method_type_args.len() == 1 {
+                        Some(
+                            self.mono
+                                .resolve_type_ref(&method_type_args[0], self.type_env)?,
+                        )
+                    } else {
+                        None
+                    };
+                    let typed_val = self.check_expr(&args[0].expr, hint)?;
+                    let elem_ty = hint.unwrap_or(typed_val.ty);
+                    if typed_val.ty != elem_ty {
+                        return Err(err(
+                            args[0].span,
+                            &format!(
+                                "`Arena.alloc` argument mismatch: expected {}, found {}",
+                                self.mono.format_type(elem_ty),
+                                self.mono.format_type(typed_val.ty)
+                            ),
+                        ));
+                    }
+                    if !self.mono.is_trivial_drop(elem_ty, args[0].span)? {
+                        return Err(err(
+                            args[0].span,
+                            &format!(
+                                "`Arena.alloc` requires a TrivialDrop type, found '{}' (types owning heap memory or custom `drop` are not allowed in Arena)",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    let ref_id = self.mono.instantiate_arena_ref(elem_ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaAlloc {
+                            arena: Box::new(typed_receiver),
+                            elem_ty,
+                            ref_id,
+                            val: Box::new(typed_val),
+                        },
+                        ty: Type::ArenaRef(ref_id),
+                    });
+                }
+                "get" => {
+                    if method_type_args.len() > 1 {
+                        return Err(err(span, "`Arena.get` takes at most 1 type argument"));
+                    }
+                    if args.len() != 1 {
+                        return Err(err(
+                            span,
+                            &format!("`Arena.get` expects 1 argument, found {}", args.len()),
+                        ));
+                    }
+                    if args[0].mode != ArgMode::In {
+                        return Err(err(args[0].span, "`Arena.get` expects an `in` ArenaRef argument"));
+                    }
+                    let typed_r = self.check_expr(&args[0].expr, None)?;
+                    let Type::ArenaRef(rid) = typed_r.ty else {
+                        return Err(err(
+                            args[0].span,
+                            &format!(
+                                "`Arena.get` expects `ArenaRef<T>`, found {}",
+                                self.mono.format_type(typed_r.ty)
+                            ),
+                        ));
+                    };
+                    let elem_ty = self.mono.mono_arena_refs[rid.0].elem_ty;
+                    if method_type_args.len() == 1 {
+                        let exp = self
+                            .mono
+                            .resolve_type_ref(&method_type_args[0], self.type_env)?;
+                        if exp != elem_ty {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "`Arena.get` type argument mismatch: expected {}, found {}",
+                                    self.mono.format_type(elem_ty),
+                                    self.mono.format_type(exp)
+                                ),
+                            ));
+                        }
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaGet {
+                            arena: Box::new(typed_receiver),
+                            elem_ty,
+                            r: Box::new(typed_r),
+                        },
+                        ty: elem_ty,
+                    });
+                }
+                "set" => {
+                    if method_type_args.len() > 1 {
+                        return Err(err(span, "`Arena.set` takes at most 1 type argument"));
+                    }
+                    if args.len() != 2 {
+                        return Err(err(
+                            span,
+                            &format!("`Arena.set` expects 2 arguments, found {}", args.len()),
+                        ));
+                    }
+                    if args[0].mode != ArgMode::In {
+                        return Err(err(args[0].span, "`Arena.set` expects an `in` ArenaRef argument"));
+                    }
+                    let typed_r = self.check_expr(&args[0].expr, None)?;
+                    let Type::ArenaRef(rid) = typed_r.ty else {
+                        return Err(err(
+                            args[0].span,
+                            &format!(
+                                "`Arena.set` expects `ArenaRef<T>`, found {}",
+                                self.mono.format_type(typed_r.ty)
+                            ),
+                        ));
+                    };
+                    let elem_ty = self.mono.mono_arena_refs[rid.0].elem_ty;
+                    if method_type_args.len() == 1 {
+                        let exp = self
+                            .mono
+                            .resolve_type_ref(&method_type_args[0], self.type_env)?;
+                        if exp != elem_ty {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "`Arena.set` type argument mismatch: expected {}, found {}",
+                                    self.mono.format_type(elem_ty),
+                                    self.mono.format_type(exp)
+                                ),
+                            ));
+                        }
+                    }
+                    if args[1].mode != ArgMode::In {
+                        return Err(err(args[1].span, "`Arena.set` value argument takes `in` mode"));
+                    }
+                    let typed_val = self.check_expr(&args[1].expr, Some(elem_ty))?;
+                    if typed_val.ty != elem_ty {
+                        return Err(err(
+                            args[1].span,
+                            &format!(
+                                "`Arena.set` value mismatch: expected {}, found {}",
+                                self.mono.format_type(elem_ty),
+                                self.mono.format_type(typed_val.ty)
+                            ),
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaSet {
+                            arena: Box::new(typed_receiver),
+                            elem_ty,
+                            r: Box::new(typed_r),
+                            val: Box::new(typed_val),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "with_mut" => {
+                    if method_type_args.len() > 1 {
+                        return Err(err(span, "`Arena.with_mut` takes at most 1 type argument"));
+                    }
+                    if args.len() != 2 {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`Arena.with_mut` expects 2 arguments, found {}",
+                                args.len()
+                            ),
+                        ));
+                    }
+                    if args[0].mode != ArgMode::In {
+                        return Err(err(
+                            args[0].span,
+                            "`Arena.with_mut` first argument expects `in` ArenaRef",
+                        ));
+                    }
+                    let peek_r = self.check_expr(&args[0].expr, None)?;
+                    let Type::ArenaRef(rid) = peek_r.ty else {
+                        return Err(err(
+                            args[0].span,
+                            &format!(
+                                "`Arena.with_mut` expects `ArenaRef<T>`, found {}",
+                                self.mono.format_type(peek_r.ty)
+                            ),
+                        ));
+                    };
+                    let elem_ty = self.mono.mono_arena_refs[rid.0].elem_ty;
+                    if method_type_args.len() == 1 {
+                        let exp = self
+                            .mono
+                            .resolve_type_ref(&method_type_args[0], self.type_env)?;
+                        if exp != elem_ty {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "`Arena.with_mut` type argument mismatch: expected {}, found {}",
+                                    self.mono.format_type(elem_ty),
+                                    self.mono.format_type(exp)
+                                ),
+                            ));
+                        }
+                    }
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::Mut,
+                            ty: elem_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        "Arena.with_mut",
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "r".to_string(),
+                                ty: Type::ArenaRef(rid),
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let r_expr = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ArenaWithMut {
+                            arena: Box::new(typed_receiver),
+                            elem_ty,
+                            r: Box::new(r_expr),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type 'Arena' has no method '{method}'"),
                     ));
                 }
             }
@@ -3773,6 +5503,988 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
+        // Built-in `Map<K, V>` methods.
+        if let Type::Map(mid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(
+                    span,
+                    &format!("`Map.{method}` does not take generic type arguments"),
+                ));
+            }
+            let key_ty = self.mono.mono_maps[mid.0].key_ty;
+            let val_ty = self.mono.mono_maps[mid.0].val_ty;
+            match method {
+                "len" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Map.len` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapLen {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Map.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "contains" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.contains"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "key".to_string(),
+                            ty: key_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapContains {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "insert" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`Map.insert` requires a mutable Map binding")
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Map.insert` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.insert"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::Move,
+                                name: "key".to_string(),
+                                ty: key_ty,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::Move,
+                                name: "val".to_string(),
+                                ty: val_ty,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapInsert {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                            val: Box::new(val),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "remove" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`Map.remove` requires a mutable Map binding")
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Map.remove` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.remove"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "key".to_string(),
+                            ty: key_ty,
+                        }],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let opt_eid = self.mono.instantiate_enum("Option", &[val_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapRemove {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "with" => {
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: false,
+                        place: extract_place(receiver),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::In,
+                            ty: val_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "key".to_string(),
+                                ty: key_ty,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapWith {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "with_mut" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(
+                            receiver.span,
+                            "`Map.with_mut` requires a mutable Map binding",
+                        )
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Map.with_mut` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::Mut,
+                            ty: val_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with_mut"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "key".to_string(),
+                                ty: key_ty,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapWithMut {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "upsert" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`Map.upsert` requires a mutable Map binding")
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Map.upsert` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::Mut,
+                            ty: val_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.upsert"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::Move,
+                                name: "key".to_string(),
+                                ty: key_ty,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::Move,
+                                name: "default_val".to_string(),
+                                ty: val_ty,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let default_val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapUpsert {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                            default_val: Box::new(default_val),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Pool<T>` methods.
+        if let Type::Pool(pid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(
+                    span,
+                    &format!("`Pool.{method}` does not take generic type arguments"),
+                ));
+            }
+            let elem_ty = self.mono.mono_pools[pid.0].elem_ty;
+            let handle_id = self.mono.mono_pools[pid.0].handle_id;
+            let handle_ty = Type::Handle(handle_id);
+            match method {
+                "len" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Pool.len` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolLen {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Pool.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "contains" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.contains"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "h".to_string(),
+                            ty: handle_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let h = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolContains {
+                            pool: Box::new(typed_receiver),
+                            handle: Box::new(h),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "get" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.get"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "h".to_string(),
+                            ty: handle_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let h = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolGet {
+                            pool: Box::new(typed_receiver),
+                            handle: Box::new(h),
+                        },
+                        ty: elem_ty,
+                    });
+                }
+                "insert" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(
+                            receiver.span,
+                            "`Pool.insert` requires a mutable Pool binding",
+                        )
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Pool.insert` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.insert"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::Move,
+                            name: "item".to_string(),
+                            ty: elem_ty,
+                        }],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolInsert {
+                            pool: Box::new(typed_receiver),
+                            val: Box::new(val),
+                            handle_id,
+                        },
+                        ty: handle_ty,
+                    });
+                }
+                "remove" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(
+                            receiver.span,
+                            "`Pool.remove` requires a mutable Pool binding",
+                        )
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Pool.remove` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.remove"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "h".to_string(),
+                            ty: handle_ty,
+                        }],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let h = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolRemove {
+                            pool: Box::new(typed_receiver),
+                            handle: Box::new(h),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "with" => {
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: false,
+                        place: extract_place(receiver),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::In,
+                            ty: elem_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "h".to_string(),
+                                ty: handle_ty,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let h = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolWith {
+                            pool: Box::new(typed_receiver),
+                            handle: Box::new(h),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "with_mut" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(
+                            receiver.span,
+                            "`Pool.with_mut` requires a mutable Pool binding",
+                        )
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Pool.with_mut` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::Mut,
+                            ty: elem_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with_mut"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "h".to_string(),
+                                ty: handle_ty,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let h = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolWithMut {
+                            pool: Box::new(typed_receiver),
+                            handle: Box::new(h),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "with_pair_mut" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(
+                            receiver.span,
+                            "`Pool.with_pair_mut` requires a mutable Pool binding",
+                        )
+                    })?;
+                    let (_, _, root_mutable, _) =
+                        self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `Pool.with_pair_mut` on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![
+                            CallbackParamSig {
+                                mode: ParamMode::Mut,
+                                ty: elem_ty,
+                            },
+                            CallbackParamSig {
+                                mode: ParamMode::Mut,
+                                ty: elem_ty,
+                            },
+                        ],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with_pair_mut"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "h1".to_string(),
+                                ty: handle_ty,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "h2".to_string(),
+                                ty: handle_ty,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let h2 = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let h1 = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolWithPairMut {
+                            pool: Box::new(typed_receiver),
+                            h1: Box::new(h1),
+                            h2: Box::new(h2),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Shared<T>` methods (immutable atomic reference counting).
+        if let Type::Shared(sid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(
+                    span,
+                    &format!("`Shared.{method}` does not take generic type arguments"),
+                ));
+            }
+            let elem_ty = self.mono.mono_shares[sid.0].elem_ty;
+            let weak_id = self.mono.mono_shares[sid.0].weak_id;
+            match method {
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Shared.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "downgrade" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Shared.downgrade` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SharedDowngrade {
+                            expr: Box::new(typed_receiver),
+                            weak_id,
+                        },
+                        ty: Type::Weak(weak_id),
+                    });
+                }
+                "strong_count" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Shared.strong_count` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SharedStrongCount {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "weak_count" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Shared.weak_count` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SharedWeakCount {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "get" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Shared.get` expects 0 arguments"));
+                    }
+                    if !elem_ty.is_copy() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "cannot copy non-Copy '{}' out of `Shared`; use `.with(|v| ...)` instead",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SharedGet {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: elem_ty,
+                    });
+                }
+                "with" => {
+                    let self_place = extract_place(receiver).map(|place| PlaceArg {
+                        group: 0,
+                        is_mut: false,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    });
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::In,
+                            ty: elem_ty,
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with"),
+                        &[FuncParamSig::Callback {
+                            name: "cb".to_string(),
+                            sig: cb_sig,
+                        }],
+                        args,
+                        self_place,
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::SharedWith {
+                            shared: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
+        // Built-in `Weak<T>` methods.
+        if let Type::Weak(wid) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(
+                    span,
+                    &format!("`Weak.{method}` does not take generic type arguments"),
+                ));
+            }
+            let shared_id = self.mono.mono_weaks[wid.0].shared_id;
+            let shared_ty = Type::Shared(shared_id);
+            match method {
+                "clone" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Weak.clone` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Clone {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: target_ty,
+                    });
+                }
+                "upgrade" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Weak.upgrade` expects 0 arguments"));
+                    }
+                    let opt_eid = self.mono.instantiate_enum("Option", &[shared_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::WeakUpgrade {
+                            weak: Box::new(typed_receiver),
+                            shared_id,
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "strong_count" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Weak.strong_count` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::WeakStrongCount {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "weak_count" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Weak.weak_count` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::WeakWeakCount {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{target_name}' has no method '{method}'"),
+                    ));
+                }
+            }
+        }
+
         let mut resolved_m_args = Vec::with_capacity(method_type_args.len());
         for ta in method_type_args {
             resolved_m_args.push(self.mono.resolve_type_ref(ta, self.type_env)?);
@@ -3786,6 +6498,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         if found.is_none() && method == "clone" && method_type_args.is_empty() && args.is_empty() {
             if target_ty == Type::Void {
                 return Err(err(span, "cannot clone Void"));
+            }
+            if target_ty == Type::Arena {
+                return Err(err(span, "cannot clone scoped `Arena`"));
             }
             return Ok(TypedExpr {
                 kind: TypedExprKind::Clone {
@@ -4457,15 +7172,21 @@ fn places_overlap(a: &PlacePath, b: &PlacePath) -> bool {
     true
 }
 
-fn reject_callback_type_ref(ty_ref: &TypeRef) -> Result<(), String> {
+fn reject_non_field_type_ref(ty_ref: &TypeRef) -> Result<(), String> {
     match &ty_ref.kind {
         TypeRefKind::Callback { .. } => Err(err(
             ty_ref.span,
             "callback types (`|...|`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
         )),
-        TypeRefKind::Named { args, .. } => {
+        TypeRefKind::Named { name, args } => {
+            if name == "Arena" {
+                return Err(err(
+                    ty_ref.span,
+                    "scoped `Arena` cannot be stored in structs, enums, or containers",
+                ));
+            }
             for a in args {
-                reject_callback_type_ref(a)?;
+                reject_non_field_type_ref(a)?;
             }
             Ok(())
         }
@@ -4765,5 +7486,51 @@ mod tests {
             }
         "#;
         assert!(check_src(ok_disjoint_fields).is_ok());
+    }
+
+    #[test]
+    fn tarjan_scc_warns_only_on_strong_shared_cycles() {
+        let cyclic_src = r#"
+            struct NodeA {
+                val: Int,
+                b: Option<Shared<NodeB>>,
+            }
+            struct NodeB {
+                a: Shared<NodeA>,
+            }
+            fun main() {
+                let a = Shared.new(NodeA { val: 1, b: None });
+                let b = Shared.new(NodeB { a: a.clone() });
+                println(b.strong_count());
+            }
+        "#;
+        let typed_cyclic = check_src(cyclic_src).expect("valid types despite cycle warning");
+        assert_eq!(typed_cyclic.warnings.len(), 1);
+        assert!(typed_cyclic.warnings[0].contains("potential strong reference cycle"));
+        assert!(typed_cyclic.warnings[0].contains("NodeA"));
+        assert!(typed_cyclic.warnings[0].contains("Shared<NodeB>"));
+
+        let acyclic_weak_src = r#"
+            struct Parent {
+                name: String,
+            }
+            struct Child {
+                id: Int,
+                parent: Weak<Parent>,
+                sibling: Option<Weak<Child>>,
+            }
+            fun main() {
+                let p = Shared.new(Parent { name: "root".clone() });
+                let pw = p.downgrade();
+                let c = Shared.new(Child { id: 7, parent: move pw, sibling: None });
+                println(c.strong_count());
+            }
+        "#;
+        let typed_acyclic = check_src(acyclic_weak_src).expect("weak breaks cycle cleanly");
+        assert!(
+            typed_acyclic.warnings.is_empty(),
+            "unexpected cycle warnings: {:?}",
+            typed_acyclic.warnings
+        );
     }
 }
