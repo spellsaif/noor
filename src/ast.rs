@@ -6,7 +6,30 @@ pub struct Span {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    pub structs: Vec<StructDef>,
+    pub impls: Vec<ImplBlock>,
     pub functions: Vec<Function>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<FieldDef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldDef {
+    pub name: String,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplBlock {
+    pub target: String,
+    pub methods: Vec<Function>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +48,8 @@ pub struct TypeRef {
 pub struct Param {
     pub mode: ParamMode,
     pub name: String,
-    pub ty: TypeRef,
+    pub is_self: bool,
+    pub ty: Option<TypeRef>,
     pub span: Span,
 }
 
@@ -53,7 +77,7 @@ pub enum Stmt {
         span: Span,
     },
     Assign {
-        name: String,
+        target: Expr,
         op: AssignOp,
         value: Expr,
         span: Span,
@@ -103,6 +127,13 @@ pub struct CallArg {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct StructFieldInit {
+    pub name: String,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -114,6 +145,14 @@ pub enum ExprKind {
     Float(f64),
     Bool(bool),
     Var(String),
+    FieldAccess {
+        base: Box<Expr>,
+        field: String,
+    },
+    StructLit {
+        name: String,
+        fields: Vec<StructFieldInit>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -125,6 +164,11 @@ pub enum ExprKind {
     },
     Call {
         callee: String,
+        args: Vec<CallArg>,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
         args: Vec<CallArg>,
     },
 }
