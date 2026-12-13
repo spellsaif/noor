@@ -1,0 +1,360 @@
+// HTTP/1.1 server standard library built on `std/net`.
+
+import "std/net";
+
+struct Header {
+    name: String,
+    value: String,
+}
+
+struct Request {
+    method: String,
+    target: String,
+    path: String,
+    query: String,
+    version: String,
+    headers: List<Header>,
+    body: String,
+}
+
+struct Response {
+    status: Int,
+    content_type: String,
+    headers: List<Header>,
+    body: String,
+}
+
+struct Server {
+    listener: net.TcpListener,
+}
+
+fun ascii_lower_byte(b: Int) Int {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    return b;
+}
+
+fun eq_ignore_ascii_case(in a: String, in b: String) Bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    mut i = 0;
+    let n = a.len();
+    while i < n {
+        if ascii_lower_byte(a.byte_at(i)) != ascii_lower_byte(b.byte_at(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fun trim_ascii(in s: String) String {
+    let n = s.len();
+    mut start = 0;
+    while start < n {
+        let b = s.byte_at(start);
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            start += 1;
+        } else {
+            break;
+        }
+    }
+    mut end = n;
+    while end > start {
+        let b = s.byte_at(end - 1);
+        if b == 32 || b == 9 || b == 13 || b == 10 {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    return s.slice(Span.new(start, end - start));
+}
+
+fun find_byte(in s: String, needle: Int, start: Int) Int {
+    let n = s.len();
+    mut i = start;
+    while i < n {
+        if s.byte_at(i) == needle {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fun find_crlfcrlf(in s: String) Int {
+    let n = s.len();
+    mut i = 0;
+    while i + 3 < n {
+        if s.byte_at(i) == 13 && s.byte_at(i + 1) == 10 && s.byte_at(i + 2) == 13 && s.byte_at(i + 3) == 10 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fun parse_nonneg_int(in s: String) Option<Int> {
+    let trimmed = trim_ascii(s);
+    if trimmed.len() == 0 {
+        return None;
+    }
+    mut acc = 0;
+    mut i = 0;
+    let n = trimmed.len();
+    while i < n {
+        let b = trimmed.byte_at(i);
+        if b < 48 || b > 57 {
+            return None;
+        }
+        acc = acc * 10 + (b - 48);
+        i += 1;
+    }
+    return Some(acc);
+}
+
+fun reason_phrase(status: Int) String {
+    match status {
+        case 200 { return "OK"; }
+        case 201 { return "Created"; }
+        case 204 { return "No Content"; }
+        case 301 { return "Moved Permanently"; }
+        case 302 { return "Found"; }
+        case 400 { return "Bad Request"; }
+        case 401 { return "Unauthorized"; }
+        case 403 { return "Forbidden"; }
+        case 404 { return "Not Found"; }
+        case 405 { return "Method Not Allowed"; }
+        case 500 { return "Internal Server Error"; }
+        case _ { return "OK"; }
+    }
+}
+
+impl Request {
+    fun header(in self, in name: String) Option<String> {
+        mut i = 0;
+        let n = self.headers.len();
+        while i < n {
+            if eq_ignore_ascii_case(self.headers[i].name, name) {
+                return Some(self.headers[i].value.clone());
+            }
+            i += 1;
+        }
+        return None;
+    }
+}
+
+impl Response {
+    fun new(status: Int, in content_type: String, in body: String) Response {
+        return Response {
+            status: status,
+            content_type: content_type.clone(),
+            headers: List<Header>.new(),
+            body: body.clone(),
+        };
+    }
+
+    fun text(status: Int, in body: String) Response {
+        return Response.new(status, "text/plain; charset=utf-8", body);
+    }
+
+    fun html(status: Int, in body: String) Response {
+        return Response.new(status, "text/html; charset=utf-8", body);
+    }
+
+    fun json(status: Int, in body: String) Response {
+        return Response.new(status, "application/json; charset=utf-8", body);
+    }
+
+    fun with_header(move self, in name: String, in value: String) Response {
+        mut out = self;
+        out.headers.push(Header {
+            name: name.clone(),
+            value: value.clone(),
+        });
+        return out;
+    }
+}
+
+fun parse_request_headers(in head: String, in body: String) Result<Request, String> {
+    mut line_end = find_byte(head, 10, 0);
+    if line_end < 0 {
+        line_end = head.len();
+    }
+    let req_line = trim_ascii(head.slice(Span.new(0, line_end)));
+    let sp1 = find_byte(req_line, 32, 0);
+    if sp1 <= 0 {
+        return Err("malformed HTTP request line");
+    }
+    let method = req_line.slice(Span.new(0, sp1));
+    let sp2 = find_byte(req_line, 32, sp1 + 1);
+    mut target = "";
+    mut version = "HTTP/1.1";
+    if sp2 < 0 {
+        target = trim_ascii(req_line.slice(Span.new(sp1 + 1, req_line.len() - (sp1 + 1))));
+    } else {
+        target = req_line.slice(Span.new(sp1 + 1, sp2 - (sp1 + 1)));
+        version = trim_ascii(req_line.slice(Span.new(sp2 + 1, req_line.len() - (sp2 + 1))));
+    }
+
+    let qmark = find_byte(target, 63, 0);
+    mut path = target.clone();
+    mut query = "";
+    if qmark >= 0 {
+        path = target.slice(Span.new(0, qmark));
+        query = target.slice(Span.new(qmark + 1, target.len() - (qmark + 1)));
+    }
+
+    mut headers = List<Header>.new();
+    mut pos = line_end + 1;
+    let n = head.len();
+    while pos < n {
+        mut next = find_byte(head, 10, pos);
+        if next < 0 {
+            next = n;
+        }
+        let raw_line = trim_ascii(head.slice(Span.new(pos, next - pos)));
+        if raw_line.len() > 0 {
+            let colon = find_byte(raw_line, 58, 0);
+            if colon > 0 {
+                let hname = trim_ascii(raw_line.slice(Span.new(0, colon)));
+                let hval = trim_ascii(raw_line.slice(Span.new(colon + 1, raw_line.len() - (colon + 1))));
+                headers.push(Header { name: hname, value: hval });
+            }
+        }
+        pos = next + 1;
+    }
+
+    return Ok(Request {
+        method: method,
+        target: target,
+        path: path,
+        query: query,
+        version: version,
+        headers: headers,
+        body: body.clone(),
+    });
+}
+
+fun read_http_request(in stream: net.TcpStream) Result<Request, String> {
+    mut raw = "";
+    mut hdr_end = -1;
+    while hdr_end < 0 {
+        let chunk = stream.read_bytes(4096)?;
+        if chunk.len() == 0 {
+            return Err("connection closed before headers completed");
+        }
+        raw = raw + chunk;
+        hdr_end = find_crlfcrlf(raw);
+        if raw.len() > 1048576 {
+            return Err("HTTP headers exceeded 1 MiB limit");
+        }
+    }
+
+    let head = raw.slice(Span.new(0, hdr_end));
+    mut body = raw.slice(Span.new(hdr_end + 4, raw.len() - (hdr_end + 4)));
+    mut req = parse_request_headers(head, "")?;
+
+    mut content_len = 0;
+    match req.header("Content-Length") {
+        case Some(v) {
+            match parse_nonneg_int(v) {
+                case Some(n) { content_len = n; }
+                case None { return Err("invalid Content-Length header"); }
+            }
+        }
+        case None {}
+    }
+
+    while body.len() < content_len {
+        let chunk = stream.read_bytes(4096)?;
+        if chunk.len() == 0 {
+            return Err("unexpected EOF while reading HTTP request body");
+        }
+        body = body + chunk;
+    }
+    if body.len() > content_len {
+        body = body.slice(Span.new(0, content_len));
+    }
+    req.body = body;
+    return Ok(req);
+}
+
+fun format_http_response(in resp: Response) String {
+    mut out = "HTTP/1.1 " + resp.status.to_string() + " " + reason_phrase(resp.status) + "\r\n";
+    out = out + "Content-Type: " + resp.content_type + "\r\n";
+    out = out + "Content-Length: " + resp.body.len().to_string() + "\r\n";
+    out = out + "Connection: close\r\n";
+    mut i = 0;
+    let n = resp.headers.len();
+    while i < n {
+        out = out + resp.headers[i].name + ": " + resp.headers[i].value + "\r\n";
+        i += 1;
+    }
+    out = out + "\r\n";
+    out = out + resp.body;
+    return out;
+}
+
+impl Server {
+    fun bind(in host: String, port: Int) Result<Server, String> {
+        let listener = net.TcpListener.bind(host, port)?;
+        return Ok(Server { listener: listener });
+    }
+
+    fun local_port(in self) Result<Int, String> {
+        return self.listener.local_port();
+    }
+
+    fun accept_once(in self, handler: fun(in Request) Response) Result<Int, String> {
+        mut stream = self.listener.accept()?;
+        match read_http_request(stream) {
+            case Ok(req) {
+                let resp = handler(req);
+                let wire = format_http_response(resp);
+                let wr = stream.write_all(wire);
+                stream.close();
+                return wr;
+            }
+            case Err(msg) {
+                let err_resp = Response.text(400, "Bad Request: " + msg);
+                let _wr = stream.write_all(format_http_response(err_resp));
+                stream.close();
+                return Err(msg);
+            }
+        }
+    }
+
+    fun serve(in self, handler: fun(in Request) Response) Result<Int, String> {
+        while true {
+            mut stream = self.listener.accept()?;
+            match read_http_request(stream) {
+                case Ok(req) {
+                    let resp = handler(req);
+                    let wire = format_http_response(resp);
+                    let _ = stream.write_all(wire);
+                }
+                case Err(msg) {
+                    let err_resp = Response.text(400, "Bad Request: " + msg);
+                    let _wr = stream.write_all(format_http_response(err_resp));
+                }
+            }
+            stream.close();
+        }
+        return Ok(0);
+    }
+
+    fun close(mut self) {
+        self.listener.close();
+    }
+}
+
+fun listen(in host: String, port: Int, handler: fun(in Request) Response) Result<Int, String> {
+    mut srv = Server.bind(host, port)?;
+    let res = srv.serve(handler);
+    srv.close();
+    return res;
+}

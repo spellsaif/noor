@@ -1,0 +1,248 @@
+// POSIX TCP networking primitives for Linux over Noor C FFI.
+// All unsafe pointer/libc calls are encapsulated inside this module.
+
+extern fun malloc(size: CUsize) Ptr;
+extern fun free(ptr: Ptr) Void;
+extern fun socket(domain: CInt, sock_type: CInt, protocol: CInt) CInt;
+extern fun setsockopt(fd: CInt, level: CInt, optname: CInt, optval: Ptr, optlen: CInt) CInt;
+extern fun bind(fd: CInt, addr: Ptr, addrlen: CInt) CInt;
+extern fun listen(fd: CInt, backlog: CInt) CInt;
+extern fun accept(fd: CInt, addr: Ptr, addrlen: Ptr) CInt;
+extern fun connect(fd: CInt, addr: Ptr, addrlen: CInt) CInt;
+extern fun getsockname(fd: CInt, addr: Ptr, addrlen: Ptr) CInt;
+extern fun recv(fd: CInt, buf: Ptr, len: CUsize, flags: CInt) Int;
+extern fun send(fd: CInt, buf: Ptr, len: CUsize, flags: CInt) Int;
+extern fun close(fd: CInt) CInt;
+extern fun inet_pton(af: CInt, src: CStr, dst: Ptr) CInt;
+
+struct TcpStream {
+    fd: Int,
+}
+
+struct TcpListener {
+    fd: Int,
+}
+
+fun make_ipv4_sockaddr(in host: String, port: Int) Result<Ptr, String> {
+    if port < 0 || port > 65535 {
+        return Err("port out of range (expected 0..=65535)");
+    }
+
+    let addr = Ptr.null();
+    mut pton_rc = 0;
+    unsafe {
+        let buf = malloc(16);
+        if buf.is_null() {
+            return Err("out of memory allocating sockaddr_in");
+        }
+        mut i = 0;
+        while i < 16 {
+            buf.offset(i).write_byte(0);
+            i += 1;
+        }
+        // Linux struct sockaddr_in: sin_family = AF_INET (2, LE uint16)
+        buf.offset(0).write_byte(2);
+        buf.offset(1).write_byte(0);
+        // sin_port = network byte order (big-endian uint16)
+        buf.offset(2).write_byte((port / 256) % 256);
+        buf.offset(3).write_byte(port % 256);
+
+        host.with_cstr(fun(c_host) {
+            unsafe {
+                pton_rc = inet_pton(2, c_host, buf.offset(4));
+            }
+        });
+
+        if pton_rc != 1 {
+            free(buf);
+            return Err("invalid IPv4 host address: " + host.clone());
+        }
+        return Ok(buf);
+    }
+}
+
+impl TcpStream {
+    fun connect(in host: String, port: Int) Result<TcpStream, String> {
+        let addr = make_ipv4_sockaddr(host, port)?;
+        mut fd = -1;
+        mut rc = -1;
+        unsafe {
+            // AF_INET = 2, SOCK_STREAM = 1
+            fd = socket(2, 1, 0);
+            if fd < 0 {
+                free(addr);
+                return Err("socket() failed");
+            }
+            rc = connect(fd, addr, 16);
+            free(addr);
+            if rc < 0 {
+                close(fd);
+                return Err("connect() failed");
+            }
+        }
+        return Ok(TcpStream { fd: fd });
+    }
+
+    fun read_bytes(in self, max_bytes: Int) Result<String, String> {
+        if self.fd < 0 {
+            return Err("TcpStream is closed");
+        }
+        mut cap = 1;
+        if max_bytes > 0 {
+            cap = max_bytes;
+        }
+        unsafe {
+            let buf = malloc(cap);
+            if buf.is_null() {
+                return Err("out of memory allocating recv buffer");
+            }
+            let n = recv(self.fd, buf, cap, 0);
+            if n < 0 {
+                free(buf);
+                return Err("recv() failed");
+            }
+            let out = buf.to_string_len(n);
+            free(buf);
+            return Ok(out);
+        }
+    }
+
+    fun write_all(in self, in data: String) Result<Int, String> {
+        if self.fd < 0 {
+            return Err("TcpStream is closed");
+        }
+        let total = data.len();
+        if total == 0 {
+            return Ok(0);
+        }
+        let fd = self.fd;
+        mut sent = 0;
+        mut failed = false;
+        data.with_cstr(fun(ptr) {
+            while sent < total && !failed {
+                mut n = 0;
+                unsafe {
+                    // MSG_NOSIGNAL = 16384 prevents SIGPIPE on Linux
+                    n = send(fd, ptr.offset(sent), total - sent, 16384);
+                }
+                if n <= 0 {
+                    failed = true;
+                } else {
+                    sent += n;
+                }
+            }
+        });
+        if failed {
+            return Err("send() failed");
+        }
+        return Ok(sent);
+    }
+
+    fun close(mut self) {
+        if self.fd >= 0 {
+            let fd = self.fd;
+            self.fd = -1;
+            unsafe {
+                close(fd);
+            }
+        }
+    }
+}
+
+impl TcpListener {
+    fun bind(in host: String, port: Int) Result<TcpListener, String> {
+        let addr = make_ipv4_sockaddr(host, port)?;
+        unsafe {
+            // AF_INET = 2, SOCK_STREAM = 1
+            let fd = socket(2, 1, 0);
+            if fd < 0 {
+                free(addr);
+                return Err("socket() failed");
+            }
+
+            let opt = malloc(4);
+            if !opt.is_null() {
+                opt.offset(0).write_byte(1);
+                opt.offset(1).write_byte(0);
+                opt.offset(2).write_byte(0);
+                opt.offset(3).write_byte(0);
+                // SOL_SOCKET = 1, SO_REUSEADDR = 2 on Linux
+                setsockopt(fd, 1, 2, opt, 4);
+                free(opt);
+            }
+
+            let brc = bind(fd, addr, 16);
+            free(addr);
+            if brc < 0 {
+                close(fd);
+                return Err("bind() failed");
+            }
+
+            let lrc = listen(fd, 128);
+            if lrc < 0 {
+                close(fd);
+                return Err("listen() failed");
+            }
+
+            return Ok(TcpListener { fd: fd });
+        }
+    }
+
+    fun local_port(in self) Result<Int, String> {
+        if self.fd < 0 {
+            return Err("TcpListener is closed");
+        }
+        unsafe {
+            let addr = malloc(16);
+            let len_ptr = malloc(8);
+            if addr.is_null() || len_ptr.is_null() {
+                if !addr.is_null() { free(addr); }
+                if !len_ptr.is_null() { free(len_ptr); }
+                return Err("out of memory in local_port");
+            }
+            mut i = 0;
+            while i < 16 {
+                addr.offset(i).write_byte(0);
+                i += 1;
+            }
+            // socklen_t = 16 (little-endian uint32)
+            len_ptr.write_int(16);
+
+            let rc = getsockname(self.fd, addr, len_ptr);
+            if rc < 0 {
+                free(addr);
+                free(len_ptr);
+                return Err("getsockname() failed");
+            }
+            let hi = addr.offset(2).read_byte();
+            let lo = addr.offset(3).read_byte();
+            free(addr);
+            free(len_ptr);
+            return Ok(hi * 256 + lo);
+        }
+    }
+
+    fun accept(in self) Result<TcpStream, String> {
+        if self.fd < 0 {
+            return Err("TcpListener is closed");
+        }
+        mut cfd = -1;
+        unsafe {
+            cfd = accept(self.fd, Ptr.null(), Ptr.null());
+        }
+        if cfd < 0 {
+            return Err("accept() failed");
+        }
+        return Ok(TcpStream { fd: cfd });
+    }
+
+    fun close(mut self) {
+        if self.fd >= 0 {
+            let fd = self.fd;
+            self.fd = -1;
+            unsafe {
+                close(fd);
+            }
+        }
+    }
+}
