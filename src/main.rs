@@ -1,4 +1,5 @@
 mod codegen;
+mod lexer;
 
 use std::env;
 use std::fs;
@@ -19,8 +20,22 @@ fn main() -> ExitCode {
 fn run() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
 
+    if args.len() == 3 && args[1] == "--tokens" {
+        let input_path = &args[2];
+        let source = fs::read_to_string(input_path)
+            .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
+
+        let tokens = lexer::tokenize(&source)?;
+
+        for token in &tokens {
+            println!("{:>3}:{:<3} {:?}", token.line, token.col, token.kind);
+        }
+
+        return Ok(());
+    }
+
     if args.len() != 2 {
-        return Err(format!("Usage: {} <file.noor>", args[0]));
+        return Err(format!("Usage: {} [--tokens] <file.noor>", args[0]));
     }
 
     let input_path = &args[1];
