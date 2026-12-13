@@ -1,0 +1,28 @@
+struct Tok {
+    kind: Int,
+    span: Span,
+}
+
+fun main() {
+    let seed = "token-payload-benchmark-over-twenty-three-bytes-alpha-beta-gamma-delta";
+    let mut checksum = 0;
+    let mut iter = 0;
+    while iter < 4000 {
+        with Arena.new() |scratch| {
+            let mut toks = List<ArenaRef<Tok>>.new();
+            let mut j = 0;
+            while j < 200 {
+                let sp = scratch.alloc_str(seed);
+                let r = scratch.alloc(Tok { kind: j % 7, span: sp });
+                toks.push(r);
+                j += 1;
+            }
+            for r in toks {
+                let t = scratch.get(r);
+                checksum = (checksum + t.kind + t.span.len + (t.span.start % 17)) % 1000000007;
+            }
+        }
+        iter += 1;
+    }
+    println(checksum);
+}

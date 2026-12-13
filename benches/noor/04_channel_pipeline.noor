@@ -1,0 +1,33 @@
+fun main() {
+    let ch = Channel<Int>.bounded(64);
+    let tx1 = ch.sender();
+    let tx2 = tx1.clone();
+    let rx = ch.receiver();
+
+    let p1 = spawn_thread(|| {
+        let mut i = 1;
+        while i <= 200000 {
+            tx1.send(i);
+            i += 1;
+        }
+    });
+    let p2 = spawn_thread(|| {
+        let mut i = 1;
+        while i <= 200000 {
+            tx2.send(i);
+            i += 1;
+        }
+    });
+
+    let mut total = 0;
+    let mut running = true;
+    while running {
+        match rx.recv() {
+            Some(v) => { total += v; },
+            None => { running = false; },
+        }
+    }
+    p1.join();
+    p2.join();
+    println(total);
+}

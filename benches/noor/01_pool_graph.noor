@@ -1,0 +1,55 @@
+struct Node {
+    val: Int,
+    weight: Int,
+    next: Option<Handle<Node>>,
+}
+
+fun main() {
+    let mut pool = Pool<Node>.new();
+    let mut handles = List<Handle<Node>>.new();
+    let mut prev: Option<Handle<Node>> = None;
+
+    let mut i = 0;
+    while i < 400000 {
+        let h = pool.insert(Node {
+            val: (i * 13 + 7) % 1000003,
+            weight: (i % 97) + 1,
+            next: prev,
+        });
+        prev = Some(h);
+        handles.push(h);
+        i += 1;
+    }
+
+    let mut r = 0;
+    while r < 400000 {
+        match pool.remove(handles[r]) {
+            Some(_) => {},
+            None => {},
+        }
+        r += 5;
+    }
+
+    let mut j = 0;
+    while j < 40000 {
+        pool.insert(Node {
+            val: (j * 29 + 3) % 1000003,
+            weight: (j % 53) + 1,
+            next: None,
+        });
+        j += 1;
+    }
+
+    let mut checksum = 0;
+    let mut pass = 0;
+    while pass < 300 {
+        for mut n in pool {
+            let v = (n.val + n.weight) % 1000003;
+            n.val = v;
+            checksum = (checksum + v) % 1000000007;
+        }
+        pass += 1;
+    }
+    println(pool.len());
+    println(checksum);
+}
