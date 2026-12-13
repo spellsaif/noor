@@ -6,6 +6,7 @@ pub enum TokenKind {
 
     Fun,
     Struct,
+    Enum,
     Impl,
     Let,
     Mut,
@@ -15,6 +16,7 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Match,
     Break,
     Continue,
     True,
@@ -33,6 +35,7 @@ pub enum TokenKind {
 
     Equal,
     EqualEqual,
+    FatArrow,
     Bang,
     BangEqual,
     Less,
@@ -180,6 +183,8 @@ impl Lexer {
                 '=' => {
                     if self.match_char('=') {
                         TokenKind::EqualEqual
+                    } else if self.match_char('>') {
+                        TokenKind::FatArrow
                     } else {
                         TokenKind::Equal
                     }
@@ -300,6 +305,7 @@ impl Lexer {
         match text.as_str() {
             "fun" => TokenKind::Fun,
             "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
             "impl" => TokenKind::Impl,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,
@@ -309,6 +315,7 @@ impl Lexer {
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "while" => TokenKind::While,
+            "match" => TokenKind::Match,
             "break" => TokenKind::Break,
             "continue" => TokenKind::Continue,
             "true" => TokenKind::True,
