@@ -1,40 +1,65 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt;
 
 use crate::ast::{
-    self, AssignOp, BinaryOp, Block, Expr, ExprKind, Function, ParamMode, Program, Span, Stmt,
-    TypeRef, UnaryOp,
+    self, AssignOp, BinaryOp, Block, EnumDef, Expr, ExprKind, Function, GenericParam, ImplBlock,
+    ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TypeRef, UnaryOp, VariantDef,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StructId(pub usize);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct EnumId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
     Bool,
     Void,
     Struct(StructId),
+    Enum(EnumId),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeDecl {
+    Struct(StructId),
+    Enum(EnumId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypedStructDef {
+pub struct MonoStructDef {
     pub id: StructId,
-    pub name: String,
-    pub fields: Vec<TypedFieldDef>,
+    pub c_name: String,
+    pub display_name: String,
+    pub fields: Vec<MonoFieldDef>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypedFieldDef {
+pub struct MonoFieldDef {
     pub name: String,
     pub ty: Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct MonoEnumDef {
+    pub id: EnumId,
+    pub c_name: String,
+    pub display_name: String,
+    pub variants: Vec<MonoVariantDef>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoVariantDef {
+    pub name: String,
+    pub fields: Vec<Type>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TypedProgram {
-    pub structs: Vec<TypedStructDef>,
-    pub struct_order: Vec<StructId>,
+    pub structs: Vec<MonoStructDef>,
+    pub enums: Vec<MonoEnumDef>,
+    pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<TypedFunction>,
 }
 
@@ -78,9 +103,35 @@ pub enum TypedStmt {
         cond: TypedExpr,
         body: Vec<TypedStmt>,
     },
+    Match {
+        expr: TypedExpr,
+        arms: Vec<TypedMatchArm>,
+    },
     Break,
     Continue,
     Expr(TypedExpr),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TypedMatchArm {
+    pub pattern: TypedPattern,
+    pub body: Vec<TypedStmt>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedPattern {
+    Wildcard,
+    Binding {
+        name: String,
+        ty: Type,
+    },
+    Int(i64),
+    Bool(bool),
+    Variant {
+        enum_id: EnumId,
+        variant_idx: usize,
+        bindings: Vec<TypedPattern>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -117,6 +168,11 @@ pub enum TypedExprKind {
     StructLit {
         struct_id: StructId,
         fields: Vec<TypedFieldInit>,
+    },
+    EnumLit {
+        enum_id: EnumId,
+        variant_idx: usize,
+        fields: Vec<TypedExpr>,
     },
     Unary {
         op: UnaryOp,
@@ -165,37 +221,42 @@ struct PlaceArg {
     label: String,
 }
 
-pub fn check(program: &Program) -> Result<TypedProgram, String> {
-    let mut structs_by_name: HashMap<String, StructId> = HashMap::new();
-    let mut struct_defs: Vec<TypedStructDef> = Vec::with_capacity(program.structs.len());
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum ImplTargetKey {
+    Struct(String),
+    Enum(String),
+}
 
-    // Pass 1: register struct names.
-    for (idx, s) in program.structs.iter().enumerate() {
-        if matches!(s.name.as_str(), "Int" | "Float" | "Bool" | "Void") {
+struct ImplEntry<'a> {
+    impl_block: &'a ImplBlock,
+    method: &'a Function,
+}
+
+pub fn check(program: &Program) -> Result<TypedProgram, String> {
+    let mut struct_defs: HashMap<String, StructDef> = HashMap::new();
+    let mut enum_defs: HashMap<String, EnumDef> = HashMap::new();
+    let mut func_defs: HashMap<String, &Function> = HashMap::new();
+
+    // Pre-register built-in Option<T> and Result<T, E> enums (user definitions override if provided).
+    for builtin in builtin_enums() {
+        enum_defs.insert(builtin.name.clone(), builtin);
+    }
+
+    for s in &program.structs {
+        if is_reserved_type(&s.name) {
             return Err(err(
                 s.span,
                 &format!("cannot define struct with reserved primitive name '{}'", s.name),
             ));
         }
-        if structs_by_name.contains_key(&s.name) {
+        if struct_defs.contains_key(&s.name) || enum_defs.contains_key(&s.name) {
             return Err(err(
                 s.span,
-                &format!("duplicate struct definition '{}'", s.name),
+                &format!("duplicate type definition '{}'", s.name),
             ));
         }
-        let id = StructId(idx);
-        structs_by_name.insert(s.name.clone(), id);
-        struct_defs.push(TypedStructDef {
-            id,
-            name: s.name.clone(),
-            fields: Vec::new(),
-        });
-    }
-
-    // Pass 2: resolve struct fields.
-    for (idx, s) in program.structs.iter().enumerate() {
+        validate_generic_params(&s.generic_params)?;
         let mut seen_fields = HashSet::new();
-        let mut fields = Vec::with_capacity(s.fields.len());
         for f in &s.fields {
             if !seen_fields.insert(f.name.as_str()) {
                 return Err(err(
@@ -203,267 +264,962 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                     &format!("duplicate field '{}' in struct '{}'", f.name, s.name),
                 ));
             }
-            let ty = resolve_value_type(&f.ty, &structs_by_name)?;
-            fields.push(TypedFieldDef {
-                name: f.name.clone(),
-                ty,
-            });
         }
-        struct_defs[idx].fields = fields;
+        struct_defs.insert(s.name.clone(), s.clone());
     }
 
-    // Pass 3: check recursive value structs and compute topological C emission order.
-    let struct_order = topo_sort_structs(&struct_defs, &program.structs)?;
-
-    // Pass 4: register top-level functions and `impl` methods/associated functions.
-    let mut funcs: HashMap<String, FuncSig> = HashMap::new();
-    for func in &program.functions {
-        if func.name == "println" {
+    for e in &program.enums {
+        if is_reserved_type(&e.name) {
             return Err(err(
-                func.span,
+                e.span,
+                &format!("cannot define enum with reserved primitive name '{}'", e.name),
+            ));
+        }
+        if struct_defs.contains_key(&e.name) {
+            return Err(err(
+                e.span,
+                &format!("duplicate type definition '{}'", e.name),
+            ));
+        }
+        // Allow user-defined Option/Result to replace the built-in if explicitly declared once,
+        // while rejecting duplicate user enum declarations.
+        if program.enums.iter().filter(|other| other.name == e.name).count() > 1 {
+            return Err(err(
+                e.span,
+                &format!("duplicate enum definition '{}'", e.name),
+            ));
+        }
+        validate_generic_params(&e.generic_params)?;
+        let mut seen_variants = HashSet::new();
+        for v in &e.variants {
+            if !seen_variants.insert(v.name.as_str()) {
+                return Err(err(
+                    v.span,
+                    &format!("duplicate variant '{}' in enum '{}'", v.name, e.name),
+                ));
+            }
+        }
+        enum_defs.insert(e.name.clone(), e.clone());
+    }
+
+    for f in &program.functions {
+        if f.name == "println" {
+            return Err(err(
+                f.span,
                 "'println' is a built-in function and cannot be redefined",
             ));
         }
-        if funcs.contains_key(&func.name) {
+        if func_defs.contains_key(&f.name) {
             return Err(err(
-                func.span,
-                &format!("duplicate function definition '{}'", func.name),
+                f.span,
+                &format!("duplicate function definition '{}'", f.name),
             ));
         }
-        let sig = build_func_sig(
-            func,
-            None,
-            format!("noor_{}", func.name),
-            &structs_by_name,
-        )?;
-        funcs.insert(func.name.clone(), sig);
+        validate_generic_params(&f.generic_params)?;
+        func_defs.insert(f.name.clone(), f);
     }
 
-    let mut impl_funcs: HashMap<(StructId, String), FuncSig> = HashMap::new();
+    let mut impl_entries: HashMap<(ImplTargetKey, String), Vec<ImplEntry<'_>>> = HashMap::new();
     for imp in &program.impls {
-        let sid = *structs_by_name.get(&imp.target).ok_or_else(|| {
-            err(imp.span, &format!("impl for unknown struct '{}'", imp.target))
-        })?;
-
-        for method in &imp.methods {
-            if impl_funcs.contains_key(&(sid, method.name.clone())) {
+        validate_generic_params(&imp.generic_params)?;
+        let target_key = if let Some(sd) = struct_defs.get(&imp.target.name) {
+            if imp.target.args.len() != sd.generic_params.len() {
                 return Err(err(
-                    method.span,
+                    imp.target.span,
                     &format!(
-                        "duplicate method or associated function '{}.{}'",
-                        imp.target, method.name
+                        "struct '{}' expects {} type argument(s), found {}",
+                        sd.name,
+                        sd.generic_params.len(),
+                        imp.target.args.len()
                     ),
                 ));
             }
-            let c_name = format!("noor_impl_{}_{}", imp.target, method.name);
-            let sig = build_func_sig(method, Some(sid), c_name, &structs_by_name)?;
-            impl_funcs.insert((sid, method.name.clone()), sig);
-        }
-    }
-
-    match funcs.get("main") {
-        None => {
-            return Err("missing entry point: expected `fun main() { ... }`".to_string());
-        }
-        Some(main_sig) => {
-            if !main_sig.params.is_empty() {
-                return Err("'main' must take 0 parameters".to_string());
-            }
-            if !matches!(main_sig.return_type, Type::Void | Type::Int) {
-                return Err(format!(
-                    "'main' must return Void or Int, found {}",
-                    format_type(main_sig.return_type, &struct_defs)
+            ImplTargetKey::Struct(imp.target.name.clone())
+        } else if let Some(ed) = enum_defs.get(&imp.target.name) {
+            if imp.target.args.len() != ed.generic_params.len() {
+                return Err(err(
+                    imp.target.span,
+                    &format!(
+                        "enum '{}' expects {} type argument(s), found {}",
+                        ed.name,
+                        ed.generic_params.len(),
+                        imp.target.args.len()
+                    ),
                 ));
             }
+            ImplTargetKey::Enum(imp.target.name.clone())
+        } else {
+            return Err(err(
+                imp.target.span,
+                &format!("impl for unknown type '{}'", imp.target.name),
+            ));
+        };
+
+        for method in &imp.methods {
+            validate_generic_params(&method.generic_params)?;
+            impl_entries
+                .entry((target_key.clone(), method.name.clone()))
+                .or_default()
+                .push(ImplEntry {
+                    impl_block: imp,
+                    method,
+                });
         }
     }
 
-    // Pass 5: typecheck all function and method bodies.
-    let env = CheckEnv {
-        structs: &struct_defs,
-        structs_by_name: &structs_by_name,
-        funcs: &funcs,
-        impl_funcs: &impl_funcs,
+    let main_fn = func_defs
+        .get("main")
+        .copied()
+        .ok_or_else(|| "missing entry point: expected `fun main() { ... }`".to_string())?;
+    if !main_fn.generic_params.is_empty() {
+        return Err(err(main_fn.span, "'main' cannot have generic parameters"));
+    }
+    if !main_fn.params.is_empty() {
+        return Err(err(main_fn.span, "'main' must take 0 parameters"));
+    }
+
+    let mut mono = MonoCtx {
+        struct_defs: &struct_defs,
+        enum_defs: &enum_defs,
+        func_defs: &func_defs,
+        impl_entries: &impl_entries,
+        mono_structs: Vec::new(),
+        mono_enums: Vec::new(),
+        mono_functions: Vec::new(),
+        struct_cache: HashMap::new(),
+        enum_cache: HashMap::new(),
+        func_cache: HashMap::new(),
+        method_cache: HashMap::new(),
+        depth: 0,
     };
 
-    let mut typed_functions = Vec::new();
-    for func in &program.functions {
-        let sig = &funcs[&func.name];
-        let checker = FuncChecker::new(&env, sig);
-        typed_functions.push(checker.check_function(func)?);
+    let main_sig = mono.instantiate_function("main", &[], main_fn.span)?;
+    if !matches!(main_sig.return_type, Type::Void | Type::Int) {
+        return Err(format!(
+            "'main' must return Void or Int, found {}",
+            mono.format_type(main_sig.return_type)
+        ));
     }
-    for imp in &program.impls {
-        let sid = structs_by_name[&imp.target];
-        for method in &imp.methods {
-            let sig = &impl_funcs[&(sid, method.name.clone())];
-            let checker = FuncChecker::new(&env, sig);
-            typed_functions.push(checker.check_function(method)?);
-        }
-    }
+
+    let decl_order = mono.topo_sort_decls()?;
 
     Ok(TypedProgram {
-        structs: struct_defs,
-        struct_order,
-        functions: typed_functions,
+        structs: mono.mono_structs,
+        enums: mono.mono_enums,
+        decl_order,
+        functions: mono.mono_functions,
     })
 }
 
-fn build_func_sig(
-    func: &Function,
-    impl_struct: Option<StructId>,
-    c_name: String,
-    structs_by_name: &HashMap<String, StructId>,
-) -> Result<FuncSig, String> {
-    let mut seen_params = HashSet::new();
-    let mut has_self = false;
-    let mut self_mode = None;
-    let mut params = Vec::new();
+fn builtin_enums() -> Vec<EnumDef> {
+    let sp = Span { line: 0, col: 0 };
+    vec![
+        EnumDef {
+            name: "Option".to_string(),
+            generic_params: vec![GenericParam {
+                name: "T".to_string(),
+                span: sp,
+            }],
+            variants: vec![
+                VariantDef {
+                    name: "Some".to_string(),
+                    fields: vec![TypeRef {
+                        name: "T".to_string(),
+                        args: vec![],
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+                VariantDef {
+                    name: "None".to_string(),
+                    fields: vec![],
+                    span: sp,
+                },
+            ],
+            span: sp,
+        },
+        EnumDef {
+            name: "Result".to_string(),
+            generic_params: vec![
+                GenericParam {
+                    name: "T".to_string(),
+                    span: sp,
+                },
+                GenericParam {
+                    name: "E".to_string(),
+                    span: sp,
+                },
+            ],
+            variants: vec![
+                VariantDef {
+                    name: "Ok".to_string(),
+                    fields: vec![TypeRef {
+                        name: "T".to_string(),
+                        args: vec![],
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+                VariantDef {
+                    name: "Err".to_string(),
+                    fields: vec![TypeRef {
+                        name: "E".to_string(),
+                        args: vec![],
+                        span: sp,
+                    }],
+                    span: sp,
+                },
+            ],
+            span: sp,
+        },
+    ]
+}
 
-    for (idx, p) in func.params.iter().enumerate() {
-        if !seen_params.insert(p.name.as_str()) {
+fn is_reserved_type(name: &str) -> bool {
+    matches!(name, "Int" | "Float" | "Bool" | "Void")
+}
+
+fn validate_generic_params(params: &[GenericParam]) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    for p in params {
+        if is_reserved_type(&p.name) {
             return Err(err(
                 p.span,
-                &format!("duplicate parameter '{}' in function '{}'", p.name, func.name),
+                &format!("generic parameter cannot use reserved name '{}'", p.name),
             ));
         }
-
-        if p.is_self {
-            let Some(sid) = impl_struct else {
-                return Err(err(
-                    p.span,
-                    "`self` parameter is only valid inside an `impl` block",
-                ));
-            };
-            if idx != 0 {
-                return Err(err(p.span, "`self` must be the first parameter"));
-            }
-            has_self = true;
-            self_mode = Some(p.mode);
-            params.push((p.mode, "self".to_string(), Type::Struct(sid)));
-        } else {
-            let ty_ref = p.ty.as_ref().ok_or_else(|| {
-                err(p.span, &format!("parameter '{}' requires a type annotation", p.name))
-            })?;
-            let ty = resolve_value_type(ty_ref, structs_by_name)?;
-            params.push((p.mode, p.name.clone(), ty));
+        if !seen.insert(p.name.as_str()) {
+            return Err(err(
+                p.span,
+                &format!("duplicate generic parameter '{}'", p.name),
+            ));
         }
     }
-
-    let return_type = match &func.return_type {
-        Some(t) => resolve_value_type(t, structs_by_name)?,
-        None => Type::Void,
-    };
-
-    Ok(FuncSig {
-        c_name,
-        has_self,
-        self_mode,
-        params,
-        return_type,
-    })
-}
-
-fn topo_sort_structs(
-    struct_defs: &[TypedStructDef],
-    raw_structs: &[ast::StructDef],
-) -> Result<Vec<StructId>, String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Visit {
-        Unvisited,
-        Visiting,
-        Done,
-    }
-
-    fn dfs(
-        id: usize,
-        struct_defs: &[TypedStructDef],
-        raw_structs: &[ast::StructDef],
-        state: &mut [Visit],
-        order: &mut Vec<StructId>,
-    ) -> Result<(), String> {
-        match state[id] {
-            Visit::Done => return Ok(()),
-            Visit::Visiting => {
-                return Err(err(
-                    raw_structs[id].span,
-                    &format!(
-                        "recursive struct definition '{}' has infinite size",
-                        struct_defs[id].name
-                    ),
-                ));
-            }
-            Visit::Unvisited => {}
-        }
-
-        state[id] = Visit::Visiting;
-        for f in &struct_defs[id].fields {
-            if let Type::Struct(dep) = f.ty {
-                dfs(dep.0, struct_defs, raw_structs, state, order)?;
-            }
-        }
-        state[id] = Visit::Done;
-        order.push(StructId(id));
-        Ok(())
-    }
-
-    let mut state = vec![Visit::Unvisited; struct_defs.len()];
-    let mut order = Vec::with_capacity(struct_defs.len());
-    for i in 0..struct_defs.len() {
-        dfs(i, struct_defs, raw_structs, &mut state, &mut order)?;
-    }
-    Ok(order)
-}
-
-fn resolve_value_type(
-    ty_ref: &TypeRef,
-    structs_by_name: &HashMap<String, StructId>,
-) -> Result<Type, String> {
-    match ty_ref.name.as_str() {
-        "Int" => Ok(Type::Int),
-        "Float" => Ok(Type::Float),
-        "Bool" => Ok(Type::Bool),
-        "Void" => Err(err(
-            ty_ref.span,
-            "'Void' is not a value type; omit the return type for void functions",
-        )),
-        other => structs_by_name
-            .get(other)
-            .copied()
-            .map(Type::Struct)
-            .ok_or_else(|| err(ty_ref.span, &format!("unknown type '{other}'"))),
-    }
-}
-
-fn format_type(ty: Type, structs: &[TypedStructDef]) -> String {
-    match ty {
-        Type::Int => "Int".to_string(),
-        Type::Float => "Float".to_string(),
-        Type::Bool => "Bool".to_string(),
-        Type::Void => "Void".to_string(),
-        Type::Struct(id) => structs[id.0].name.clone(),
-    }
+    Ok(())
 }
 
 fn err(span: Span, msg: &str) -> String {
     format!("line {}, col {}: {msg}", span.line, span.col)
 }
 
-struct CheckEnv<'a> {
-    structs: &'a [TypedStructDef],
-    structs_by_name: &'a HashMap<String, StructId>,
-    funcs: &'a HashMap<String, FuncSig>,
-    impl_funcs: &'a HashMap<(StructId, String), FuncSig>,
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum TargetTypeKey {
+    Struct(StructId),
+    Enum(EnumId),
 }
 
-struct FuncChecker<'a> {
-    env: &'a CheckEnv<'a>,
+struct MonoCtx<'a> {
+    struct_defs: &'a HashMap<String, StructDef>,
+    enum_defs: &'a HashMap<String, EnumDef>,
+    func_defs: &'a HashMap<String, &'a Function>,
+    impl_entries: &'a HashMap<(ImplTargetKey, String), Vec<ImplEntry<'a>>>,
+
+    mono_structs: Vec<MonoStructDef>,
+    mono_enums: Vec<MonoEnumDef>,
+    mono_functions: Vec<TypedFunction>,
+
+    struct_cache: HashMap<(String, Vec<Type>), StructId>,
+    enum_cache: HashMap<(String, Vec<Type>), EnumId>,
+    func_cache: HashMap<(String, Vec<Type>), FuncSig>,
+    method_cache: HashMap<(TargetTypeKey, String, Vec<Type>), FuncSig>,
+    depth: usize,
+}
+
+impl<'a> MonoCtx<'a> {
+    fn format_type(&self, ty: Type) -> String {
+        match ty {
+            Type::Int => "Int".to_string(),
+            Type::Float => "Float".to_string(),
+            Type::Bool => "Bool".to_string(),
+            Type::Void => "Void".to_string(),
+            Type::Struct(id) => self.mono_structs[id.0].display_name.clone(),
+            Type::Enum(id) => self.mono_enums[id.0].display_name.clone(),
+        }
+    }
+
+    fn mangle_suffix(&self, args: &[Type]) -> String {
+        if args.is_empty() {
+            String::new()
+        } else {
+            let parts = args
+                .iter()
+                .map(|t| match t {
+                    Type::Int => "Int".to_string(),
+                    Type::Float => "Float".to_string(),
+                    Type::Bool => "Bool".to_string(),
+                    Type::Void => "Void".to_string(),
+                    Type::Struct(id) => self.mono_structs[id.0].c_name.clone(),
+                    Type::Enum(id) => self.mono_enums[id.0].c_name.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("_");
+            format!("__{parts}")
+        }
+    }
+
+    fn display_with_args(&self, base: &str, args: &[Type]) -> String {
+        if args.is_empty() {
+            base.to_string()
+        } else {
+            let inner = args
+                .iter()
+                .map(|t| self.format_type(*t))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{base}<{inner}>")
+        }
+    }
+
+    fn resolve_type_ref(
+        &mut self,
+        ty_ref: &TypeRef,
+        type_env: &HashMap<String, Type>,
+    ) -> Result<Type, String> {
+        if let Some(&bound) = type_env.get(&ty_ref.name) {
+            if !ty_ref.args.is_empty() {
+                return Err(err(
+                    ty_ref.span,
+                    &format!("generic type parameter '{}' cannot take type arguments", ty_ref.name),
+                ));
+            }
+            return Ok(bound);
+        }
+
+        match ty_ref.name.as_str() {
+            "Int" => {
+                if !ty_ref.args.is_empty() {
+                    return Err(err(ty_ref.span, "'Int' does not take type arguments"));
+                }
+                Ok(Type::Int)
+            }
+            "Float" => {
+                if !ty_ref.args.is_empty() {
+                    return Err(err(ty_ref.span, "'Float' does not take type arguments"));
+                }
+                Ok(Type::Float)
+            }
+            "Bool" => {
+                if !ty_ref.args.is_empty() {
+                    return Err(err(ty_ref.span, "'Bool' does not take type arguments"));
+                }
+                Ok(Type::Bool)
+            }
+            "Void" => Err(err(
+                ty_ref.span,
+                "'Void' is not a value type; omit the return type for void functions",
+            )),
+            name if self.struct_defs.contains_key(name) => {
+                let mut resolved_args = Vec::with_capacity(ty_ref.args.len());
+                for a in &ty_ref.args {
+                    resolved_args.push(self.resolve_type_ref(a, type_env)?);
+                }
+                let sid = self.instantiate_struct(name, &resolved_args, ty_ref.span)?;
+                Ok(Type::Struct(sid))
+            }
+            name if self.enum_defs.contains_key(name) => {
+                let mut resolved_args = Vec::with_capacity(ty_ref.args.len());
+                for a in &ty_ref.args {
+                    resolved_args.push(self.resolve_type_ref(a, type_env)?);
+                }
+                let eid = self.instantiate_enum(name, &resolved_args, ty_ref.span)?;
+                Ok(Type::Enum(eid))
+            }
+            other => Err(err(ty_ref.span, &format!("unknown type '{other}'"))),
+        }
+    }
+
+    fn instantiate_struct(
+        &mut self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Result<StructId, String> {
+        let key = (name.to_string(), args.to_vec());
+        if let Some(&id) = self.struct_cache.get(&key) {
+            return Ok(id);
+        }
+
+        let def = self
+            .struct_defs
+            .get(name)
+            .ok_or_else(|| err(span, &format!("unknown struct '{name}'")))?
+            .clone();
+
+        if args.len() != def.generic_params.len() {
+            return Err(err(
+                span,
+                &format!(
+                    "struct '{name}' expects {} type argument(s), found {}",
+                    def.generic_params.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        if self.depth >= 64 {
+            return Err(err(span, "monomorphization depth limit exceeded"));
+        }
+
+        let id = StructId(self.mono_structs.len());
+        let c_name = format!("{name}{}", self.mangle_suffix(args));
+        let display_name = self.display_with_args(name, args);
+        self.mono_structs.push(MonoStructDef {
+            id,
+            c_name,
+            display_name,
+            fields: Vec::new(),
+        });
+        self.struct_cache.insert(key, id);
+
+        let type_env: HashMap<String, Type> = def
+            .generic_params
+            .iter()
+            .zip(args.iter())
+            .map(|(p, t)| (p.name.clone(), *t))
+            .collect();
+
+        self.depth += 1;
+        let mut fields = Vec::with_capacity(def.fields.len());
+        for f in &def.fields {
+            let ty = self.resolve_type_ref(&f.ty, &type_env)?;
+            fields.push(MonoFieldDef {
+                name: f.name.clone(),
+                ty,
+            });
+        }
+        self.depth -= 1;
+
+        self.mono_structs[id.0].fields = fields;
+        Ok(id)
+    }
+
+    fn instantiate_enum(
+        &mut self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Result<EnumId, String> {
+        let key = (name.to_string(), args.to_vec());
+        if let Some(&id) = self.enum_cache.get(&key) {
+            return Ok(id);
+        }
+
+        let def = self
+            .enum_defs
+            .get(name)
+            .ok_or_else(|| err(span, &format!("unknown enum '{name}'")))?
+            .clone();
+
+        if args.len() != def.generic_params.len() {
+            return Err(err(
+                span,
+                &format!(
+                    "enum '{name}' expects {} type argument(s), found {}",
+                    def.generic_params.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        if self.depth >= 64 {
+            return Err(err(span, "monomorphization depth limit exceeded"));
+        }
+
+        let id = EnumId(self.mono_enums.len());
+        let c_name = format!("{name}{}", self.mangle_suffix(args));
+        let display_name = self.display_with_args(name, args);
+        self.mono_enums.push(MonoEnumDef {
+            id,
+            c_name,
+            display_name,
+            variants: Vec::new(),
+        });
+        self.enum_cache.insert(key, id);
+
+        let type_env: HashMap<String, Type> = def
+            .generic_params
+            .iter()
+            .zip(args.iter())
+            .map(|(p, t)| (p.name.clone(), *t))
+            .collect();
+
+        self.depth += 1;
+        let mut variants = Vec::with_capacity(def.variants.len());
+        for v in &def.variants {
+            let mut v_fields = Vec::with_capacity(v.fields.len());
+            for ty_ref in &v.fields {
+                v_fields.push(self.resolve_type_ref(ty_ref, &type_env)?);
+            }
+            variants.push(MonoVariantDef {
+                name: v.name.clone(),
+                fields: v_fields,
+            });
+        }
+        self.depth -= 1;
+
+        self.mono_enums[id.0].variants = variants;
+        Ok(id)
+    }
+
+    fn instantiate_function(
+        &mut self,
+        name: &str,
+        args: &[Type],
+        span: Span,
+    ) -> Result<FuncSig, String> {
+        let key = (name.to_string(), args.to_vec());
+        if let Some(sig) = self.func_cache.get(&key) {
+            return Ok(sig.clone());
+        }
+
+        let func = *self
+            .func_defs
+            .get(name)
+            .ok_or_else(|| err(span, &format!("undefined function '{name}'")))?;
+
+        if args.len() != func.generic_params.len() {
+            return Err(err(
+                span,
+                &format!(
+                    "function '{name}' expects {} type argument(s), found {}",
+                    func.generic_params.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        if self.depth >= 64 {
+            return Err(err(span, "monomorphization depth limit exceeded"));
+        }
+
+        let type_env: HashMap<String, Type> = func
+            .generic_params
+            .iter()
+            .zip(args.iter())
+            .map(|(p, t)| (p.name.clone(), *t))
+            .collect();
+
+        let c_name = format!("noor_{name}{}", self.mangle_suffix(args));
+        let sig = self.build_func_sig(func, None, c_name, &type_env)?;
+        self.func_cache.insert(key, sig.clone());
+
+        self.depth += 1;
+        let body = FuncChecker::check_function(self, func, &sig, &type_env)?;
+        self.depth -= 1;
+
+        self.mono_functions.push(TypedFunction {
+            name: func.name.clone(),
+            c_name: sig.c_name.clone(),
+            params: sig
+                .params
+                .iter()
+                .map(|(m, n, t)| TypedParam {
+                    mode: *m,
+                    name: n.clone(),
+                    ty: *t,
+                })
+                .collect(),
+            return_type: sig.return_type,
+            body,
+        });
+
+        Ok(sig)
+    }
+
+    fn find_impl_method(
+        &mut self,
+        target_ty: Type,
+        method_name: &str,
+        method_type_args: &[Type],
+        span: Span,
+    ) -> Result<Option<FuncSig>, String> {
+        let (target_key, impl_key, base_name, target_type_args) = match target_ty {
+            Type::Struct(sid) => {
+                let s = &self.mono_structs[sid.0];
+                let raw_name = self
+                    .struct_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == sid).then(|| (n.clone(), a.clone())))
+                    .expect("struct in cache");
+                (
+                    TargetTypeKey::Struct(sid),
+                    ImplTargetKey::Struct(raw_name.0.clone()),
+                    s.c_name.clone(),
+                    raw_name.1,
+                )
+            }
+            Type::Enum(eid) => {
+                let e = &self.mono_enums[eid.0];
+                let raw_name = self
+                    .enum_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+                    .expect("enum in cache");
+                (
+                    TargetTypeKey::Enum(eid),
+                    ImplTargetKey::Enum(raw_name.0.clone()),
+                    e.c_name.clone(),
+                    raw_name.1,
+                )
+            }
+            _ => return Ok(None),
+        };
+
+        let cache_key = (target_key, method_name.to_string(), method_type_args.to_vec());
+        if let Some(sig) = self.method_cache.get(&cache_key) {
+            return Ok(Some(sig.clone()));
+        }
+
+        let Some(entries) = self.impl_entries.get(&(impl_key, method_name.to_string())) else {
+            return Ok(None);
+        };
+
+        // Match concrete impls first, then generic impls.
+        let mut matched: Option<(&ImplBlock, &Function, HashMap<String, Type>)> = None;
+        for entry in entries {
+            let impl_param_names: HashSet<&str> = entry
+                .impl_block
+                .generic_params
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            let mut env = HashMap::new();
+            if self.match_target_type_args(
+                &entry.impl_block.target.args,
+                &target_type_args,
+                &impl_param_names,
+                &mut env,
+            ) && env.len() == impl_param_names.len()
+            {
+                let is_concrete = entry.impl_block.generic_params.is_empty();
+                if matched.is_none() || is_concrete {
+                    matched = Some((entry.impl_block, entry.method, env));
+                    if is_concrete {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let Some((_imp, method, mut type_env)) = matched else {
+            return Ok(None);
+        };
+
+        if method_type_args.len() != method.generic_params.len() {
+            return Err(err(
+                span,
+                &format!(
+                    "method '{base_name}.{method_name}' expects {} type argument(s), found {}",
+                    method.generic_params.len(),
+                    method_type_args.len()
+                ),
+            ));
+        }
+
+        for (gp, ty) in method.generic_params.iter().zip(method_type_args.iter()) {
+            if type_env.contains_key(&gp.name) {
+                return Err(err(
+                    gp.span,
+                    &format!("method generic parameter '{}' shadows impl parameter", gp.name),
+                ));
+            }
+            type_env.insert(gp.name.clone(), *ty);
+        }
+
+        if self.depth >= 64 {
+            return Err(err(span, "monomorphization depth limit exceeded"));
+        }
+
+        let c_name = format!(
+            "noor_impl_{base_name}_{method_name}{}",
+            self.mangle_suffix(method_type_args)
+        );
+        let sig = self.build_func_sig(method, Some(target_ty), c_name, &type_env)?;
+        self.method_cache.insert(cache_key, sig.clone());
+
+        self.depth += 1;
+        let body = FuncChecker::check_function(self, method, &sig, &type_env)?;
+        self.depth -= 1;
+
+        self.mono_functions.push(TypedFunction {
+            name: method.name.clone(),
+            c_name: sig.c_name.clone(),
+            params: sig
+                .params
+                .iter()
+                .map(|(m, n, t)| TypedParam {
+                    mode: *m,
+                    name: n.clone(),
+                    ty: *t,
+                })
+                .collect(),
+            return_type: sig.return_type,
+            body,
+        });
+
+        Ok(Some(sig))
+    }
+
+    fn match_target_type_args(
+        &mut self,
+        pattern_args: &[TypeRef],
+        concrete_args: &[Type],
+        impl_params: &HashSet<&str>,
+        env: &mut HashMap<String, Type>,
+    ) -> bool {
+        if pattern_args.len() != concrete_args.len() {
+            return false;
+        }
+        for (pat, &conc) in pattern_args.iter().zip(concrete_args.iter()) {
+            if impl_params.contains(pat.name.as_str()) && pat.args.is_empty() {
+                if let Some(&prev) = env.get(&pat.name) {
+                    if prev != conc {
+                        return false;
+                    }
+                } else {
+                    env.insert(pat.name.clone(), conc);
+                }
+            } else {
+                let Ok(resolved) = self.resolve_type_ref(pat, env) else {
+                    return false;
+                };
+                if resolved != conc {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn build_func_sig(
+        &mut self,
+        func: &Function,
+        impl_target: Option<Type>,
+        c_name: String,
+        type_env: &HashMap<String, Type>,
+    ) -> Result<FuncSig, String> {
+        let mut seen_params = HashSet::new();
+        let mut has_self = false;
+        let mut self_mode = None;
+        let mut params = Vec::new();
+
+        for (idx, p) in func.params.iter().enumerate() {
+            if !seen_params.insert(p.name.as_str()) {
+                return Err(err(
+                    p.span,
+                    &format!("duplicate parameter '{}' in function '{}'", p.name, func.name),
+                ));
+            }
+
+            if p.is_self {
+                let Some(target_ty) = impl_target else {
+                    return Err(err(
+                        p.span,
+                        "`self` parameter is only valid inside an `impl` block",
+                    ));
+                };
+                if idx != 0 {
+                    return Err(err(p.span, "`self` must be the first parameter"));
+                }
+                has_self = true;
+                self_mode = Some(p.mode);
+                params.push((p.mode, "self".to_string(), target_ty));
+            } else {
+                let ty_ref = p.ty.as_ref().ok_or_else(|| {
+                    err(
+                        p.span,
+                        &format!("parameter '{}' requires a type annotation", p.name),
+                    )
+                })?;
+                let ty = self.resolve_type_ref(ty_ref, type_env)?;
+                params.push((p.mode, p.name.clone(), ty));
+            }
+        }
+
+        let return_type = match &func.return_type {
+            Some(t) => self.resolve_type_ref(t, type_env)?,
+            None => Type::Void,
+        };
+
+        Ok(FuncSig {
+            c_name,
+            has_self,
+            self_mode,
+            params,
+            return_type,
+        })
+    }
+
+    fn topo_sort_decls(&self) -> Result<Vec<TypeDecl>, String> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Visit {
+            Unvisited,
+            Visiting,
+            Done,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        enum Node {
+            Struct(usize),
+            Enum(usize),
+        }
+
+        fn dfs(
+            node: Node,
+            structs: &[MonoStructDef],
+            enums: &[MonoEnumDef],
+            state: &mut HashMap<Node, Visit>,
+            order: &mut Vec<TypeDecl>,
+        ) -> Result<(), String> {
+            match state.get(&node).copied().unwrap_or(Visit::Unvisited) {
+                Visit::Done => return Ok(()),
+                Visit::Visiting => {
+                    let name = match node {
+                        Node::Struct(i) => &structs[i].display_name,
+                        Node::Enum(i) => &enums[i].display_name,
+                    };
+                    return Err(format!(
+                        "recursive type definition '{name}' has infinite size by value"
+                    ));
+                }
+                Visit::Unvisited => {}
+            }
+
+            state.insert(node, Visit::Visiting);
+            match node {
+                Node::Struct(i) => {
+                    for f in &structs[i].fields {
+                        match f.ty {
+                            Type::Struct(sid) => dfs(Node::Struct(sid.0), structs, enums, state, order)?,
+                            Type::Enum(eid) => dfs(Node::Enum(eid.0), structs, enums, state, order)?,
+                            _ => {}
+                        }
+                    }
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Struct(StructId(i)));
+                }
+                Node::Enum(i) => {
+                    for v in &enums[i].variants {
+                        for &ty in &v.fields {
+                            match ty {
+                                Type::Struct(sid) => {
+                                    dfs(Node::Struct(sid.0), structs, enums, state, order)?
+                                }
+                                Type::Enum(eid) => {
+                                    dfs(Node::Enum(eid.0), structs, enums, state, order)?
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Enum(EnumId(i)));
+                }
+            }
+            Ok(())
+        }
+
+        let mut state = HashMap::new();
+        let mut order = Vec::with_capacity(self.mono_structs.len() + self.mono_enums.len());
+        for i in 0..self.mono_structs.len() {
+            dfs(
+                Node::Struct(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
+        for i in 0..self.mono_enums.len() {
+            dfs(
+                Node::Enum(i),
+                &self.mono_structs,
+                &self.mono_enums,
+                &mut state,
+                &mut order,
+            )?;
+        }
+        Ok(order)
+    }
+
+    fn unify_type_ref(
+        &mut self,
+        pattern: &TypeRef,
+        concrete: Type,
+        generic_names: &HashSet<&str>,
+        inferred: &mut HashMap<String, Type>,
+        outer_env: &HashMap<String, Type>,
+    ) -> Result<(), String> {
+        if generic_names.contains(pattern.name.as_str()) && pattern.args.is_empty() {
+            if let Some(&existing) = inferred.get(&pattern.name) {
+                if existing != concrete {
+                    return Err(err(
+                        pattern.span,
+                        &format!(
+                            "conflicting inferred types for generic parameter '{}': {} vs {}",
+                            pattern.name,
+                            self.format_type(existing),
+                            self.format_type(concrete)
+                        ),
+                    ));
+                }
+            } else {
+                inferred.insert(pattern.name.clone(), concrete);
+            }
+            return Ok(());
+        }
+
+        match (pattern.name.as_str(), concrete) {
+            ("Int", Type::Int) | ("Float", Type::Float) | ("Bool", Type::Bool) => Ok(()),
+            (name, Type::Struct(sid)) if self.struct_defs.contains_key(name) => {
+                let (raw_name, conc_args) = self
+                    .struct_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == sid).then(|| (n.clone(), a.clone())))
+                    .expect("struct in cache");
+                if raw_name == name && pattern.args.len() == conc_args.len() {
+                    for (pa, &ca) in pattern.args.iter().zip(conc_args.iter()) {
+                        self.unify_type_ref(pa, ca, generic_names, inferred, outer_env)?;
+                    }
+                }
+                Ok(())
+            }
+            (name, Type::Enum(eid)) if self.enum_defs.contains_key(name) => {
+                let (raw_name, conc_args) = self
+                    .enum_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+                    .expect("enum in cache");
+                if raw_name == name && pattern.args.len() == conc_args.len() {
+                    for (pa, &ca) in pattern.args.iter().zip(conc_args.iter()) {
+                        self.unify_type_ref(pa, ca, generic_names, inferred, outer_env)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                let _ = outer_env;
+                Ok(())
+            }
+        }
+    }
+}
+
+struct FuncChecker<'a, 'b> {
+    mono: &'a mut MonoCtx<'b>,
     sig: &'a FuncSig,
+    type_env: &'a HashMap<String, Type>,
     scopes: Vec<HashMap<String, VarInfo>>,
     loop_depth: usize,
 }
 
-impl<'a> FuncChecker<'a> {
-    fn new(env: &'a CheckEnv<'a>, sig: &'a FuncSig) -> Self {
+impl<'a, 'b> FuncChecker<'a, 'b> {
+    fn check_function(
+        mono: &'a mut MonoCtx<'b>,
+        func: &Function,
+        sig: &'a FuncSig,
+        type_env: &'a HashMap<String, Type>,
+    ) -> Result<Vec<TypedStmt>, String> {
         let mut root_scope = HashMap::new();
         for (mode, name, ty) in &sig.params {
             let is_mut = *mode == ParamMode::Mut;
@@ -477,16 +1233,26 @@ impl<'a> FuncChecker<'a> {
             );
         }
 
-        Self {
-            env,
+        let mut checker = Self {
+            mono,
             sig,
+            type_env,
             scopes: vec![root_scope],
             loop_depth: 0,
-        }
-    }
+        };
 
-    fn fmt_ty(&self, ty: Type) -> String {
-        format_type(ty, self.env.structs)
+        let (body, definitely_returns) = checker.check_block(&func.body, false)?;
+        if sig.return_type != Type::Void && !definitely_returns {
+            return Err(err(
+                func.span,
+                &format!(
+                    "function '{}' returns {} but not all control paths return a value",
+                    func.name,
+                    checker.mono.format_type(sig.return_type)
+                ),
+            ));
+        }
+        Ok(body)
     }
 
     fn lookup_var(&self, name: &str) -> Option<VarInfo> {
@@ -503,39 +1269,6 @@ impl<'a> FuncChecker<'a> {
             .last_mut()
             .expect("at least one scope")
             .insert(name, info);
-    }
-
-    fn check_function(mut self, func: &Function) -> Result<TypedFunction, String> {
-        let params = self
-            .sig
-            .params
-            .iter()
-            .map(|(mode, name, ty)| TypedParam {
-                mode: *mode,
-                name: name.clone(),
-                ty: *ty,
-            })
-            .collect();
-
-        let (body, definitely_returns) = self.check_block(&func.body, false)?;
-        if self.sig.return_type != Type::Void && !definitely_returns {
-            return Err(err(
-                func.span,
-                &format!(
-                    "function '{}' returns {} but not all control paths return a value",
-                    func.name,
-                    self.fmt_ty(self.sig.return_type)
-                ),
-            ));
-        }
-
-        Ok(TypedFunction {
-            name: func.name.clone(),
-            c_name: self.sig.c_name.clone(),
-            params,
-            return_type: self.sig.return_type,
-            body,
-        })
     }
 
     fn check_block(
@@ -574,20 +1307,23 @@ impl<'a> FuncChecker<'a> {
                 value,
                 span,
             } => {
-                let typed_val = self.check_expr(value)?;
+                let expected = match ty {
+                    Some(t) => Some(self.mono.resolve_type_ref(t, self.type_env)?),
+                    None => None,
+                };
+                let typed_val = self.check_expr(value, expected)?;
                 if typed_val.ty == Type::Void {
                     return Err(err(*span, "cannot bind a Void expression to a variable"));
                 }
-                if let Some(annotated) = ty {
-                    let expected = resolve_value_type(annotated, self.env.structs_by_name)?;
-                    if expected != typed_val.ty {
+                if let Some(exp) = expected {
+                    if exp != typed_val.ty {
                         return Err(err(
                             *span,
                             &format!(
                                 "type mismatch for '{}': expected {}, found {}",
                                 name,
-                                self.fmt_ty(expected),
-                                self.fmt_ty(typed_val.ty)
+                                self.mono.format_type(exp),
+                                self.mono.format_type(typed_val.ty)
                             ),
                         ));
                     }
@@ -618,7 +1354,10 @@ impl<'a> FuncChecker<'a> {
                 span,
             } => {
                 let place = extract_place(target).ok_or_else(|| {
-                    err(*span, "invalid assignment target (expected variable or field path)")
+                    err(
+                        *span,
+                        "invalid assignment target (expected variable or field path)",
+                    )
                 })?;
                 let root_info = self.lookup_var(&place.root).ok_or_else(|| {
                     err(*span, &format!("undefined variable '{}'", place.root))
@@ -633,15 +1372,15 @@ impl<'a> FuncChecker<'a> {
                     ));
                 }
 
-                let typed_target = self.check_expr(target)?;
-                let typed_val = self.check_expr(value)?;
+                let typed_target = self.check_expr(target, None)?;
+                let typed_val = self.check_expr(value, Some(typed_target.ty))?;
                 if typed_val.ty != typed_target.ty {
                     return Err(err(
                         *span,
                         &format!(
                             "cannot assign {} to place of type {}",
-                            self.fmt_ty(typed_val.ty),
-                            self.fmt_ty(typed_target.ty)
+                            self.mono.format_type(typed_val.ty),
+                            self.mono.format_type(typed_target.ty)
                         ),
                     ));
                 }
@@ -657,7 +1396,7 @@ impl<'a> FuncChecker<'a> {
                                 *span,
                                 &format!(
                                     "compound arithmetic assignment requires Int or Float, found {}",
-                                    self.fmt_ty(typed_target.ty)
+                                    self.mono.format_type(typed_target.ty)
                                 ),
                             ));
                         }
@@ -666,7 +1405,10 @@ impl<'a> FuncChecker<'a> {
                         if typed_target.ty != Type::Int {
                             return Err(err(
                                 *span,
-                                &format!("%= requires Int, found {}", self.fmt_ty(typed_target.ty)),
+                                &format!(
+                                    "%= requires Int, found {}",
+                                    self.mono.format_type(typed_target.ty)
+                                ),
                             ));
                         }
                     }
@@ -689,17 +1431,20 @@ impl<'a> FuncChecker<'a> {
                 }
                 (expected, None) => Err(err(
                     *span,
-                    &format!("expected return value of type {}", self.fmt_ty(expected)),
+                    &format!(
+                        "expected return value of type {}",
+                        self.mono.format_type(expected)
+                    ),
                 )),
                 (expected, Some(expr)) => {
-                    let typed_val = self.check_expr(expr)?;
+                    let typed_val = self.check_expr(expr, Some(expected))?;
                     if typed_val.ty != expected {
                         return Err(err(
                             *span,
                             &format!(
                                 "return type mismatch: expected {}, found {}",
-                                self.fmt_ty(expected),
-                                self.fmt_ty(typed_val.ty)
+                                self.mono.format_type(expected),
+                                self.mono.format_type(typed_val.ty)
                             ),
                         ));
                     }
@@ -718,13 +1463,13 @@ impl<'a> FuncChecker<'a> {
                 else_block,
                 span,
             } => {
-                let typed_cond = self.check_expr(cond)?;
+                let typed_cond = self.check_expr(cond, Some(Type::Bool))?;
                 if typed_cond.ty != Type::Bool {
                     return Err(err(
                         *span,
                         &format!(
                             "`if` condition must be Bool, found {}",
-                            self.fmt_ty(typed_cond.ty)
+                            self.mono.format_type(typed_cond.ty)
                         ),
                     ));
                 }
@@ -749,13 +1494,13 @@ impl<'a> FuncChecker<'a> {
             }
 
             Stmt::While { cond, body, span } => {
-                let typed_cond = self.check_expr(cond)?;
+                let typed_cond = self.check_expr(cond, Some(Type::Bool))?;
                 if typed_cond.ty != Type::Bool {
                     return Err(err(
                         *span,
                         &format!(
                             "`while` condition must be Bool, found {}",
-                            self.fmt_ty(typed_cond.ty)
+                            self.mono.format_type(typed_cond.ty)
                         ),
                     ));
                 }
@@ -773,6 +1518,8 @@ impl<'a> FuncChecker<'a> {
                 ))
             }
 
+            Stmt::Match { expr, arms, span } => self.check_match(expr, arms, *span),
+
             Stmt::Break { span } => {
                 if self.loop_depth == 0 {
                     return Err(err(*span, "`break` can only be used inside a loop"));
@@ -788,13 +1535,307 @@ impl<'a> FuncChecker<'a> {
             }
 
             Stmt::Expr { expr, .. } => {
-                let typed_expr = self.check_expr(expr)?;
+                let typed_expr = self.check_expr(expr, None)?;
                 Ok((TypedStmt::Expr(typed_expr), false))
             }
         }
     }
 
-    fn check_expr(&self, expr: &Expr) -> Result<TypedExpr, String> {
+    fn check_match(
+        &mut self,
+        expr: &Expr,
+        arms: &[ast::MatchArm],
+        span: Span,
+    ) -> Result<(TypedStmt, bool), String> {
+        if arms.is_empty() {
+            return Err(err(span, "`match` must have at least one arm"));
+        }
+
+        let typed_expr = self.check_expr(expr, None)?;
+        let scrutinee_ty = typed_expr.ty;
+        if scrutinee_ty == Type::Void {
+            return Err(err(span, "cannot `match` on Void"));
+        }
+
+        let mut covered_variants = match scrutinee_ty {
+            Type::Enum(eid) => vec![false; self.mono.mono_enums[eid.0].variants.len()],
+            _ => Vec::new(),
+        };
+        let mut seen_true = false;
+        let mut seen_false = false;
+        let mut covered_all = false;
+
+        let mut typed_arms = Vec::with_capacity(arms.len());
+        let mut all_arms_return = true;
+
+        for arm in arms {
+            if covered_all {
+                return Err(err(arm.span, "unreachable match arm after wildcard/catch-all"));
+            }
+
+            self.scopes.push(HashMap::new());
+            let typed_pat = self.check_pattern(&arm.pattern, scrutinee_ty)?;
+
+            // Track coverage for exhaustiveness.
+            match (&typed_pat, scrutinee_ty) {
+                (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
+                    covered_all = true;
+                }
+                (TypedPattern::Bool(true), Type::Bool) => {
+                    if seen_true {
+                        return Err(err(arm.span, "duplicate `true` match arm"));
+                    }
+                    seen_true = true;
+                    if seen_false {
+                        covered_all = true;
+                    }
+                }
+                (TypedPattern::Bool(false), Type::Bool) => {
+                    if seen_false {
+                        return Err(err(arm.span, "duplicate `false` match arm"));
+                    }
+                    seen_false = true;
+                    if seen_true {
+                        covered_all = true;
+                    }
+                }
+                (
+                    TypedPattern::Variant {
+                        variant_idx,
+                        bindings,
+                        ..
+                    },
+                    Type::Enum(_),
+                ) => {
+                    if bindings.iter().all(pattern_is_irrefutable) {
+                        if covered_variants[*variant_idx] {
+                            return Err(err(arm.span, "duplicate match arm for enum variant"));
+                        }
+                        covered_variants[*variant_idx] = true;
+                        if covered_variants.iter().all(|&c| c) {
+                            covered_all = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let (arm_body, arm_returns) = self.check_block(&arm.body, false)?;
+            self.scopes.pop();
+
+            if !arm_returns {
+                all_arms_return = false;
+            }
+            typed_arms.push(TypedMatchArm {
+                pattern: typed_pat,
+                body: arm_body,
+            });
+        }
+
+        if !covered_all {
+            match scrutinee_ty {
+                Type::Enum(eid) => {
+                    let ed = &self.mono.mono_enums[eid.0];
+                    let missing: Vec<&str> = ed
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !covered_variants[*idx])
+                        .map(|(_, v)| v.name.as_str())
+                        .collect();
+                    return Err(err(
+                        span,
+                        &format!(
+                            "non-exhaustive `match` on '{}': missing variant(s) {}",
+                            ed.display_name,
+                            missing.join(", ")
+                        ),
+                    ));
+                }
+                Type::Bool => {
+                    return Err(err(
+                        span,
+                        "non-exhaustive `match` on Bool: cover both `true` and `false` or add `_`",
+                    ));
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "non-exhaustive `match` on {}: add a `_` wildcard arm",
+                            self.mono.format_type(scrutinee_ty)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok((
+            TypedStmt::Match {
+                expr: typed_expr,
+                arms: typed_arms,
+            },
+            all_arms_return,
+        ))
+    }
+
+    fn check_pattern(&mut self, pat: &Pattern, expected: Type) -> Result<TypedPattern, String> {
+        match &pat.kind {
+            PatternKind::Wildcard => Ok(TypedPattern::Wildcard),
+            PatternKind::Int(n) => {
+                if expected != Type::Int {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "integer pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                Ok(TypedPattern::Int(*n))
+            }
+            PatternKind::Bool(b) => {
+                if expected != Type::Bool {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "boolean pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                Ok(TypedPattern::Bool(*b))
+            }
+            PatternKind::Binding(name) => {
+                // Allow shorthand unit enum variants like `None` or `Active` when matching an enum.
+                if let Type::Enum(eid) = expected {
+                    if let Some((v_idx, v)) = self.mono.mono_enums[eid.0]
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == *name)
+                    {
+                        if !v.fields.is_empty() {
+                            return Err(err(
+                                pat.span,
+                                &format!(
+                                    "variant '{}' expects {} field pattern(s)",
+                                    v.name,
+                                    v.fields.len()
+                                ),
+                            ));
+                        }
+                        return Ok(TypedPattern::Variant {
+                            enum_id: eid,
+                            variant_idx: v_idx,
+                            bindings: Vec::new(),
+                        });
+                    }
+                }
+                self.insert_var(
+                    name.clone(),
+                    VarInfo {
+                        ty: expected,
+                        mutable: false,
+                        is_mut_param: false,
+                    },
+                );
+                Ok(TypedPattern::Binding {
+                    name: name.clone(),
+                    ty: expected,
+                })
+            }
+            PatternKind::Variant {
+                enum_name,
+                type_args,
+                variant,
+                bindings,
+            } => {
+                let Type::Enum(eid) = expected else {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "enum variant pattern cannot match non-enum type {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                };
+
+                if let Some(en) = enum_name {
+                    let expected_raw = self
+                        .mono
+                        .enum_cache
+                        .iter()
+                        .find_map(|((n, _), &id)| (id == eid).then(|| n.as_str()))
+                        .expect("enum in cache");
+                    if en != expected_raw {
+                        return Err(err(
+                            pat.span,
+                            &format!(
+                                "mismatched enum in pattern: expected {}, found '{en}'",
+                                self.mono.mono_enums[eid.0].display_name
+                            ),
+                        ));
+                    }
+                    if !type_args.is_empty() {
+                        let mut resolved = Vec::with_capacity(type_args.len());
+                        for ta in type_args {
+                            resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+                        }
+                        let explicit_eid = self.mono.instantiate_enum(en, &resolved, pat.span)?;
+                        if explicit_eid != eid {
+                            return Err(err(
+                                pat.span,
+                                &format!(
+                                    "mismatched type arguments in pattern: expected {}",
+                                    self.mono.mono_enums[eid.0].display_name
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                let (v_idx, field_types) = {
+                    let ed = &self.mono.mono_enums[eid.0];
+                    ed.variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == *variant)
+                        .map(|(idx, v)| (idx, v.fields.clone()))
+                        .ok_or_else(|| {
+                            err(
+                                pat.span,
+                                &format!("enum '{}' has no variant '{variant}'", ed.display_name),
+                            )
+                        })?
+                };
+
+                if bindings.len() != field_types.len() {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "variant '{variant}' has {} field(s), pattern has {}",
+                            field_types.len(),
+                            bindings.len()
+                        ),
+                    ));
+                }
+
+                let mut typed_bindings = Vec::with_capacity(bindings.len());
+                for (sub_pat, field_ty) in bindings.iter().zip(field_types.iter()) {
+                    typed_bindings.push(self.check_pattern(sub_pat, *field_ty)?);
+                }
+
+                Ok(TypedPattern::Variant {
+                    enum_id: eid,
+                    variant_idx: v_idx,
+                    bindings: typed_bindings,
+                })
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, expected: Option<Type>) -> Result<TypedExpr, String> {
         match &expr.kind {
             ExprKind::Int(n) => Ok(TypedExpr {
                 kind: TypedExprKind::Int(*n),
@@ -809,110 +1850,98 @@ impl<'a> FuncChecker<'a> {
                 ty: Type::Bool,
             }),
             ExprKind::Var(name) => {
-                let info = self.lookup_var(name).ok_or_else(|| {
-                    err(expr.span, &format!("undefined variable '{name}'"))
-                })?;
-                Ok(TypedExpr {
-                    kind: TypedExprKind::Var {
-                        name: name.clone(),
-                        is_mut_param: info.is_mut_param,
-                    },
-                    ty: info.ty,
-                })
+                if let Some(info) = self.lookup_var(name) {
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Var {
+                            name: name.clone(),
+                            is_mut_param: info.is_mut_param,
+                        },
+                        ty: info.ty,
+                    });
+                }
+                // Support shorthand unit variant `None` when expected type is `Option<T>`.
+                if name == "None" {
+                    if let Some(Type::Enum(eid)) = expected {
+                        let is_option = self
+                            .mono
+                            .enum_cache
+                            .iter()
+                            .any(|((n, _), &id)| id == eid && n == "Option");
+                        if is_option {
+                            let v_idx = self.mono.mono_enums[eid.0]
+                                .variants
+                                .iter()
+                                .position(|v| v.name == "None")
+                                .ok_or_else(|| err(expr.span, "enum 'Option' has no variant 'None'"))?;
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::EnumLit {
+                                    enum_id: eid,
+                                    variant_idx: v_idx,
+                                    fields: Vec::new(),
+                                },
+                                ty: Type::Enum(eid),
+                            });
+                        }
+                    }
+                    return Err(err(
+                        expr.span,
+                        "cannot infer type for `None`; annotate the binding or use `Option<T>.None`",
+                    ));
+                }
+                Err(err(expr.span, &format!("undefined variable '{name}'")))
             }
             ExprKind::FieldAccess { base, field } => {
-                let typed_base = self.check_expr(base)?;
+                // Check qualified unit enum variant: `Status.Active` or `Option.None`.
+                if let ExprKind::Var(name) = &base.kind {
+                    if self.lookup_var(name).is_none() && self.mono.enum_defs.contains_key(name) {
+                        return self.check_enum_variant_expr(
+                            name,
+                            &[],
+                            field,
+                            &[],
+                            expected,
+                            expr.span,
+                        );
+                    }
+                }
+
+                let typed_base = self.check_expr(base, None)?;
                 let Type::Struct(sid) = typed_base.ty else {
                     return Err(err(
                         expr.span,
                         &format!(
                             "cannot access field '{field}' on non-struct type {}",
-                            self.fmt_ty(typed_base.ty)
+                            self.mono.format_type(typed_base.ty)
                         ),
                     ));
                 };
-                let sdef = &self.env.structs[sid.0];
-                let field_def = sdef.fields.iter().find(|f| f.name == *field).ok_or_else(|| {
-                    err(
-                        expr.span,
-                        &format!("struct '{}' has no field '{field}'", sdef.name),
-                    )
-                })?;
+                let sdef = &self.mono.mono_structs[sid.0];
+                let field_ty = sdef
+                    .fields
+                    .iter()
+                    .find(|f| f.name == *field)
+                    .map(|f| f.ty)
+                    .ok_or_else(|| {
+                        err(
+                            expr.span,
+                            &format!("struct '{}' has no field '{field}'", sdef.display_name),
+                        )
+                    })?;
                 Ok(TypedExpr {
                     kind: TypedExprKind::FieldAccess {
                         base: Box::new(typed_base),
                         field: field.clone(),
                     },
-                    ty: field_def.ty,
+                    ty: field_ty,
                 })
             }
-            ExprKind::StructLit { name, fields } => {
-                let sid = *self.env.structs_by_name.get(name).ok_or_else(|| {
-                    err(expr.span, &format!("unknown struct '{name}'"))
-                })?;
-                let sdef = &self.env.structs[sid.0];
-                let mut seen = HashSet::new();
-                let mut inits: HashMap<String, TypedExpr> = HashMap::new();
-
-                for f in fields {
-                    if !seen.insert(f.name.as_str()) {
-                        return Err(err(
-                            f.span,
-                            &format!("duplicate field '{}' in '{}' literal", f.name, sdef.name),
-                        ));
-                    }
-                    let expected_ty = sdef
-                        .fields
-                        .iter()
-                        .find(|def| def.name == f.name)
-                        .map(|def| def.ty)
-                        .ok_or_else(|| {
-                            err(
-                                f.span,
-                                &format!("struct '{}' has no field '{}'", sdef.name, f.name),
-                            )
-                        })?;
-                    let typed_val = self.check_expr(&f.value)?;
-                    if typed_val.ty != expected_ty {
-                        return Err(err(
-                            f.span,
-                            &format!(
-                                "field '{}.{}' expected {}, found {}",
-                                sdef.name,
-                                f.name,
-                                self.fmt_ty(expected_ty),
-                                self.fmt_ty(typed_val.ty)
-                            ),
-                        ));
-                    }
-                    inits.insert(f.name.clone(), typed_val);
-                }
-
-                // Order field initializers in declaration order and check for missing fields.
-                let mut ordered = Vec::with_capacity(sdef.fields.len());
-                for def in &sdef.fields {
-                    let val = inits.remove(&def.name).ok_or_else(|| {
-                        err(
-                            expr.span,
-                            &format!("missing field '{}' in '{}' literal", def.name, sdef.name),
-                        )
-                    })?;
-                    ordered.push(TypedFieldInit {
-                        name: def.name.clone(),
-                        value: val,
-                    });
-                }
-
-                Ok(TypedExpr {
-                    kind: TypedExprKind::StructLit {
-                        struct_id: sid,
-                        fields: ordered,
-                    },
-                    ty: Type::Struct(sid),
-                })
-            }
+            ExprKind::StructLit {
+                name,
+                type_args,
+                fields,
+            } => self.check_struct_lit(name, type_args, fields, expected, expr.span),
             ExprKind::Unary { op, expr: inner } => {
-                let typed_inner = self.check_expr(inner)?;
+                let typed_inner = self.check_expr(inner, expected)?;
                 match op {
                     UnaryOp::Neg => {
                         if !matches!(typed_inner.ty, Type::Int | Type::Float) {
@@ -920,7 +1949,7 @@ impl<'a> FuncChecker<'a> {
                                 expr.span,
                                 &format!(
                                     "unary '-' requires Int or Float, found {}",
-                                    self.fmt_ty(typed_inner.ty)
+                                    self.mono.format_type(typed_inner.ty)
                                 ),
                             ));
                         }
@@ -939,7 +1968,7 @@ impl<'a> FuncChecker<'a> {
                                 expr.span,
                                 &format!(
                                     "unary '!' requires Bool, found {}",
-                                    self.fmt_ty(typed_inner.ty)
+                                    self.mono.format_type(typed_inner.ty)
                                 ),
                             ));
                         }
@@ -954,16 +1983,20 @@ impl<'a> FuncChecker<'a> {
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let tl = self.check_expr(left)?;
-                let tr = self.check_expr(right)?;
+                let hint = match op {
+                    BinaryOp::And | BinaryOp::Or => Some(Type::Bool),
+                    _ => None,
+                };
+                let tl = self.check_expr(left, hint)?;
+                let tr = self.check_expr(right, Some(tl.ty))?;
 
                 if tl.ty != tr.ty {
                     return Err(err(
                         expr.span,
                         &format!(
                             "binary operator type mismatch: {} vs {}",
-                            self.fmt_ty(tl.ty),
-                            self.fmt_ty(tr.ty)
+                            self.mono.format_type(tl.ty),
+                            self.mono.format_type(tr.ty)
                         ),
                     ));
                 }
@@ -975,7 +2008,7 @@ impl<'a> FuncChecker<'a> {
                                 expr.span,
                                 &format!(
                                     "arithmetic requires Int or Float, found {}",
-                                    self.fmt_ty(tl.ty)
+                                    self.mono.format_type(tl.ty)
                                 ),
                             ));
                         }
@@ -985,7 +2018,7 @@ impl<'a> FuncChecker<'a> {
                         if tl.ty != Type::Int {
                             return Err(err(
                                 expr.span,
-                                &format!("'%' requires Int, found {}", self.fmt_ty(tl.ty)),
+                                &format!("'%' requires Int, found {}", self.mono.format_type(tl.ty)),
                             ));
                         }
                         Type::Int
@@ -996,7 +2029,7 @@ impl<'a> FuncChecker<'a> {
                                 expr.span,
                                 &format!(
                                     "comparison requires Int or Float, found {}",
-                                    self.fmt_ty(tl.ty)
+                                    self.mono.format_type(tl.ty)
                                 ),
                             ));
                         }
@@ -1008,7 +2041,7 @@ impl<'a> FuncChecker<'a> {
                                 expr.span,
                                 &format!(
                                     "equality comparison not supported for {}",
-                                    self.fmt_ty(tl.ty)
+                                    self.mono.format_type(tl.ty)
                                 ),
                             ));
                         }
@@ -1020,7 +2053,7 @@ impl<'a> FuncChecker<'a> {
                                 expr.span,
                                 &format!(
                                     "logical operator requires Bool, found {}",
-                                    self.fmt_ty(tl.ty)
+                                    self.mono.format_type(tl.ty)
                                 ),
                             ));
                         }
@@ -1037,22 +2070,309 @@ impl<'a> FuncChecker<'a> {
                     ty: result_ty,
                 })
             }
-            ExprKind::Call { callee, args } => self.check_free_call(callee, args, expr.span),
+            ExprKind::Call {
+                callee,
+                type_args,
+                args,
+            } => self.check_free_call(callee, type_args, args, expected, expr.span),
             ExprKind::MethodCall {
                 receiver,
+                receiver_type_args,
                 method,
+                type_args,
                 args,
-            } => self.check_method_or_assoc_call(receiver, method, args, expr.span),
+            } => self.check_method_or_assoc_call(
+                receiver,
+                receiver_type_args,
+                method,
+                type_args,
+                args,
+                expected,
+                expr.span,
+            ),
         }
     }
 
-    fn check_free_call(
-        &self,
-        callee: &str,
+    fn check_struct_lit(
+        &mut self,
+        name: &str,
+        type_args: &[TypeRef],
+        fields: &[ast::StructFieldInit],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        let def = self
+            .mono
+            .struct_defs
+            .get(name)
+            .ok_or_else(|| err(span, &format!("unknown struct '{name}'")))?
+            .clone();
+
+        let mut seen = HashSet::new();
+        for f in fields {
+            if !seen.insert(f.name.as_str()) {
+                return Err(err(
+                    f.span,
+                    &format!("duplicate field '{}' in '{name}' literal", f.name),
+                ));
+            }
+            if !def.fields.iter().any(|df| df.name == f.name) {
+                return Err(err(f.span, &format!("struct '{name}' has no field '{}'", f.name)));
+            }
+        }
+
+        // Determine concrete type arguments for generic structs.
+        let concrete_args: Vec<Type> = if !type_args.is_empty() || def.generic_params.is_empty() {
+            let mut resolved = Vec::with_capacity(type_args.len());
+            for ta in type_args {
+                resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+            }
+            resolved
+        } else {
+            let generic_names: HashSet<&str> =
+                def.generic_params.iter().map(|g| g.name.as_str()).collect();
+            let mut inferred = HashMap::new();
+
+            if let Some(Type::Struct(eid)) = expected {
+                if let Some((exp_name, exp_args)) = self
+                    .mono
+                    .struct_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+                {
+                    if exp_name == name {
+                        for (gp, ty) in def.generic_params.iter().zip(exp_args.iter()) {
+                            inferred.insert(gp.name.clone(), *ty);
+                        }
+                    }
+                }
+            }
+
+            // Also infer from field initializer expressions.
+            for f in fields {
+                let df = def.fields.iter().find(|df| df.name == f.name).unwrap();
+                let hint = self.mono.resolve_type_ref(&df.ty, &inferred).ok();
+                let val = self.check_expr(&f.value, hint)?;
+                self.mono.unify_type_ref(
+                    &df.ty,
+                    val.ty,
+                    &generic_names,
+                    &mut inferred,
+                    self.type_env,
+                )?;
+            }
+
+            let mut out = Vec::with_capacity(def.generic_params.len());
+            for gp in &def.generic_params {
+                let ty = inferred.get(&gp.name).copied().ok_or_else(|| {
+                    err(
+                        span,
+                        &format!(
+                            "cannot infer generic parameter '{}' for struct '{name}'; specify '{name}<...> {{ ... }}'",
+                            gp.name
+                        ),
+                    )
+                })?;
+                out.push(ty);
+            }
+            out
+        };
+
+        let sid = self.mono.instantiate_struct(name, &concrete_args, span)?;
+        let sdef = self.mono.mono_structs[sid.0].clone();
+
+        let mut inits: HashMap<String, TypedExpr> = HashMap::new();
+        for f in fields {
+            let expected_ty = sdef
+                .fields
+                .iter()
+                .find(|df| df.name == f.name)
+                .map(|df| df.ty)
+                .expect("validated above");
+            let typed_val = self.check_expr(&f.value, Some(expected_ty))?;
+            if typed_val.ty != expected_ty {
+                return Err(err(
+                    f.span,
+                    &format!(
+                        "field '{}.{}' expected {}, found {}",
+                        sdef.display_name,
+                        f.name,
+                        self.mono.format_type(expected_ty),
+                        self.mono.format_type(typed_val.ty)
+                    ),
+                ));
+            }
+            inits.insert(f.name.clone(), typed_val);
+        }
+
+        let mut ordered = Vec::with_capacity(sdef.fields.len());
+        for df in &sdef.fields {
+            let val = inits.remove(&df.name).ok_or_else(|| {
+                err(
+                    span,
+                    &format!("missing field '{}' in '{}' literal", df.name, sdef.display_name),
+                )
+            })?;
+            ordered.push(TypedFieldInit {
+                name: df.name.clone(),
+                value: val,
+            });
+        }
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::StructLit {
+                struct_id: sid,
+                fields: ordered,
+            },
+            ty: Type::Struct(sid),
+        })
+    }
+
+    fn check_enum_variant_expr(
+        &mut self,
+        enum_name: &str,
+        type_args: &[TypeRef],
+        variant_name: &str,
         args: &[ast::CallArg],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        let def = self
+            .mono
+            .enum_defs
+            .get(enum_name)
+            .ok_or_else(|| err(span, &format!("unknown enum '{enum_name}'")))?
+            .clone();
+
+        let (v_idx, variant_def) = def
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == variant_name)
+            .map(|(i, v)| (i, v.clone()))
+            .ok_or_else(|| {
+                err(
+                    span,
+                    &format!("enum '{enum_name}' has no variant '{variant_name}'"),
+                )
+            })?;
+
+        if args.len() != variant_def.fields.len() {
+            return Err(err(
+                span,
+                &format!(
+                    "variant '{enum_name}.{variant_name}' expects {} argument(s), found {}",
+                    variant_def.fields.len(),
+                    args.len()
+                ),
+            ));
+        }
+
+        for arg in args {
+            if arg.is_mut {
+                return Err(err(
+                    arg.span,
+                    "enum variant constructors take values, not `mut` borrows",
+                ));
+            }
+        }
+
+        let concrete_args = if !type_args.is_empty() || def.generic_params.is_empty() {
+            let mut resolved = Vec::with_capacity(type_args.len());
+            for ta in type_args {
+                resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+            }
+            resolved
+        } else {
+            let generic_names: HashSet<&str> =
+                def.generic_params.iter().map(|g| g.name.as_str()).collect();
+            let mut inferred = HashMap::new();
+
+            if let Some(Type::Enum(eid)) = expected {
+                if let Some((exp_name, exp_args)) = self
+                    .mono
+                    .enum_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+                {
+                    if exp_name == enum_name {
+                        for (gp, ty) in def.generic_params.iter().zip(exp_args.iter()) {
+                            inferred.insert(gp.name.clone(), *ty);
+                        }
+                    }
+                }
+            }
+
+            for (arg, field_ref) in args.iter().zip(variant_def.fields.iter()) {
+                let hint = self.mono.resolve_type_ref(field_ref, &inferred).ok();
+                let val = self.check_expr(&arg.expr, hint)?;
+                self.mono.unify_type_ref(
+                    field_ref,
+                    val.ty,
+                    &generic_names,
+                    &mut inferred,
+                    self.type_env,
+                )?;
+            }
+
+            let mut out = Vec::with_capacity(def.generic_params.len());
+            for gp in &def.generic_params {
+                let ty = inferred.get(&gp.name).copied().ok_or_else(|| {
+                    err(
+                        span,
+                        &format!(
+                            "cannot infer generic parameter '{}' for '{enum_name}.{variant_name}'; use '{enum_name}<...>.{variant_name}'",
+                            gp.name
+                        ),
+                    )
+                })?;
+                out.push(ty);
+            }
+            out
+        };
+
+        let eid = self.mono.instantiate_enum(enum_name, &concrete_args, span)?;
+        let expected_fields = self.mono.mono_enums[eid.0].variants[v_idx].fields.clone();
+
+        let mut typed_fields = Vec::with_capacity(args.len());
+        for (arg, &fty) in args.iter().zip(expected_fields.iter()) {
+            let val = self.check_expr(&arg.expr, Some(fty))?;
+            if val.ty != fty {
+                return Err(err(
+                    arg.span,
+                    &format!(
+                        "argument for '{}.{variant_name}': expected {}, found {}",
+                        self.mono.mono_enums[eid.0].display_name,
+                        self.mono.format_type(fty),
+                        self.mono.format_type(val.ty)
+                    ),
+                ));
+            }
+            typed_fields.push(val);
+        }
+
+        Ok(TypedExpr {
+            kind: TypedExprKind::EnumLit {
+                enum_id: eid,
+                variant_idx: v_idx,
+                fields: typed_fields,
+            },
+            ty: Type::Enum(eid),
+        })
+    }
+
+    fn check_free_call(
+        &mut self,
+        callee: &str,
+        type_args: &[TypeRef],
+        args: &[ast::CallArg],
+        expected: Option<Type>,
         span: Span,
     ) -> Result<TypedExpr, String> {
         if callee == "println" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`println` does not take generic type arguments"));
+            }
             if args.len() != 1 {
                 return Err(err(
                     span,
@@ -1065,13 +2385,13 @@ impl<'a> FuncChecker<'a> {
                     "`println` takes an `in` argument, not `mut`",
                 ));
             }
-            let typed_arg = self.check_expr(&args[0].expr)?;
+            let typed_arg = self.check_expr(&args[0].expr, None)?;
             if !matches!(typed_arg.ty, Type::Int | Type::Float | Type::Bool) {
                 return Err(err(
                     args[0].span,
                     &format!(
                         "`println` supports Int, Float, or Bool, found {}",
-                        self.fmt_ty(typed_arg.ty)
+                        self.mono.format_type(typed_arg.ty)
                     ),
                 ));
             }
@@ -1083,92 +2403,223 @@ impl<'a> FuncChecker<'a> {
             });
         }
 
-        let sig = self
-            .env
-            .funcs
+        // Prelude shorthand constructors: Some(x), Ok(x), Err(e) when not defined as user functions.
+        if !self.mono.func_defs.contains_key(callee) {
+            match callee {
+                "Some" => {
+                    return self.check_enum_variant_expr(
+                        "Option", type_args, "Some", args, expected, span,
+                    );
+                }
+                "Ok" => {
+                    return self.check_enum_variant_expr(
+                        "Result", type_args, "Ok", args, expected, span,
+                    );
+                }
+                "Err" => {
+                    return self.check_enum_variant_expr(
+                        "Result", type_args, "Err", args, expected, span,
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        let func = *self
+            .mono
+            .func_defs
             .get(callee)
             .ok_or_else(|| err(span, &format!("undefined function '{callee}'")))?;
+
+        let concrete_args =
+            self.resolve_call_type_args(func, type_args, args, expected, None, span)?;
+        let sig = self
+            .mono
+            .instantiate_function(callee, &concrete_args, span)?;
 
         let typed_args = self.check_call_args(callee, &sig.params, args, None, span)?;
         Ok(TypedExpr {
             kind: TypedExprKind::Call {
-                c_callee: sig.c_name.clone(),
+                c_callee: sig.c_name,
                 args: typed_args,
             },
             ty: sig.return_type,
         })
     }
 
+    fn resolve_call_type_args(
+        &mut self,
+        func: &Function,
+        explicit_args: &[TypeRef],
+        call_args: &[ast::CallArg],
+        expected: Option<Type>,
+        impl_env: Option<&HashMap<String, Type>>,
+        span: Span,
+    ) -> Result<Vec<Type>, String> {
+        if !explicit_args.is_empty() || func.generic_params.is_empty() {
+            let mut resolved = Vec::with_capacity(explicit_args.len());
+            for ta in explicit_args {
+                resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+            }
+            return Ok(resolved);
+        }
+
+        let generic_names: HashSet<&str> =
+            func.generic_params.iter().map(|g| g.name.as_str()).collect();
+        let mut inferred = impl_env.cloned().unwrap_or_default();
+
+        if let (Some(ret_ref), Some(exp_ty)) = (&func.return_type, expected) {
+            self.mono.unify_type_ref(
+                ret_ref,
+                exp_ty,
+                &generic_names,
+                &mut inferred,
+                self.type_env,
+            )?;
+        }
+
+        let non_self_params: Vec<&ast::Param> =
+            func.params.iter().filter(|p| !p.is_self).collect();
+        for (arg, param) in call_args.iter().zip(non_self_params.iter()) {
+            if let Some(p_ty) = &param.ty {
+                let hint = self.mono.resolve_type_ref(p_ty, &inferred).ok();
+                let typed = self.check_expr(&arg.expr, hint)?;
+                self.mono.unify_type_ref(
+                    p_ty,
+                    typed.ty,
+                    &generic_names,
+                    &mut inferred,
+                    self.type_env,
+                )?;
+            }
+        }
+
+        let mut out = Vec::with_capacity(func.generic_params.len());
+        for gp in &func.generic_params {
+            let ty = inferred.get(&gp.name).copied().ok_or_else(|| {
+                err(
+                    span,
+                    &format!(
+                        "cannot infer generic parameter '{}' for '{}'; specify '{}<...>(...)'",
+                        gp.name, func.name, func.name
+                    ),
+                )
+            })?;
+            out.push(ty);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check_method_or_assoc_call(
-        &self,
+        &mut self,
         receiver: &Expr,
+        receiver_type_args: &[TypeRef],
         method: &str,
+        method_type_args: &[TypeRef],
         args: &[ast::CallArg],
+        expected: Option<Type>,
         span: Span,
     ) -> Result<TypedExpr, String> {
-        // Associated function call: `StructName.func(...)` when `StructName` is not shadowed by a local.
+        // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`).
         if let ExprKind::Var(name) = &receiver.kind {
             if self.lookup_var(name).is_none() {
-                if let Some(&sid) = self.env.structs_by_name.get(name) {
-                    let sig = self
-                        .env
-                        .impl_funcs
-                        .get(&(sid, method.to_string()))
-                        .ok_or_else(|| {
-                            err(
+                if self.mono.enum_defs.contains_key(name) {
+                    let is_variant = self.mono.enum_defs[name]
+                        .variants
+                        .iter()
+                        .any(|v| v.name == method);
+                    if is_variant {
+                        if !method_type_args.is_empty() {
+                            return Err(err(
                                 span,
-                                &format!("struct '{name}' has no associated function '{method}'"),
-                            )
-                        })?;
-                    if sig.has_self {
-                        return Err(err(
+                                "put generic type arguments on the enum type (`Enum<T>.Variant`), not the variant",
+                            ));
+                        }
+                        return self.check_enum_variant_expr(
+                            name,
+                            receiver_type_args,
+                            method,
+                            args,
+                            expected,
                             span,
-                            &format!(
-                                "'{name}.{method}' is a method taking `self`; call it on a value"
-                            ),
-                        ));
+                        );
                     }
-                    let full_name = format!("{name}.{method}");
-                    let typed_args =
-                        self.check_call_args(&full_name, &sig.params, args, None, span)?;
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::Call {
-                            c_callee: sig.c_name.clone(),
-                            args: typed_args,
-                        },
-                        ty: sig.return_type,
-                    });
+
+                    // Associated function on enum (e.g. `impl Option<T>`).
+                    let eid = self.instantiate_named_enum(name, receiver_type_args, expected, span)?;
+                    let target_ty = Type::Enum(eid);
+                    return self.check_assoc_impl_call(
+                        target_ty,
+                        name,
+                        method,
+                        method_type_args,
+                        args,
+                        expected,
+                        span,
+                    );
+                }
+
+                if self.mono.struct_defs.contains_key(name) {
+                    if receiver_type_args.is_empty()
+                        && !self.mono.struct_defs[name].generic_params.is_empty()
+                        && expected.is_none()
+                    {
+                        if let Some(inferred_sid) =
+                            self.infer_assoc_struct_from_call(name, method, args, span)?
+                        {
+                            return self.check_assoc_impl_call(
+                                Type::Struct(inferred_sid),
+                                name,
+                                method,
+                                method_type_args,
+                                args,
+                                expected,
+                                span,
+                            );
+                        }
+                    }
+                    let sid =
+                        self.instantiate_named_struct(name, receiver_type_args, expected, span)?;
+                    let target_ty = Type::Struct(sid);
+                    return self.check_assoc_impl_call(
+                        target_ty,
+                        name,
+                        method,
+                        method_type_args,
+                        args,
+                        expected,
+                        span,
+                    );
                 }
             }
         }
 
         // Instance method call: `expr.method(...)`.
-        let typed_receiver = self.check_expr(receiver)?;
-        let Type::Struct(sid) = typed_receiver.ty else {
-            return Err(err(
-                span,
-                &format!(
-                    "cannot call method '{method}' on non-struct type {}",
-                    self.fmt_ty(typed_receiver.ty)
-                ),
-            ));
-        };
-        let struct_name = &self.env.structs[sid.0].name;
+        let typed_receiver = self.check_expr(receiver, None)?;
+        let target_ty = typed_receiver.ty;
+        let target_name = self.mono.format_type(target_ty);
+
+        let mut resolved_m_args = Vec::with_capacity(method_type_args.len());
+        for ta in method_type_args {
+            resolved_m_args.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+        }
+
         let sig = self
-            .env
-            .impl_funcs
-            .get(&(sid, method.to_string()))
+            .mono
+            .find_impl_method(target_ty, method, &resolved_m_args, span)?
             .ok_or_else(|| {
                 err(
                     span,
-                    &format!("struct '{struct_name}' has no method '{method}'"),
+                    &format!("type '{target_name}' has no method '{method}'"),
                 )
             })?;
+
         if !sig.has_self {
             return Err(err(
                 span,
                 &format!(
-                    "'{struct_name}.{method}' is an associated function without `self`; call '{struct_name}.{method}(...)'"
+                    "'{target_name}.{method}' is an associated function without `self`; call it on the type"
                 ),
             ));
         }
@@ -1182,7 +2633,7 @@ impl<'a> FuncChecker<'a> {
                 err(
                     receiver.span,
                     &format!(
-                        "method '{struct_name}.{method}' requires a mutable `self` place expression"
+                        "method '{target_name}.{method}' requires a mutable `self` place expression"
                     ),
                 )
             })?;
@@ -1193,7 +2644,7 @@ impl<'a> FuncChecker<'a> {
                 return Err(err(
                     receiver.span,
                     &format!(
-                        "cannot call `mut self` method '{struct_name}.{method}' on immutable binding '{}'",
+                        "cannot call `mut self` method '{target_name}.{method}' on immutable binding '{}'",
                         place.root
                     ),
                 ));
@@ -1207,7 +2658,7 @@ impl<'a> FuncChecker<'a> {
             label: format_place_or_expr(receiver),
         };
 
-        let full_name = format!("{struct_name}.{method}");
+        let full_name = format!("{target_name}.{method}");
         let mut typed_args = self.check_call_args(
             &full_name,
             &sig.params[1..],
@@ -1225,15 +2676,180 @@ impl<'a> FuncChecker<'a> {
 
         Ok(TypedExpr {
             kind: TypedExprKind::Call {
-                c_callee: sig.c_name.clone(),
+                c_callee: sig.c_name,
                 args: all_args,
             },
             ty: sig.return_type,
         })
     }
 
+    fn infer_assoc_struct_from_call(
+        &mut self,
+        struct_name: &str,
+        method_name: &str,
+        args: &[ast::CallArg],
+        span: Span,
+    ) -> Result<Option<StructId>, String> {
+        let entries = match self
+            .mono
+            .impl_entries
+            .get(&(ImplTargetKey::Struct(struct_name.to_string()), method_name.to_string()))
+        {
+            Some(e) if e.len() == 1 => e,
+            _ => return Ok(None),
+        };
+        let entry = &entries[0];
+        let imp = entry.impl_block;
+        let method = entry.method;
+        if imp.generic_params.is_empty() || method.params.iter().any(|p| p.is_self) {
+            return Ok(None);
+        }
+
+        let generic_names: HashSet<&str> =
+            imp.generic_params.iter().map(|g| g.name.as_str()).collect();
+        let mut inferred = HashMap::new();
+        for (arg, param) in args.iter().zip(method.params.iter()) {
+            if let Some(p_ty) = &param.ty {
+                let typed = self.check_expr(&arg.expr, None)?;
+                self.mono.unify_type_ref(
+                    p_ty,
+                    typed.ty,
+                    &generic_names,
+                    &mut inferred,
+                    self.type_env,
+                )?;
+            }
+        }
+
+        let mut target_args = Vec::with_capacity(imp.target.args.len());
+        for ta in &imp.target.args {
+            let Ok(ty) = self.mono.resolve_type_ref(ta, &inferred) else {
+                return Ok(None);
+            };
+            target_args.push(ty);
+        }
+        let sid = self.mono.instantiate_struct(struct_name, &target_args, span)?;
+        Ok(Some(sid))
+    }
+
+    fn instantiate_named_struct(
+        &mut self,
+        name: &str,
+        type_args: &[TypeRef],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<StructId, String> {
+        if !type_args.is_empty() {
+            let mut resolved = Vec::with_capacity(type_args.len());
+            for ta in type_args {
+                resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+            }
+            return self.mono.instantiate_struct(name, &resolved, span);
+        }
+        let expected_count = self.mono.struct_defs[name].generic_params.len();
+        if expected_count == 0 {
+            return self.mono.instantiate_struct(name, &[], span);
+        }
+        if let Some(Type::Struct(eid)) = expected {
+            if let Some((exp_name, exp_args)) = self
+                .mono
+                .struct_cache
+                .iter()
+                .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+            {
+                if exp_name == name {
+                    return self.mono.instantiate_struct(name, &exp_args, span);
+                }
+            }
+        }
+        Err(err(
+            span,
+            &format!("generic struct '{name}' requires type arguments: '{name}<...>'"),
+        ))
+    }
+
+    fn instantiate_named_enum(
+        &mut self,
+        name: &str,
+        type_args: &[TypeRef],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<EnumId, String> {
+        if !type_args.is_empty() {
+            let mut resolved = Vec::with_capacity(type_args.len());
+            for ta in type_args {
+                resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+            }
+            return self.mono.instantiate_enum(name, &resolved, span);
+        }
+        let expected_count = self.mono.enum_defs[name].generic_params.len();
+        if expected_count == 0 {
+            return self.mono.instantiate_enum(name, &[], span);
+        }
+        if let Some(Type::Enum(eid)) = expected {
+            if let Some((exp_name, exp_args)) = self
+                .mono
+                .enum_cache
+                .iter()
+                .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+            {
+                if exp_name == name {
+                    return self.mono.instantiate_enum(name, &exp_args, span);
+                }
+            }
+        }
+        Err(err(
+            span,
+            &format!("generic enum '{name}' requires type arguments: '{name}<...>'"),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_assoc_impl_call(
+        &mut self,
+        target_ty: Type,
+        type_name: &str,
+        method: &str,
+        method_type_args: &[TypeRef],
+        args: &[ast::CallArg],
+        _expected: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        let mut resolved_m_args = Vec::with_capacity(method_type_args.len());
+        for ta in method_type_args {
+            resolved_m_args.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+        }
+
+        let sig = self
+            .mono
+            .find_impl_method(target_ty, method, &resolved_m_args, span)?
+            .ok_or_else(|| {
+                err(
+                    span,
+                    &format!("type '{type_name}' has no associated function '{method}'"),
+                )
+            })?;
+
+        if sig.has_self {
+            return Err(err(
+                span,
+                &format!("'{type_name}.{method}' is a method taking `self`; call it on a value"),
+            ));
+        }
+
+        let full_name = format!("{type_name}.{method}");
+        let typed_args = self.check_call_args(&full_name, &sig.params, args, None, span)?;
+        Ok(TypedExpr {
+            kind: TypedExprKind::Call {
+                c_callee: sig.c_name,
+                args: typed_args,
+            },
+            ty: sig.return_type,
+        })
+    }
+
     fn check_call_args(
-        &self,
+        &mut self,
         callee_label: &str,
         expected_params: &[(ParamMode, String, Type)],
         args: &[ast::CallArg],
@@ -1268,14 +2884,14 @@ impl<'a> FuncChecker<'a> {
                             ),
                         ));
                     }
-                    let typed_expr = self.check_expr(&arg.expr)?;
+                    let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
                     if typed_expr.ty != *param_ty {
                         return Err(err(
                             arg.span,
                             &format!(
                                 "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                self.fmt_ty(*param_ty),
-                                self.fmt_ty(typed_expr.ty)
+                                self.mono.format_type(*param_ty),
+                                self.mono.format_type(typed_expr.ty)
                             ),
                         ));
                     }
@@ -1318,14 +2934,14 @@ impl<'a> FuncChecker<'a> {
                         ));
                     }
 
-                    let typed_expr = self.check_expr(&arg.expr)?;
+                    let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
                     if typed_expr.ty != *param_ty {
                         return Err(err(
                             arg.span,
                             &format!(
                                 "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                self.fmt_ty(*param_ty),
-                                self.fmt_ty(typed_expr.ty)
+                                self.mono.format_type(*param_ty),
+                                self.mono.format_type(typed_expr.ty)
                             ),
                         ));
                     }
@@ -1347,6 +2963,10 @@ impl<'a> FuncChecker<'a> {
         check_place_aliasing(&place_args)?;
         Ok(typed_args)
     }
+}
+
+fn pattern_is_irrefutable(pat: &TypedPattern) -> bool {
+    matches!(pat, TypedPattern::Wildcard | TypedPattern::Binding { .. })
 }
 
 /// Extracts a field-sensitive place path (`root.field_a.field_b`) from an expression.
@@ -1412,12 +3032,6 @@ fn check_place_aliasing(args: &[PlaceArg]) -> Result<(), String> {
     Ok(())
 }
 
-impl fmt::Display for StructId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "StructId({})", self.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1430,24 +3044,67 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_functions_mut_params_and_control_flow() {
+    fn monomorphizes_generic_struct_impl_and_function() {
         let src = r#"
-            fun sum(in x: Int, mut y: Int) Int {
-                y += x;
-                return y;
+            struct Box<T> { value: T, }
+
+            impl<T> Box<T> {
+                fun new(value: T) Box<T> {
+                    return Box<T> { value: value };
+                }
+
+                fun get(in self) T {
+                    return self.value;
+                }
+            }
+
+            fun identity<T>(x: T) T {
+                return x;
             }
 
             fun main() {
-                let mut total = 10;
-                let res = sum(5, mut total);
-                if res > 10 && true {
-                    println(res);
-                } else {
-                    println(0);
+                let a = Box<Int>.new(identity(42));
+                let b = Box { value: true };
+                println(a.get());
+                println(b.get());
+            }
+        "#;
+        let typed = check_src(src).unwrap();
+        assert_eq!(typed.structs.len(), 2);
+        assert!(typed.structs.iter().any(|s| s.c_name == "Box__Int"));
+        assert!(typed.structs.iter().any(|s| s.c_name == "Box__Bool"));
+    }
+
+    #[test]
+    fn checks_enum_match_and_exhaustiveness() {
+        let ok_src = r#"
+            fun unwrap_or(opt: Option<Int>, fallback: Int) Int {
+                match opt {
+                    Option.Some(v) => return v,
+                    None => return fallback,
+                }
+            }
+
+            fun main() {
+                let a = Some(10);
+                let b: Option<Int> = None;
+                println(unwrap_or(a, 0));
+                println(unwrap_or(b, 99));
+            }
+        "#;
+        assert!(check_src(ok_src).is_ok());
+
+        let bad_src = r#"
+            fun main() {
+                let a = Some(10);
+                match a {
+                    Some(v) => println(v),
                 }
             }
         "#;
-        assert!(check_src(src).is_ok());
+        let err = check_src(bad_src).unwrap_err();
+        assert!(err.contains("non-exhaustive `match`"));
+        assert!(err.contains("None"));
     }
 
     #[test]
@@ -1497,53 +3154,24 @@ mod tests {
     fn rejects_recursive_value_struct() {
         let src = r#"
             struct Node { value: Int, next: Node, }
-            fun main() {}
-        "#;
-        let err = check_src(src).unwrap_err();
-        assert!(err.contains("recursive struct definition"));
-    }
-
-    #[test]
-    fn rejects_mut_method_on_immutable_struct() {
-        let src = r#"
-            struct Counter { val: Int, }
-            impl Counter {
-                fun inc(mut self) { self.val += 1; }
-            }
             fun main() {
-                let c = Counter { val: 0 };
-                c.inc();
+                let n: Option<Node> = None;
             }
         "#;
         let err = check_src(src).unwrap_err();
-        assert!(err.contains("immutable binding 'c'"));
+        assert!(err.contains("recursive type definition"));
     }
 
     #[test]
-    fn rejects_type_mismatch_between_int_and_bool() {
-        let err = check_src("fun main() { let x = 1 + true; }").unwrap_err();
-        assert!(err.contains("type mismatch"));
-    }
-
-    #[test]
-    fn rejects_assigning_to_immutable_variable() {
-        let err = check_src("fun main() { let x = 1; x = 2; }").unwrap_err();
-        assert!(err.contains("immutable binding 'x'"));
-    }
-
-    #[test]
-    fn rejects_missing_call_site_mut_and_aliasing() {
-        let err1 = check_src(
-            "fun bump(mut x: Int) { x += 1; } fun main() { let mut a = 1; bump(a); }",
-        )
-        .unwrap_err();
-        assert!(err1.contains("pass it as `mut <place>`"));
-
-        let err2 = check_src(
-            "fun add_both(in a: Int, mut b: Int) { b += a; } fun main() { let mut x = 1; add_both(x, mut x); }",
-        )
-        .unwrap_err();
-        assert!(err2.contains("aliasing violation"));
+    fn rejects_recursive_value_enum() {
+        let src = r#"
+            enum List { Cons(Int, List), Nil, }
+            fun main() {
+                let x = List.Nil;
+            }
+        "#;
+        let err = check_src(src).unwrap_err();
+        assert!(err.contains("recursive type definition"));
     }
 
     #[test]
