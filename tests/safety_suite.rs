@@ -31,7 +31,7 @@ fn assert_compile_fails(name: &str, src: &str, expected_fragment: &str) {
     }
 }
 
-fn compile_and_run_asan(src: &str) -> Output {
+fn compile_and_run_with_sanitizer(src: &str, sanitizer_flag: &str) -> Output {
     let c_code = compile_to_c(src).unwrap_or_else(|e| {
         panic!("expected program to compile, got error: {e}\nSource:\n{src}");
     });
@@ -48,23 +48,23 @@ fn compile_and_run_asan(src: &str) -> Output {
 
     fs::write(&c_path, &c_code).expect("write temp C");
 
-    let cc_out = Command::new("clang")
-        .args([
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-        ])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("invoke clang");
+    let mut cmd = Command::new("clang");
+    cmd.args([
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        sanitizer_flag,
+        "-fno-omit-frame-pointer",
+    ]);
+    cmd.arg(&c_path).arg("-o").arg(&bin_path);
+    if c_code.contains("<pthread.h>") {
+        cmd.arg("-lpthread");
+    }
+    let cc_out = cmd.output().expect("invoke clang");
 
     assert!(
         cc_out.status.success(),
-        "clang ASan/UBSan build failed:\nstderr: {}\nC code:\n{}",
+        "clang {sanitizer_flag} build failed:\nstderr: {}\nC code:\n{}",
         String::from_utf8_lossy(&cc_out.stderr),
         c_code
     );
@@ -72,6 +72,22 @@ fn compile_and_run_asan(src: &str) -> Output {
     Command::new(&bin_path)
         .output()
         .expect("run compiled test binary")
+}
+
+fn compile_and_run_asan(src: &str) -> Output {
+    compile_and_run_with_sanitizer(src, "-fsanitize=address,undefined")
+}
+
+fn run_tsan_ok(src: &str) -> String {
+    let out = compile_and_run_with_sanitizer(src, "-fsanitize=thread");
+    assert!(
+        out.status.success(),
+        "TSan runtime failed (status {:?}):\nstdout: {}\nstderr: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("utf8 stdout")
 }
 
 fn run_asan_ok(src: &str) -> String {
@@ -1457,4 +1473,205 @@ fn asan_shared_weak_refcounts_upgrade_downgrade_and_self_weak_drop() {
     assert_eq!(cyclic_warnings.len(), 1);
     assert!(cyclic_warnings[0].contains("potential strong reference cycle"));
     assert_eq!(run_asan_ok(cyclic_src), "42\n");
+}
+
+#[test]
+fn rejects_unsafe_concurrency_send_boundaries_clones_and_double_join() {
+    assert_compile_fails(
+        "non-Send ArenaRef capture in spawn_thread",
+        r#"
+            fun main() {
+                with Arena.new() |a| {
+                    let r = a.alloc(10);
+                    let t = spawn_thread(|| {
+                        println(1);
+                        let _ = r;
+                    });
+                    t.join();
+                }
+            }
+        "#,
+        "cannot capture non-Send value",
+    );
+    assert_compile_fails(
+        "non-Send Channel<ArenaRef<Int>>",
+        "fun main() { let ch = Channel<ArenaRef<Int>>.new(); }",
+        "must be `Send`",
+    );
+    assert_compile_fails(
+        "use-after-move of variable captured into spawn_thread",
+        r#"
+            fun main() {
+                let msg = "moved-to-thread-over-twenty-three-bytes!!".clone();
+                let t = spawn_thread(|| {
+                    println(msg);
+                });
+                println(msg);
+                t.join();
+            }
+        "#,
+        "use of moved",
+    );
+    assert_compile_fails(
+        "double join on Thread",
+        r#"
+            fun main() {
+                let t = spawn_thread(|| { return 1; });
+                println(t.join());
+                println(t.join());
+            }
+        "#,
+        "use of moved",
+    );
+    assert_compile_fails(
+        "nested aliasing lock on same Mutex",
+        r#"
+            fun main() {
+                let m = Mutex.new(1);
+                m.lock(|mut a| {
+                    m.lock(|mut b| { a += b; });
+                });
+            }
+        "#,
+        "aliasing violation",
+    );
+    assert_compile_fails(
+        "cannot clone Mutex directly",
+        "fun main() { let m = Mutex.new(1); let m2 = m.clone(); }",
+        "cannot clone `Mutex`",
+    );
+    assert_compile_fails(
+        "cannot copy non-Copy String via RwLock.get()",
+        "fun main() { let rw = RwLock.new(\"hello-world-over-twenty-three-bytes!\".clone()); println(rw.get()); }",
+        "cannot copy non-Copy",
+    );
+}
+
+#[test]
+fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
+    let locks_and_threads = r#"
+        fun spawn_worker(in shared_cnt: Shared<Mutex<Int>>, in shared_rw: Shared<RwLock<Int>>, id: Int) Thread<Int> {
+            let cnt = shared_cnt.clone();
+            let rw = shared_rw.clone();
+            return spawn_thread(|| {
+                let mut i = 0;
+                while i < 500 {
+                    cnt.with(|m| {
+                        m.lock(|mut v| { v += 1; });
+                    });
+                    i += 1;
+                }
+                let mut j = 0;
+                while j < 50 {
+                    rw.with(|r| {
+                        r.write(|mut v| { v += 1; });
+                    });
+                    j += 1;
+                }
+                return id * 10;
+            });
+        }
+
+        fun main() {
+            let counter = Shared.new(Mutex.new(0));
+            let rw = Shared.new(RwLock.new(0));
+
+            let t1 = spawn_worker(counter, rw, 1);
+            let t2 = spawn_worker(counter, rw, 2);
+            let t3 = spawn_worker(counter, rw, 3);
+            let t4 = spawn_worker(counter, rw, 4);
+
+            // Also verify unjoined Thread<String> cleans up safely without leaking.
+            let _unjoined = spawn_thread(|| {
+                return "unjoined-thread-result-over-twenty-three-bytes!".clone();
+            });
+
+            let s1 = t1.join();
+            let s2 = t2.join();
+            let s3 = t3.join();
+            let s4 = t4.join();
+            println(s1 + s2 + s3 + s4);
+
+            counter.with(|m| { println(m.get()); });
+            rw.with(|r| {
+                r.read(|v| { println(v); });
+            });
+        }
+    "#;
+
+    let expected_locks = "100\n2000\n200\n";
+    assert_eq!(run_asan_ok(locks_and_threads), expected_locks);
+    assert_eq!(run_tsan_ok(locks_and_threads), expected_locks);
+
+    let channels_src = r#"
+        fun main() {
+            // 1. Bounded Channel with producer thread and consumer thread (FIFO exact sum).
+            let bch = Channel<Int>.bounded(2);
+            let btx = bch.sender();
+            let brx = bch.receiver();
+
+            let prod = spawn_thread(|| {
+                let mut k = 1;
+                while k <= 10 {
+                    btx.send(k);
+                    k += 1;
+                }
+            });
+
+            let cons = spawn_thread(|| {
+                let mut total = 0;
+                let mut running = true;
+                while running {
+                    match brx.recv() {
+                        Some(v) => { total += v; },
+                        None => { running = false; },
+                    }
+                }
+                return total;
+            });
+
+            prod.join();
+            println(cons.join());
+
+            // 2. Unbounded MPSC Channel carrying owned heap Strings (2 producers, auto-close on Sender drop).
+            let sch = Channel<String>.new();
+            let tx1 = sch.sender();
+            let tx2 = tx1.clone();
+            let rx = sch.receiver();
+
+            let p1 = spawn_thread(|| {
+                tx1.send("msg-from-producer-1-heap-over-twenty-three-bytes!".clone());
+                tx1.send("msg-two-from-producer-1-over-twenty-three-bytes!!".clone());
+            });
+            let p2 = spawn_thread(|| {
+                tx2.send("msg-from-producer-2-heap-over-twenty-three-bytes!".clone());
+                tx2.send("msg-two-from-producer-2-over-twenty-three-bytes!!".clone());
+            });
+
+            let mut count = 0;
+            let mut active = true;
+            while active {
+                match rx.recv() {
+                    Some(msg) => {
+                        if msg.len() > 23 {
+                            count += 1;
+                        }
+                    },
+                    None => { active = false; },
+                }
+            }
+            p1.join();
+            p2.join();
+            println(count);
+
+            // 3. Ensure unread queued heap Strings drop cleanly when Channel drops.
+            let undelivered = Channel<String>.new();
+            undelivered.send("queued-but-never-received-over-twenty-three-bytes!".clone());
+            undelivered.close();
+        }
+    "#;
+
+    let expected_chan = "55\n4\n";
+    assert_eq!(run_asan_ok(channels_src), expected_chan);
+    assert_eq!(run_tsan_ok(channels_src), expected_chan);
 }

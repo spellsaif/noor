@@ -1,0 +1,55 @@
+fun main() {
+    // 1. Synchronized shared mutation with Shared<Mutex<T>> and RwLock<T>.
+    let total_hits = Shared.new(Mutex.new(0));
+    let status_lock = Shared.new(RwLock.new(10));
+
+    let h1 = total_hits.clone();
+    let s1 = status_lock.clone();
+    let worker_a = spawn_thread(|| {
+        let mut i = 0;
+        while i < 100 {
+            h1.with(|m| { m.lock(|mut n| { n += 1; }); });
+            i += 1;
+        }
+        s1.with(|r| { r.write(|mut v| { v += 5; }); });
+        return 1;
+    });
+
+    let h2 = total_hits.clone();
+    let worker_b = spawn_thread(|| {
+        let mut i = 0;
+        while i < 100 {
+            h2.with(|m| { m.lock(|mut n| { n += 1; }); });
+            i += 1;
+        }
+        return 2;
+    });
+
+    println(worker_a.join() + worker_b.join());
+    total_hits.with(|m| { println(m.get()); });
+    status_lock.with(|r| { r.read(|v| { println(v); }); });
+
+    // 2. Bounded typed Channel transferring owned heap Strings with zero copies.
+    let jobs = Channel<String>.bounded(4);
+    let tx = jobs.sender();
+    let rx = jobs.receiver();
+
+    let producer = spawn_thread(|| {
+        tx.send("job-alpha-zero-copy-thread-transfer".clone());
+        tx.send("job-beta-zero-copy-thread-transfer".clone());
+    });
+
+    let mut processed = 0;
+    let mut open = true;
+    while open {
+        match rx.recv() {
+            Some(job) => {
+                println(job);
+                processed += 1;
+            },
+            None => { open = false; },
+        }
+    }
+    producer.join();
+    println(processed);
+}
