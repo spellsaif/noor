@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
 use crate::typecheck::{
-    EnumId, ListId, MonoEnumDef, MonoListDef, MonoStructDef, StructId, Type, TypeDecl,
-    TypedCallArg, TypedExpr, TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm,
-    TypedPattern, TypedProgram, TypedStmt,
+    CallbackSig, EnumId, ListId, MonoEnumDef, MonoListDef, MonoStructDef, StructId, Type,
+    TypeDecl, TypedCallArg, TypedExpr, TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm,
+    TypedParam, TypedPattern, TypedProgram, TypedStmt,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -22,7 +22,34 @@ pub struct IrProgram {
     pub enums: Vec<MonoEnumDef>,
     pub lists: Vec<MonoListDef>,
     pub decl_order: Vec<TypeDecl>,
+    pub callbacks: Vec<IrLiftedCallback>,
     pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum IrCaptureKind {
+    Value { ty: Type, is_mut: bool },
+    Callback { sig: CallbackSig },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrCapture {
+    pub outer_c_name: String,
+    pub field_name: String,
+    pub kind: IrCaptureKind,
+    pub outer_is_mut_param: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrLiftedCallback {
+    pub id: usize,
+    pub fn_c_name: String,
+    pub env_c_type: String,
+    pub params: Vec<IrParam>,
+    pub return_type: Type,
+    pub captures: Vec<IrCapture>,
+    pub body: Vec<IrStmt>,
+    pub param_drop_flags: Vec<(FlagKey, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,11 +63,18 @@ pub struct IrFunction {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct IrParam {
-    pub local: LocalId,
-    pub c_name: String,
-    pub mode: ParamMode,
-    pub ty: Type,
+pub enum IrParam {
+    Value {
+        local: LocalId,
+        c_name: String,
+        mode: ParamMode,
+        ty: Type,
+    },
+    Callback {
+        name: String,
+        c_name: String,
+        sig: CallbackSig,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,9 +168,18 @@ pub enum IrPattern {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct IrCallArg {
-    pub mode: ParamMode,
-    pub expr: IrExpr,
+pub enum IrCallArg {
+    Value {
+        mode: ParamMode,
+        expr: IrExpr,
+    },
+    CallbackLiteral {
+        cb_id: usize,
+        captures: Vec<IrCapture>,
+    },
+    CallbackParam {
+        c_name: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -221,6 +264,17 @@ pub enum IrExprKind {
         c_callee: String,
         args: Vec<IrCallArg>,
     },
+    CallbackCall {
+        callee_c: String,
+        args: Vec<IrCallArg>,
+    },
+    ListWithPairMut {
+        list: Box<IrExpr>,
+        i: Box<IrExpr>,
+        j: Box<IrExpr>,
+        elem_ty: Type,
+        callback: Box<IrCallArg>,
+    },
     Clone {
         expr: Box<IrExpr>,
     },
@@ -260,16 +314,26 @@ struct LoopExitStates {
 }
 
 pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
+    let mut callbacks = Vec::new();
+    let mut next_cb_id = 0usize;
     let mut ir_functions = Vec::with_capacity(program.functions.len());
     for func in &program.functions {
-        ir_functions.push(lower_function(func, &program.structs, &program.enums)?);
+        ir_functions.push(lower_function(
+            func,
+            &program.structs,
+            &program.enums,
+            &mut callbacks,
+            &mut next_cb_id,
+        )?);
     }
 
+    callbacks.sort_by_key(|c| c.id);
     Ok(IrProgram {
         structs: program.structs.clone(),
         enums: program.enums.clone(),
         lists: program.lists.clone(),
         decl_order: program.decl_order.clone(),
+        callbacks,
         functions: ir_functions,
     })
 }
@@ -278,11 +342,16 @@ fn lower_function(
     func: &TypedFunction,
     structs: &[MonoStructDef],
     enums: &[MonoEnumDef],
+    callbacks_out: &mut Vec<IrLiftedCallback>,
+    next_cb_id: &mut usize,
 ) -> Result<IrFunction, String> {
     let mut ctx = LowerCtx {
         func_name: &func.name,
         structs,
         enums,
+        callbacks_out,
+        next_cb_id,
+        callback_params: HashMap::new(),
         locals: Vec::new(),
         used_c_names: HashSet::new(),
         scopes: vec![Vec::new()],
@@ -296,19 +365,33 @@ fn lower_function(
 
     let mut ir_params = Vec::with_capacity(func.params.len());
     for p in &func.params {
-        let is_borrowed = p.mode != ParamMode::Move;
-        let is_mut_param = p.mode == ParamMode::Mut;
-        let id = ctx.alloc_local(p.name.clone(), p.ty, is_borrowed, is_mut_param);
-        let c_name = ctx.locals[id.0].c_name.clone();
-        if !is_borrowed {
-            ctx.states.insert(id, InitState::Owned);
+        match p {
+            TypedParam::Value { mode, name, ty } => {
+                let is_borrowed = *mode != ParamMode::Move;
+                let is_mut_param = *mode == ParamMode::Mut;
+                let id = ctx.alloc_local(name.clone(), *ty, is_borrowed, is_mut_param);
+                let c_name = ctx.locals[id.0].c_name.clone();
+                if !is_borrowed {
+                    ctx.states.insert(id, InitState::Owned);
+                }
+                ir_params.push(IrParam::Value {
+                    local: id,
+                    c_name,
+                    mode: *mode,
+                    ty: *ty,
+                });
+            }
+            TypedParam::Callback { name, sig } => {
+                let base_c = format!("noor_{name}");
+                ctx.used_c_names.insert(base_c.clone());
+                ctx.callback_params.insert(name.clone(), base_c.clone());
+                ir_params.push(IrParam::Callback {
+                    name: name.clone(),
+                    c_name: base_c,
+                    sig: sig.clone(),
+                });
+            }
         }
-        ir_params.push(IrParam {
-            local: id,
-            c_name,
-            mode: p.mode,
-            ty: p.ty,
-        });
     }
 
     let (mut body, terminated) = ctx.lower_block(&func.body, false)?;
@@ -327,10 +410,12 @@ fn lower_function(
 
     let mut param_drop_flags = Vec::new();
     for p in &ir_params {
-        if p.mode == ParamMode::Move {
-            for (fk, fname) in ctx.all_flag_decls_for_local(p.local) {
-                if active_flags.contains(&fname) {
-                    param_drop_flags.push((fk, fname));
+        if let IrParam::Value { local, mode, .. } = p {
+            if *mode == ParamMode::Move {
+                for (fk, fname) in ctx.all_flag_decls_for_local(*local) {
+                    if active_flags.contains(&fname) {
+                        param_drop_flags.push((fk, fname));
+                    }
                 }
             }
         }
@@ -351,6 +436,9 @@ struct LowerCtx<'a> {
     func_name: &'a str,
     structs: &'a [MonoStructDef],
     enums: &'a [MonoEnumDef],
+    callbacks_out: &'a mut Vec<IrLiftedCallback>,
+    next_cb_id: &'a mut usize,
+    callback_params: HashMap<String, String>,
     locals: Vec<LocalMeta>,
     used_c_names: HashSet<String>,
     scopes: Vec<Vec<LocalId>>,
@@ -639,6 +727,8 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
 
+                    let is_borrowed_target = self.locals[place.local.0].is_borrowed_param;
+                    let drop_old = is_borrowed_target && self.type_needs_drop(target.ty);
                     let mut t_pre = Vec::new();
                     let mut t_post = Vec::new();
                     let ir_target =
@@ -649,7 +739,7 @@ impl<'a> LowerCtx<'a> {
                         target: ir_target,
                         op: *op,
                         value: ir_val,
-                        drop_old: false,
+                        drop_old,
                     });
                     out.extend(temp_drops);
                 } else {
@@ -658,6 +748,8 @@ impl<'a> LowerCtx<'a> {
                         self.lower_expr(value, false, &mut pre, &mut post_writes, &mut temp_drops)?;
                     out.extend(pre);
                     out.extend(post_writes);
+                    let is_borrowed_target = self.locals[place.local.0].is_borrowed_param;
+                    let drop_old = is_borrowed_target && self.type_needs_drop(target.ty);
                     let mut t_pre = Vec::new();
                     let mut t_post = Vec::new();
                     let ir_target =
@@ -668,7 +760,7 @@ impl<'a> LowerCtx<'a> {
                         target: ir_target,
                         op: *op,
                         value: ir_val,
-                        drop_old: false,
+                        drop_old,
                     });
                     out.extend(temp_drops);
                 }
@@ -1121,7 +1213,7 @@ impl<'a> LowerCtx<'a> {
             self.scopes.push(Vec::new());
             self.name_scopes.push(HashMap::new());
 
-            let ir_pat = self.lower_pattern(&arm.pattern, moves_scrutinee);
+            let ir_pat = self.lower_pattern(&arm.pattern, expr.ty, moves_scrutinee);
             let (mut arm_body, arm_term) = self.lower_block(&arm.body, false)?;
             let arm_locals = self.scopes.pop().unwrap();
             self.name_scopes.pop().unwrap();
@@ -1179,9 +1271,29 @@ impl<'a> LowerCtx<'a> {
         Ok(all_term)
     }
 
-    fn lower_pattern(&mut self, pat: &TypedPattern, moves_scrutinee: bool) -> IrPattern {
+    fn lower_pattern(
+        &mut self,
+        pat: &TypedPattern,
+        expected_ty: Type,
+        moves_scrutinee: bool,
+    ) -> IrPattern {
         match pat {
-            TypedPattern::Wildcard => IrPattern::Wildcard,
+            TypedPattern::Wildcard => {
+                if moves_scrutinee && self.type_needs_drop(expected_ty) {
+                    let wild_name = self.next_temp_name("__wild");
+                    let id = self.alloc_local(wild_name, expected_ty, false, false);
+                    let c_name = self.locals[id.0].c_name.clone();
+                    self.states.insert(id, InitState::Owned);
+                    IrPattern::Binding {
+                        local: id,
+                        c_name,
+                        ty: expected_ty,
+                        moved_in: true,
+                    }
+                } else {
+                    IrPattern::Wildcard
+                }
+            }
             TypedPattern::Int(n) => IrPattern::Int(*n),
             TypedPattern::Bool(b) => IrPattern::Bool(*b),
             TypedPattern::Binding { name, ty } => {
@@ -1202,14 +1314,18 @@ impl<'a> LowerCtx<'a> {
                 enum_id,
                 variant_idx,
                 bindings,
-            } => IrPattern::Variant {
-                enum_id: *enum_id,
-                variant_idx: *variant_idx,
-                bindings: bindings
-                    .iter()
-                    .map(|b| self.lower_pattern(b, moves_scrutinee))
-                    .collect(),
-            },
+            } => {
+                let field_types = self.enums[enum_id.0].variants[*variant_idx].fields.clone();
+                IrPattern::Variant {
+                    enum_id: *enum_id,
+                    variant_idx: *variant_idx,
+                    bindings: bindings
+                        .iter()
+                        .zip(field_types.iter())
+                        .map(|(b, &fty)| self.lower_pattern(b, fty, moves_scrutinee))
+                        .collect(),
+                }
+            }
         }
     }
 
@@ -1379,6 +1495,34 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::ListWithPairMut {
+                list,
+                i,
+                j,
+                elem_ty,
+                callback,
+            } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_i = self.lower_expr(i, false, pre, post_writes, temp_drops)?;
+                let ir_j = self.lower_expr(j, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::ListWithPairMut {
+                    list: Box::new(ir_list),
+                    i: Box::new(ir_i),
+                    j: Box::new(ir_j),
+                    elem_ty: *elem_ty,
+                    callback: Box::new(ir_cb),
+                }
+            }
+
             TypedExprKind::Move { expr: inner } => {
                 return self.lower_expr(inner, true, pre, post_writes, temp_drops);
             }
@@ -1456,33 +1600,29 @@ impl<'a> LowerCtx<'a> {
 
             TypedExprKind::Call { c_callee, args } => {
                 is_owned_rvalue = true;
-                let mut ir_args = Vec::with_capacity(args.len());
-                for TypedCallArg { mode, expr: arg_expr } in args {
-                    if *mode == ParamMode::Mut {
-                        if let Some((root, has_index)) = self.extract_root_for_assign(arg_expr) {
-                            if !has_index
-                                && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0
-                                && !self.locals[root.0].is_mut_param
-                            {
-                                return Err(format!(
-                                    "in function '{}': cannot pass '{}' as `mut` while it is borrowed by a `for` loop",
-                                    self.func_name, self.locals[root.0].name
-                                ));
-                            }
-                        }
-                    }
-                    let consume = *mode == ParamMode::Move && !arg_expr.ty.is_copy();
-                    let ir_arg =
-                        self.lower_expr(arg_expr, consume, pre, post_writes, temp_drops)?;
-                    ir_args.push(IrCallArg {
-                        mode: *mode,
-                        expr: ir_arg,
-                    });
-                }
+                let ir_args = self.lower_call_args(args, pre, post_writes, temp_drops)?;
                 IrExprKind::Call {
                     c_callee: c_callee.clone(),
                     args: ir_args,
                 }
+            }
+
+            TypedExprKind::CallbackCall { callee, args } => {
+                is_owned_rvalue = true;
+                let callee_c = self
+                    .callback_params
+                    .get(callee)
+                    .cloned()
+                    .expect("callback parameter registered");
+                let ir_args = self.lower_call_args(args, pre, post_writes, temp_drops)?;
+                IrExprKind::CallbackCall {
+                    callee_c,
+                    args: ir_args,
+                }
+            }
+
+            TypedExprKind::Callback { .. } | TypedExprKind::CallbackParam { .. } => {
+                unreachable!("callbacks are lowered via lower_call_args")
             }
 
             TypedExprKind::Println { arg } => {
@@ -1517,6 +1657,225 @@ impl<'a> LowerCtx<'a> {
             });
         }
         Ok(built)
+    }
+
+    fn lower_call_args(
+        &mut self,
+        args: &[TypedCallArg],
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+    ) -> Result<Vec<IrCallArg>, String> {
+        let mut ir_args = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                TypedCallArg::Value { mode, expr: arg_expr } => {
+                    if *mode == ParamMode::Mut {
+                        if let Some((root, has_index)) = self.extract_root_for_assign(arg_expr) {
+                            if !has_index
+                                && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0
+                                && !self.locals[root.0].is_mut_param
+                            {
+                                return Err(format!(
+                                    "in function '{}': cannot pass '{}' as `mut` while it is borrowed by a `for` loop",
+                                    self.func_name, self.locals[root.0].name
+                                ));
+                            }
+                        }
+                    }
+                    let consume = *mode == ParamMode::Move && !arg_expr.ty.is_copy();
+                    let ir_arg =
+                        self.lower_expr(arg_expr, consume, pre, post_writes, temp_drops)?;
+                    ir_args.push(IrCallArg::Value {
+                        mode: *mode,
+                        expr: ir_arg,
+                    });
+                }
+                TypedCallArg::Callback { expr } => {
+                    ir_args.push(self.lower_callback_arg(expr)?);
+                }
+            }
+        }
+        Ok(ir_args)
+    }
+
+    fn lower_callback_arg(&mut self, expr: &TypedExpr) -> Result<IrCallArg, String> {
+        match &expr.kind {
+            TypedExprKind::CallbackParam { name, .. } => {
+                let c_name = self
+                    .callback_params
+                    .get(name)
+                    .cloned()
+                    .expect("callback parameter registered");
+                Ok(IrCallArg::CallbackParam { c_name })
+            }
+            TypedExprKind::Callback {
+                params,
+                return_type,
+                captures,
+                body,
+            } => {
+                let cb_id = *self.next_cb_id;
+                *self.next_cb_id += 1;
+
+                let mut ir_captures = Vec::with_capacity(captures.len());
+                for (cap_idx, c) in captures.iter().enumerate() {
+                    if let Some(ty) = c.ty {
+                        let local = self
+                            .lookup_local(&c.name)
+                            .expect("captured outer variable in scope");
+                        self.ensure_place_readable(&PlaceInfo {
+                            local,
+                            path: Vec::new(),
+                            label: c.name.clone(),
+                        })?;
+                        if c.is_mut
+                            && self.active_for_borrows.get(&local).copied().unwrap_or(0) > 0
+                            && !self.locals[local.0].is_mut_param
+                        {
+                            return Err(format!(
+                                "in function '{}': cannot mutably capture '{}' while it is borrowed by a `for` loop",
+                                self.func_name, c.name
+                            ));
+                        }
+                        let meta = &self.locals[local.0];
+                        ir_captures.push(IrCapture {
+                            outer_c_name: meta.c_name.clone(),
+                            field_name: format!("c_{}_{}", c.name, cap_idx),
+                            kind: IrCaptureKind::Value {
+                                ty,
+                                is_mut: c.is_mut,
+                            },
+                            outer_is_mut_param: meta.is_mut_param,
+                        });
+                    } else if let Some(sig) = &c.callback_sig {
+                        let outer_c_name = self
+                            .callback_params
+                            .get(&c.name)
+                            .cloned()
+                            .expect("captured callback param in scope");
+                        ir_captures.push(IrCapture {
+                            outer_c_name,
+                            field_name: format!("c_{}_{}", c.name, cap_idx),
+                            kind: IrCaptureKind::Callback { sig: sig.clone() },
+                            outer_is_mut_param: false,
+                        });
+                    }
+                }
+
+                let fn_c_name = format!("__noor_cb_{cb_id}");
+                let env_c_type = format!("__noor_env_t_{cb_id}");
+
+                let cb_ir_params;
+                let mut cb_body;
+                let mut cb_param_drop_flags = Vec::new();
+                {
+                    let mut cb_ctx = LowerCtx {
+                        func_name: self.func_name,
+                        structs: self.structs,
+                        enums: self.enums,
+                        callbacks_out: self.callbacks_out,
+                        next_cb_id: self.next_cb_id,
+                        callback_params: HashMap::new(),
+                        locals: Vec::new(),
+                        used_c_names: HashSet::new(),
+                        scopes: vec![Vec::new()],
+                        name_scopes: vec![HashMap::new()],
+                        states: HashMap::new(),
+                        loop_stack: Vec::new(),
+                        active_for_borrows: HashMap::new(),
+                        temp_counter: 0,
+                        suppress_flag_writes: false,
+                    };
+
+                    for (cap_spec, ir_cap) in captures.iter().zip(ir_captures.iter()) {
+                        match &ir_cap.kind {
+                            IrCaptureKind::Value { ty, .. } => {
+                                let id = cb_ctx.alloc_local(
+                                    cap_spec.name.clone(),
+                                    *ty,
+                                    true,
+                                    true,
+                                );
+                                cb_ctx.locals[id.0].c_name =
+                                    format!("__env->{}", ir_cap.field_name);
+                            }
+                            IrCaptureKind::Callback { .. } => {
+                                cb_ctx.callback_params.insert(
+                                    cap_spec.name.clone(),
+                                    format!("__env->{}", ir_cap.field_name),
+                                );
+                            }
+                        }
+                    }
+
+                    let mut p_vec = Vec::with_capacity(params.len());
+                    for p in params {
+                        let is_borrowed = p.mode != ParamMode::Move;
+                        let is_mut_param = p.mode == ParamMode::Mut;
+                        let id = cb_ctx.alloc_local(
+                            p.name.clone(),
+                            p.ty,
+                            is_borrowed,
+                            is_mut_param,
+                        );
+                        let c_name = cb_ctx.locals[id.0].c_name.clone();
+                        if !is_borrowed {
+                            cb_ctx.states.insert(id, InitState::Owned);
+                        }
+                        p_vec.push(IrParam::Value {
+                            local: id,
+                            c_name,
+                            mode: p.mode,
+                            ty: p.ty,
+                        });
+                    }
+                    cb_ir_params = p_vec;
+
+                    let (lowered_body, terminated) = cb_ctx.lower_block(body, false)?;
+                    cb_body = lowered_body;
+                    if !terminated {
+                        let root_scope = cb_ctx.scopes[0].clone();
+                        let drops = cb_ctx.emit_drops_for_locals(&root_scope);
+                        cb_body.extend(drops);
+                    }
+
+                    let mut active_flags: HashSet<String> = HashSet::new();
+                    collect_active_flags(&cb_body, &mut active_flags);
+                    prune_unused_flags(&mut cb_body, &active_flags);
+
+                    for p in &cb_ir_params {
+                        if let IrParam::Value { local, mode, .. } = p {
+                            if *mode == ParamMode::Move {
+                                for (fk, fname) in cb_ctx.all_flag_decls_for_local(*local) {
+                                    if active_flags.contains(&fname) {
+                                        cb_param_drop_flags.push((fk, fname));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    attach_let_and_arm_flags(&mut cb_body, &cb_ctx, &active_flags);
+                }
+
+                self.callbacks_out.push(IrLiftedCallback {
+                    id: cb_id,
+                    fn_c_name,
+                    env_c_type,
+                    params: cb_ir_params,
+                    return_type: *return_type,
+                    captures: ir_captures.clone(),
+                    body: cb_body,
+                    param_drop_flags: cb_param_drop_flags,
+                });
+
+                Ok(IrCallArg::CallbackLiteral {
+                    cb_id,
+                    captures: ir_captures,
+                })
+            }
+            _ => unreachable!("expected Callback or CallbackParam"),
+        }
     }
 
     fn extract_root_for_assign(&self, expr: &TypedExpr) -> Option<(LocalId, bool)> {
@@ -1627,7 +1986,7 @@ impl<'a> LowerCtx<'a> {
         let meta = &self.locals[place.local.0];
         if meta.is_borrowed_param {
             return Err(format!(
-                "in function '{}': cannot move out of borrowed parameter '{}' (use `.clone()`)",
+                "in function '{}': cannot move out of borrowed parameter or captured variable '{}' (use `.clone()`)",
                 self.func_name, place.label
             ));
         }
@@ -2267,6 +2626,38 @@ mod tests {
             }
         "#;
         let err2 = lower_src(bad_for_push).unwrap_err();
+        assert!(err2.contains("borrowed by a `for` loop"));
+    }
+
+    #[test]
+    fn rejects_moving_captured_outer_variable_inside_callback() {
+        let bad_move_cap = r#"
+            fun apply(mut x: Int, cb: |mut Int|) { cb(mut x); }
+            fun consume(move s: String) {}
+            fun main() {
+                let mut n = 1;
+                let s = "hello-heap-string-over-twenty-three".clone();
+                apply(mut n, |mut v| {
+                    v += 1;
+                    consume(move s);
+                });
+            }
+        "#;
+        let err = lower_src(bad_move_cap).unwrap_err();
+        assert!(err.contains("cannot move out of borrowed parameter or captured variable"));
+
+        let bad_for_capture_mut = r#"
+            fun run_twice(cb: ||) { cb(); cb(); }
+            fun main() {
+                let mut xs = [1, 2, 3];
+                for x in xs {
+                    run_twice(|| {
+                        xs.push(x);
+                    });
+                }
+            }
+        "#;
+        let err2 = lower_src(bad_for_capture_mut).unwrap_err();
         assert!(err2.contains("borrowed by a `for` loop"));
     }
 }
