@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
 use crate::typecheck::{
-    EnumId, MonoEnumDef, MonoStructDef, StructId, Type, TypeDecl, TypedCallArg, TypedExpr,
-    TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm, TypedPattern, TypedProgram,
-    TypedStmt,
+    EnumId, ListId, MonoEnumDef, MonoListDef, MonoStructDef, StructId, Type, TypeDecl,
+    TypedCallArg, TypedExpr, TypedExprKind, TypedFieldInit, TypedFunction, TypedMatchArm,
+    TypedPattern, TypedProgram, TypedStmt,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,6 +20,7 @@ pub struct FlagKey {
 pub struct IrProgram {
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
+    pub lists: Vec<MonoListDef>,
     pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<IrFunction>,
 }
@@ -55,6 +56,7 @@ pub enum IrStmt {
         target: IrExpr,
         op: AssignOp,
         value: IrExpr,
+        drop_old: bool,
     },
     SetDropFlag {
         flag_name: String,
@@ -85,6 +87,14 @@ pub enum IrStmt {
     },
     While {
         cond: IrExpr,
+        body: Vec<IrStmt>,
+    },
+    For {
+        var_c_name: String,
+        mutable: bool,
+        elem_ty: Type,
+        iter: IrExpr,
+        drop_temp_iter: bool,
         body: Vec<IrStmt>,
     },
     Match {
@@ -146,9 +156,21 @@ pub enum IrExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
+    StringLit(String),
     Var {
         c_name: String,
         is_mut_param: bool,
+    },
+    ListNew {
+        list_id: ListId,
+    },
+    ListLit {
+        list_id: ListId,
+        items: Vec<IrExpr>,
+    },
+    Index {
+        base: Box<IrExpr>,
+        index: Box<IrExpr>,
     },
     FieldAccess {
         base: Box<IrExpr>,
@@ -171,6 +193,29 @@ pub enum IrExprKind {
         left: Box<IrExpr>,
         op: BinaryOp,
         right: Box<IrExpr>,
+    },
+    StringConcat {
+        left: Box<IrExpr>,
+        right: Box<IrExpr>,
+    },
+    StringLen {
+        expr: Box<IrExpr>,
+    },
+    ListLen {
+        expr: Box<IrExpr>,
+    },
+    ListPush {
+        list: Box<IrExpr>,
+        item: Box<IrExpr>,
+    },
+    ListPop {
+        list: Box<IrExpr>,
+        option_enum: EnumId,
+    },
+    ListSwap {
+        list: Box<IrExpr>,
+        i: Box<IrExpr>,
+        j: Box<IrExpr>,
     },
     Call {
         c_callee: String,
@@ -223,6 +268,7 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
     Ok(IrProgram {
         structs: program.structs.clone(),
         enums: program.enums.clone(),
+        lists: program.lists.clone(),
         decl_order: program.decl_order.clone(),
         functions: ir_functions,
     })
@@ -243,6 +289,8 @@ fn lower_function(
         name_scopes: vec![HashMap::new()],
         states: HashMap::new(),
         loop_stack: Vec::new(),
+        active_for_borrows: HashMap::new(),
+        temp_counter: 0,
         suppress_flag_writes: false,
     };
 
@@ -309,16 +357,25 @@ struct LowerCtx<'a> {
     name_scopes: Vec<HashMap<String, LocalId>>,
     states: HashMap<LocalId, InitState>,
     loop_stack: Vec<(usize, LoopExitStates)>,
+    active_for_borrows: HashMap<LocalId, usize>,
+    temp_counter: usize,
     suppress_flag_writes: bool,
 }
 
 impl<'a> LowerCtx<'a> {
     fn type_needs_drop(&self, ty: Type) -> bool {
         match ty {
+            Type::String | Type::List(_) => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
             Type::Enum(eid) => self.enums[eid.0].needs_drop,
             _ => false,
         }
+    }
+
+    fn next_temp_name(&mut self, prefix: &str) -> String {
+        let id = self.temp_counter;
+        self.temp_counter += 1;
+        format!("{prefix}_{id}")
     }
 
     fn has_custom_drop(&self, ty: Type) -> bool {
@@ -476,8 +533,17 @@ impl<'a> LowerCtx<'a> {
     fn lower_stmt(&mut self, stmt: &TypedStmt, out: &mut Vec<IrStmt>) -> Result<bool, String> {
         match stmt {
             TypedStmt::Let { name, ty, value } => {
+                let mut pre = Vec::new();
                 let mut post_writes = Vec::new();
-                let ir_val = self.lower_expr(value, !ty.is_copy(), &mut post_writes)?;
+                let mut temp_drops = Vec::new();
+                let ir_val = self.lower_expr(
+                    value,
+                    !ty.is_copy(),
+                    &mut pre,
+                    &mut post_writes,
+                    &mut temp_drops,
+                )?;
+                out.extend(pre);
                 out.extend(post_writes);
 
                 let local = self.alloc_local(name.clone(), *ty, false, false);
@@ -493,16 +559,61 @@ impl<'a> LowerCtx<'a> {
                     value: ir_val,
                     drop_flags: Vec::new(),
                 });
+                out.extend(temp_drops);
                 Ok(false)
             }
 
             TypedStmt::Assign { target, op, value } => {
-                let place = self.extract_place(target).expect("typechecked place");
+                let mut pre = Vec::new();
                 let mut post_writes = Vec::new();
+                let mut temp_drops = Vec::new();
+
+                if let Some((root_local, has_index)) = self.extract_root_for_assign(target) {
+                    if self.active_for_borrows.get(&root_local).copied().unwrap_or(0) > 0
+                        && !has_index
+                        && !self.locals[root_local.0].is_mut_param
+                    {
+                        return Err(format!(
+                            "in function '{}': cannot reassign '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root_local.0].name
+                        ));
+                    }
+
+                    if has_index {
+                        let ir_val = self.lower_expr(
+                            value,
+                            *op == AssignOp::Assign && !target.ty.is_copy(),
+                            &mut pre,
+                            &mut post_writes,
+                            &mut temp_drops,
+                        )?;
+                        let ir_target =
+                            self.lower_expr(target, false, &mut pre, &mut post_writes, &mut temp_drops)?;
+                        out.extend(pre);
+                        out.extend(post_writes);
+                        out.push(IrStmt::Assign {
+                            target: ir_target,
+                            op: *op,
+                            value: ir_val,
+                            drop_old: *op == AssignOp::Assign && self.type_needs_drop(target.ty),
+                        });
+                        out.extend(temp_drops);
+                        return Ok(false);
+                    }
+                }
+
+                let place = self.extract_place(target).expect("typechecked place");
 
                 if *op == AssignOp::Assign {
                     // Evaluate RHS before dropping/overwriting target (handles `x = Box.new(x.val)`).
-                    let ir_val = self.lower_expr(value, !target.ty.is_copy(), &mut post_writes)?;
+                    let ir_val = self.lower_expr(
+                        value,
+                        !target.ty.is_copy(),
+                        &mut pre,
+                        &mut post_writes,
+                        &mut temp_drops,
+                    )?;
+                    out.extend(pre);
                     out.extend(post_writes);
 
                     if !target.ty.is_copy() {
@@ -528,37 +639,63 @@ impl<'a> LowerCtx<'a> {
                         }
                     }
 
-                    let ir_target = self.lower_place_expr(target)?;
+                    let mut t_pre = Vec::new();
+                    let mut t_post = Vec::new();
+                    let ir_target =
+                        self.lower_place_expr(target, &mut t_pre, &mut t_post, &mut temp_drops)?;
+                    out.extend(t_pre);
+                    out.extend(t_post);
                     out.push(IrStmt::Assign {
                         target: ir_target,
                         op: *op,
                         value: ir_val,
+                        drop_old: false,
                     });
+                    out.extend(temp_drops);
                 } else {
                     self.ensure_place_readable(&place)?;
-                    let ir_val = self.lower_expr(value, false, &mut post_writes)?;
+                    let ir_val =
+                        self.lower_expr(value, false, &mut pre, &mut post_writes, &mut temp_drops)?;
+                    out.extend(pre);
                     out.extend(post_writes);
-                    let ir_target = self.lower_place_expr(target)?;
+                    let mut t_pre = Vec::new();
+                    let mut t_post = Vec::new();
+                    let ir_target =
+                        self.lower_place_expr(target, &mut t_pre, &mut t_post, &mut temp_drops)?;
+                    out.extend(t_pre);
+                    out.extend(t_post);
                     out.push(IrStmt::Assign {
                         target: ir_target,
                         op: *op,
                         value: ir_val,
+                        drop_old: false,
                     });
+                    out.extend(temp_drops);
                 }
                 Ok(false)
             }
 
             TypedStmt::Return { value } => {
                 let mut drops = Vec::new();
+                let mut temp_drops = Vec::new();
                 let ret_pair = if let Some(expr) = value {
+                    let mut pre = Vec::new();
                     let mut post_writes = Vec::new();
-                    let ir_val = self.lower_expr(expr, !expr.ty.is_copy(), &mut post_writes)?;
+                    let ir_val = self.lower_expr(
+                        expr,
+                        !expr.ty.is_copy(),
+                        &mut pre,
+                        &mut post_writes,
+                        &mut temp_drops,
+                    )?;
+                    out.extend(pre);
                     out.extend(post_writes);
                     Some((ir_val, expr.ty))
                 } else {
                     None
                 };
 
+                drops.extend(temp_drops);
                 for scope in self.scopes.iter().rev() {
                     drops.extend(self.emit_drops_for_locals(scope));
                 }
@@ -575,9 +712,35 @@ impl<'a> LowerCtx<'a> {
                 then_body,
                 else_body,
             } => {
+                let mut pre = Vec::new();
                 let mut post_writes = Vec::new();
-                let ir_cond = self.lower_expr(cond, false, &mut post_writes)?;
+                let mut temp_drops = Vec::new();
+                let ir_cond =
+                    self.lower_expr(cond, false, &mut pre, &mut post_writes, &mut temp_drops)?;
+                out.extend(pre);
                 out.extend(post_writes);
+
+                let final_cond = if temp_drops.is_empty() {
+                    ir_cond
+                } else {
+                    let cond_name = self.next_temp_name("__noor_cond");
+                    let cond_id = LocalId(usize::MAX);
+                    out.push(IrStmt::Let {
+                        local: cond_id,
+                        c_name: cond_name.clone(),
+                        ty: Type::Bool,
+                        value: ir_cond,
+                        drop_flags: Vec::new(),
+                    });
+                    out.extend(temp_drops);
+                    IrExpr {
+                        kind: IrExprKind::Var {
+                            c_name: cond_name,
+                            is_mut_param: false,
+                        },
+                        ty: Type::Bool,
+                    }
+                };
 
                 let base_states = self.states.clone();
 
@@ -598,7 +761,7 @@ impl<'a> LowerCtx<'a> {
                     (true, true) => {
                         return {
                             out.push(IrStmt::If {
-                                cond: ir_cond,
+                                cond: final_cond,
                                 then_body: then_ir,
                                 else_body: else_ir,
                             });
@@ -613,7 +776,7 @@ impl<'a> LowerCtx<'a> {
                 }
 
                 out.push(IrStmt::If {
-                    cond: ir_cond,
+                    cond: final_cond,
                     then_body: then_ir,
                     else_body: else_ir,
                 });
@@ -621,8 +784,17 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedStmt::While { cond, body } => {
+                let mut cond_pre = Vec::new();
                 let mut cond_writes = Vec::new();
-                let ir_cond = self.lower_expr(cond, false, &mut cond_writes)?;
+                let mut cond_drops = Vec::new();
+                let ir_cond = self.lower_expr(
+                    cond,
+                    false,
+                    &mut cond_pre,
+                    &mut cond_writes,
+                    &mut cond_drops,
+                )?;
+                out.extend(cond_pre);
                 out.extend(cond_writes);
 
                 let pre_states = self.states.clone();
@@ -653,8 +825,10 @@ impl<'a> LowerCtx<'a> {
                     self.states = back_edge.clone();
                     let prev_suppress = self.suppress_flag_writes;
                     self.suppress_flag_writes = true;
-                    let mut dummy = Vec::new();
-                    let _ = self.lower_expr(cond, false, &mut dummy)?;
+                    let mut d1 = Vec::new();
+                    let mut d2 = Vec::new();
+                    let mut d3 = Vec::new();
+                    let _ = self.lower_expr(cond, false, &mut d1, &mut d2, &mut d3)?;
                     self.loop_stack.push((
                         scope_depth,
                         LoopExitStates {
@@ -674,8 +848,167 @@ impl<'a> LowerCtx<'a> {
                 }
                 self.states = post_loop;
 
-                out.push(IrStmt::While {
-                    cond: ir_cond,
+                if cond_drops.is_empty() {
+                    out.push(IrStmt::While {
+                        cond: ir_cond,
+                        body: ir_body,
+                    });
+                } else {
+                    // If loop condition allocated temporaries, re-evaluate and drop them each iteration.
+                    let cond_name = self.next_temp_name("__noor_wcond");
+                    let mut wrapped_body = Vec::new();
+                    let mut r_pre = Vec::new();
+                    let mut r_post = Vec::new();
+                    let mut r_drops = Vec::new();
+                    let prev_suppress = self.suppress_flag_writes;
+                    self.suppress_flag_writes = true;
+                    let re_cond =
+                        self.lower_expr(cond, false, &mut r_pre, &mut r_post, &mut r_drops)?;
+                    self.suppress_flag_writes = prev_suppress;
+                    wrapped_body.extend(r_pre);
+                    wrapped_body.push(IrStmt::Let {
+                        local: LocalId(usize::MAX),
+                        c_name: cond_name.clone(),
+                        ty: Type::Bool,
+                        value: re_cond,
+                        drop_flags: Vec::new(),
+                    });
+                    wrapped_body.extend(r_drops);
+                    wrapped_body.push(IrStmt::If {
+                        cond: IrExpr {
+                            kind: IrExprKind::Unary {
+                                op: UnaryOp::Not,
+                                expr: Box::new(IrExpr {
+                                    kind: IrExprKind::Var {
+                                        c_name: cond_name,
+                                        is_mut_param: false,
+                                    },
+                                    ty: Type::Bool,
+                                }),
+                            },
+                            ty: Type::Bool,
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: None,
+                    });
+                    wrapped_body.extend(ir_body);
+                    out.extend(cond_drops);
+                    out.push(IrStmt::While {
+                        cond: IrExpr {
+                            kind: IrExprKind::Bool(true),
+                            ty: Type::Bool,
+                        },
+                        body: wrapped_body,
+                    });
+                }
+                Ok(false)
+            }
+
+            TypedStmt::For {
+                mutable,
+                var_name,
+                elem_ty,
+                iter,
+                body,
+            } => {
+                let mut pre = Vec::new();
+                let mut post_writes = Vec::new();
+                let mut temp_drops = Vec::new();
+
+                let iter_place = self.extract_place(iter);
+                let is_temp_iter = iter_place.is_none();
+                let ir_iter = self.lower_expr(
+                    iter,
+                    is_temp_iter,
+                    &mut pre,
+                    &mut post_writes,
+                    &mut temp_drops,
+                )?;
+                out.extend(pre);
+                out.extend(post_writes);
+                out.extend(temp_drops);
+
+                let borrowed_root = iter_place.as_ref().map(|p| p.local);
+                if let Some(root) = borrowed_root {
+                    *self.active_for_borrows.entry(root).or_insert(0) += 1;
+                }
+
+                let pre_states = self.states.clone();
+                let scope_depth = self.scopes.len();
+
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let loop_var = self.alloc_local(var_name.clone(), *elem_ty, true, *mutable);
+                let var_c_name = self.locals[loop_var.0].c_name.clone();
+
+                self.loop_stack.push((
+                    scope_depth,
+                    LoopExitStates {
+                        continue_states: Vec::new(),
+                        break_states: Vec::new(),
+                    },
+                ));
+                let (ir_body, body_term) = self.lower_block(body, false)?;
+                let (_, mut exits) = self.loop_stack.pop().unwrap();
+                let loop_scope_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                for id in loop_scope_locals {
+                    self.states.remove(&id);
+                }
+
+                if !body_term {
+                    exits.continue_states.push(self.states.clone());
+                }
+
+                let mut back_edge = pre_states.clone();
+                for cs in &exits.continue_states {
+                    back_edge = merge_state_maps(&back_edge, cs, self.structs);
+                }
+
+                if back_edge != pre_states {
+                    self.states = back_edge.clone();
+                    let prev_suppress = self.suppress_flag_writes;
+                    self.suppress_flag_writes = true;
+                    self.scopes.push(Vec::new());
+                    self.name_scopes.push(HashMap::new());
+                    let _ = self.alloc_local(var_name.clone(), *elem_ty, true, *mutable);
+                    self.loop_stack.push((
+                        scope_depth,
+                        LoopExitStates {
+                            continue_states: Vec::new(),
+                            break_states: Vec::new(),
+                        },
+                    ));
+                    let _ = self.lower_block(body, false)?;
+                    let _ = self.loop_stack.pop().unwrap();
+                    let l2 = self.scopes.pop().unwrap();
+                    self.name_scopes.pop().unwrap();
+                    for id in l2 {
+                        self.states.remove(&id);
+                    }
+                    self.suppress_flag_writes = prev_suppress;
+                }
+
+                let mut post_loop = back_edge;
+                for bs in &exits.break_states {
+                    post_loop = merge_state_maps(&post_loop, bs, self.structs);
+                }
+                self.states = post_loop;
+
+                if let Some(root) = borrowed_root {
+                    let cnt = self.active_for_borrows.get_mut(&root).unwrap();
+                    *cnt -= 1;
+                    if *cnt == 0 {
+                        self.active_for_borrows.remove(&root);
+                    }
+                }
+
+                out.push(IrStmt::For {
+                    var_c_name,
+                    mutable: *mutable,
+                    elem_ty: *elem_ty,
+                    iter: ir_iter,
+                    drop_temp_iter: is_temp_iter,
                     body: ir_body,
                 });
                 Ok(false)
@@ -724,14 +1057,24 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedStmt::Expr(expr) => {
+                let mut pre = Vec::new();
                 let mut post_writes = Vec::new();
-                let ir_expr = self.lower_expr(expr, false, &mut post_writes)?;
+                let mut temp_drops = Vec::new();
+                let ir_expr = self.lower_expr(
+                    expr,
+                    false,
+                    &mut pre,
+                    &mut post_writes,
+                    &mut temp_drops,
+                )?;
+                out.extend(pre);
                 out.extend(post_writes);
-                if self.type_needs_drop(expr.ty) && self.extract_place(expr).is_none() {
+                if self.type_needs_drop(expr.ty) && self.extract_place(expr).is_none() && temp_drops.is_empty() {
                     out.push(IrStmt::DropTemp { expr: ir_expr });
                 } else {
                     out.push(IrStmt::Expr(ir_expr));
                 }
+                out.extend(temp_drops);
                 Ok(false)
             }
         }
@@ -744,8 +1087,17 @@ impl<'a> LowerCtx<'a> {
         out: &mut Vec<IrStmt>,
     ) -> Result<bool, String> {
         let moves_scrutinee = arms.iter().any(|arm| pattern_binds_non_copy(&arm.pattern));
+        let mut pre = Vec::new();
         let mut post_writes = Vec::new();
-        let ir_expr = self.lower_expr(expr, moves_scrutinee, &mut post_writes)?;
+        let mut temp_drops = Vec::new();
+        let ir_expr = self.lower_expr(
+            expr,
+            moves_scrutinee,
+            &mut pre,
+            &mut post_writes,
+            &mut temp_drops,
+        )?;
+        out.extend(pre);
         out.extend(post_writes);
 
         // Disallow moving non-Copy payload out of a borrowed parameter (`in`/`mut`).
@@ -813,7 +1165,8 @@ impl<'a> LowerCtx<'a> {
 
         let is_rvalue_drop = !moves_scrutinee
             && self.type_needs_drop(expr.ty)
-            && self.extract_place(expr).is_none();
+            && self.extract_place(expr).is_none()
+            && temp_drops.is_empty();
 
         out.push(IrStmt::Match {
             expr: ir_expr,
@@ -821,6 +1174,7 @@ impl<'a> LowerCtx<'a> {
             move_scrutinee: is_rvalue_drop,
             arms: ir_arms,
         });
+        out.extend(temp_drops);
 
         Ok(all_term)
     }
@@ -863,13 +1217,20 @@ impl<'a> LowerCtx<'a> {
         &mut self,
         expr: &TypedExpr,
         consume_value: bool,
+        pre: &mut Vec<IrStmt>,
         post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
     ) -> Result<IrExpr, String> {
         let ty = expr.ty;
+        let mut is_owned_rvalue = false;
         let kind = match &expr.kind {
             TypedExprKind::Int(n) => IrExprKind::Int(*n),
             TypedExprKind::Float(f) => IrExprKind::Float(*f),
             TypedExprKind::Bool(b) => IrExprKind::Bool(*b),
+            TypedExprKind::StringLit(s) => {
+                is_owned_rvalue = true;
+                IrExprKind::StringLit(s.clone())
+            }
 
             TypedExprKind::Var { .. } | TypedExprKind::FieldAccess { .. } => {
                 if let Some(place) = self.extract_place(expr) {
@@ -878,13 +1239,18 @@ impl<'a> LowerCtx<'a> {
                     } else {
                         self.ensure_place_readable(&place)?;
                     }
-                    return self.lower_place_expr(expr);
+                    return self.lower_place_expr(expr, pre, post_writes, temp_drops);
                 } else {
-                    // Field access on a temporary rvalue (e.g. `Pair.new(1, 2).first`).
                     let TypedExprKind::FieldAccess { base, field } = &expr.kind else {
                         unreachable!();
                     };
-                    let ir_base = self.lower_expr(base, false, post_writes)?;
+                    if consume_value && !ty.is_copy() {
+                        return Err(format!(
+                            "in function '{}': cannot move field '{field}' out of indexed or temporary value",
+                            self.func_name
+                        ));
+                    }
+                    let ir_base = self.lower_expr(base, false, pre, post_writes, temp_drops)?;
                     IrExprKind::FieldAccess {
                         base: Box::new(ir_base),
                         field: field.clone(),
@@ -892,21 +1258,150 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::ListNew { list_id } => {
+                is_owned_rvalue = true;
+                IrExprKind::ListNew { list_id: *list_id }
+            }
+
+            TypedExprKind::ListLit { list_id, items } => {
+                is_owned_rvalue = true;
+                let mut ir_items = Vec::with_capacity(items.len());
+                for item in items {
+                    ir_items.push(self.lower_expr(
+                        item,
+                        !item.ty.is_copy(),
+                        pre,
+                        post_writes,
+                        temp_drops,
+                    )?);
+                }
+                IrExprKind::ListLit {
+                    list_id: *list_id,
+                    items: ir_items,
+                }
+            }
+
+            TypedExprKind::Index { base, index } => {
+                if consume_value && !ty.is_copy() {
+                    return Err(format!(
+                        "in function '{}': cannot move out of indexed List element (use `.pop()` or `.swap()`)",
+                        self.func_name
+                    ));
+                }
+                let ir_base = self.lower_expr(base, false, pre, post_writes, temp_drops)?;
+                let ir_idx = self.lower_expr(index, false, pre, post_writes, temp_drops)?;
+                IrExprKind::Index {
+                    base: Box::new(ir_base),
+                    index: Box::new(ir_idx),
+                }
+            }
+
+            TypedExprKind::StringConcat { left, right } => {
+                is_owned_rvalue = true;
+                let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
+                let ir_right = self.lower_expr(right, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringConcat {
+                    left: Box::new(ir_left),
+                    right: Box::new(ir_right),
+                }
+            }
+
+            TypedExprKind::StringLen { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringLen {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::ListLen { expr: inner } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListLen {
+                    expr: Box::new(ir_inner),
+                }
+            }
+
+            TypedExprKind::ListPush { list, item } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.push()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_item = self.lower_expr(
+                    item,
+                    !item.ty.is_copy(),
+                    pre,
+                    post_writes,
+                    temp_drops,
+                )?;
+                IrExprKind::ListPush {
+                    list: Box::new(ir_list),
+                    item: Box::new(ir_item),
+                }
+            }
+
+            TypedExprKind::ListPop { list, option_enum } => {
+                is_owned_rvalue = true;
+                if let Some((root, _)) = self.extract_root_for_assign(list) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.pop()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListPop {
+                    list: Box::new(ir_list),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::ListSwap { list, i, j } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "in function '{}': cannot call `.swap()` on '{}' while it is borrowed by a `for` loop",
+                            self.func_name, self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_i = self.lower_expr(i, false, pre, post_writes, temp_drops)?;
+                let ir_j = self.lower_expr(j, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListSwap {
+                    list: Box::new(ir_list),
+                    i: Box::new(ir_i),
+                    j: Box::new(ir_j),
+                }
+            }
+
             TypedExprKind::Move { expr: inner } => {
-                return self.lower_expr(inner, true, post_writes);
+                return self.lower_expr(inner, true, pre, post_writes, temp_drops);
             }
 
             TypedExprKind::Clone { expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, post_writes)?;
+                is_owned_rvalue = true;
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
                 IrExprKind::Clone {
                     expr: Box::new(ir_inner),
                 }
             }
 
             TypedExprKind::StructLit { struct_id, fields } => {
+                is_owned_rvalue = true;
                 let mut ir_fields = Vec::with_capacity(fields.len());
                 for TypedFieldInit { name, value } in fields {
-                    let ir_val = self.lower_expr(value, !value.ty.is_copy(), post_writes)?;
+                    let ir_val = self.lower_expr(
+                        value,
+                        !value.ty.is_copy(),
+                        pre,
+                        post_writes,
+                        temp_drops,
+                    )?;
                     ir_fields.push(IrFieldInit {
                         name: name.clone(),
                         value: ir_val,
@@ -923,9 +1418,16 @@ impl<'a> LowerCtx<'a> {
                 variant_idx,
                 fields,
             } => {
+                is_owned_rvalue = true;
                 let mut ir_fields = Vec::with_capacity(fields.len());
                 for val in fields {
-                    ir_fields.push(self.lower_expr(val, !val.ty.is_copy(), post_writes)?);
+                    ir_fields.push(self.lower_expr(
+                        val,
+                        !val.ty.is_copy(),
+                        pre,
+                        post_writes,
+                        temp_drops,
+                    )?);
                 }
                 IrExprKind::EnumLit {
                     enum_id: *enum_id,
@@ -935,7 +1437,7 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedExprKind::Unary { op, expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, post_writes)?;
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
                 IrExprKind::Unary {
                     op: *op,
                     expr: Box::new(ir_inner),
@@ -943,8 +1445,8 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedExprKind::Binary { left, op, right } => {
-                let ir_left = self.lower_expr(left, false, post_writes)?;
-                let ir_right = self.lower_expr(right, false, post_writes)?;
+                let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
+                let ir_right = self.lower_expr(right, false, pre, post_writes, temp_drops)?;
                 IrExprKind::Binary {
                     left: Box::new(ir_left),
                     op: *op,
@@ -953,10 +1455,25 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedExprKind::Call { c_callee, args } => {
+                is_owned_rvalue = true;
                 let mut ir_args = Vec::with_capacity(args.len());
                 for TypedCallArg { mode, expr: arg_expr } in args {
+                    if *mode == ParamMode::Mut {
+                        if let Some((root, has_index)) = self.extract_root_for_assign(arg_expr) {
+                            if !has_index
+                                && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0
+                                && !self.locals[root.0].is_mut_param
+                            {
+                                return Err(format!(
+                                    "in function '{}': cannot pass '{}' as `mut` while it is borrowed by a `for` loop",
+                                    self.func_name, self.locals[root.0].name
+                                ));
+                            }
+                        }
+                    }
                     let consume = *mode == ParamMode::Move && !arg_expr.ty.is_copy();
-                    let ir_arg = self.lower_expr(arg_expr, consume, post_writes)?;
+                    let ir_arg =
+                        self.lower_expr(arg_expr, consume, pre, post_writes, temp_drops)?;
                     ir_args.push(IrCallArg {
                         mode: *mode,
                         expr: ir_arg,
@@ -969,17 +1486,58 @@ impl<'a> LowerCtx<'a> {
             }
 
             TypedExprKind::Println { arg } => {
-                let ir_arg = self.lower_expr(arg, false, post_writes)?;
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
                 IrExprKind::Println {
                     arg: Box::new(ir_arg),
                 }
             }
         };
 
-        Ok(IrExpr { kind, ty })
+        let built = IrExpr { kind, ty };
+        if is_owned_rvalue && !consume_value && self.type_needs_drop(ty) {
+            let tmp_name = self.next_temp_name("__noor_tmp");
+            pre.push(IrStmt::Let {
+                local: LocalId(usize::MAX),
+                c_name: tmp_name.clone(),
+                ty,
+                value: built,
+                drop_flags: Vec::new(),
+            });
+            temp_drops.push(IrStmt::DropDirect {
+                local_c_name: tmp_name.clone(),
+                path: Vec::new(),
+                ty,
+            });
+            return Ok(IrExpr {
+                kind: IrExprKind::Var {
+                    c_name: tmp_name,
+                    is_mut_param: false,
+                },
+                ty,
+            });
+        }
+        Ok(built)
     }
 
-    fn lower_place_expr(&self, expr: &TypedExpr) -> Result<IrExpr, String> {
+    fn extract_root_for_assign(&self, expr: &TypedExpr) -> Option<(LocalId, bool)> {
+        match &expr.kind {
+            TypedExprKind::Var { name, .. } => Some((self.lookup_local(name)?, false)),
+            TypedExprKind::FieldAccess { base, .. } => self.extract_root_for_assign(base),
+            TypedExprKind::Index { base, .. } => {
+                let (root, _) = self.extract_root_for_assign(base)?;
+                Some((root, true))
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_place_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+    ) -> Result<IrExpr, String> {
         match &expr.kind {
             TypedExprKind::Var { name, .. } => {
                 let id = self.lookup_local(name).expect("typechecked variable");
@@ -993,11 +1551,22 @@ impl<'a> LowerCtx<'a> {
                 })
             }
             TypedExprKind::FieldAccess { base, field } => {
-                let ir_base = self.lower_place_expr(base)?;
+                let ir_base = self.lower_place_expr(base, pre, post_writes, temp_drops)?;
                 Ok(IrExpr {
                     kind: IrExprKind::FieldAccess {
                         base: Box::new(ir_base),
                         field: field.clone(),
+                    },
+                    ty: expr.ty,
+                })
+            }
+            TypedExprKind::Index { base, index } => {
+                let ir_base = self.lower_place_expr(base, pre, post_writes, temp_drops)?;
+                let ir_idx = self.lower_expr(index, false, pre, post_writes, temp_drops)?;
+                Ok(IrExpr {
+                    kind: IrExprKind::Index {
+                        base: Box::new(ir_base),
+                        index: Box::new(ir_idx),
                     },
                     ty: expr.ty,
                 })
@@ -1049,6 +1618,12 @@ impl<'a> LowerCtx<'a> {
         ty: Type,
         post_writes: &mut Vec<IrStmt>,
     ) -> Result<(), String> {
+        if self.active_for_borrows.get(&place.local).copied().unwrap_or(0) > 0 {
+            return Err(format!(
+                "in function '{}': cannot move '{}' while it is borrowed by a `for` loop",
+                self.func_name, place.label
+            ));
+        }
         let meta = &self.locals[place.local.0];
         if meta.is_borrowed_param {
             return Err(format!(
@@ -1390,7 +1965,9 @@ fn collect_active_flags(stmts: &[IrStmt], flags: &mut HashSet<String>) {
                     collect_active_flags(eb, flags);
                 }
             }
-            IrStmt::While { body, .. } => collect_active_flags(body, flags),
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+                collect_active_flags(body, flags);
+            }
             IrStmt::Match { arms, .. } => {
                 for arm in arms {
                     collect_active_flags(&arm.body, flags);
@@ -1418,7 +1995,9 @@ fn prune_unused_flags(stmts: &mut Vec<IrStmt>, active: &HashSet<String>) {
                     prune_unused_flags(eb, active);
                 }
             }
-            IrStmt::While { body, .. } => prune_unused_flags(body, active),
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+                prune_unused_flags(body, active);
+            }
             IrStmt::Match { arms, .. } => {
                 for arm in arms.iter_mut() {
                     prune_unused_flags(&mut arm.body, active);
@@ -1439,9 +2018,11 @@ fn attach_let_and_arm_flags(
             IrStmt::Let {
                 local, drop_flags, ..
             } => {
-                for (fk, fname) in ctx.all_flag_decls_for_local(*local) {
-                    if active.contains(&fname) {
-                        drop_flags.push((fk, fname));
+                if local.0 < ctx.locals.len() {
+                    for (fk, fname) in ctx.all_flag_decls_for_local(*local) {
+                        if active.contains(&fname) {
+                            drop_flags.push((fk, fname));
+                        }
                     }
                 }
             }
@@ -1455,7 +2036,9 @@ fn attach_let_and_arm_flags(
                     attach_let_and_arm_flags(eb, ctx, active);
                 }
             }
-            IrStmt::While { body, .. } => attach_let_and_arm_flags(body, ctx, active),
+            IrStmt::While { body, .. } | IrStmt::For { body, .. } => {
+                attach_let_and_arm_flags(body, ctx, active);
+            }
             IrStmt::Match { arms, .. } => {
                 for arm in arms.iter_mut() {
                     let mut locals = Vec::new();
@@ -1661,5 +2244,29 @@ mod tests {
             }
         "#;
         assert!(lower_src(src).is_ok());
+    }
+
+    #[test]
+    fn rejects_moving_out_of_indexed_element_and_mutating_list_in_for() {
+        let bad_index_move = r#"
+            fun main() {
+                let words = ["hello", "world"];
+                let s = move words[0];
+                println(s);
+            }
+        "#;
+        let err1 = lower_src(bad_index_move).unwrap_err();
+        assert!(err1.contains("cannot move out of indexed List element"));
+
+        let bad_for_push = r#"
+            fun main() {
+                let mut nums = [1, 2, 3];
+                for x in nums {
+                    nums.push(x);
+                }
+            }
+        "#;
+        let err2 = lower_src(bad_for_push).unwrap_err();
+        assert!(err2.contains("borrowed by a `for` loop"));
     }
 }
