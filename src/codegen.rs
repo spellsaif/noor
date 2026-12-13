@@ -38,9 +38,18 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     let uses_alloc = uses_string_or_list(program);
     if uses_alloc {
         writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
+        writeln!(out, "#ifdef NOOR_USE_MIMALLOC").unwrap();
+        writeln!(out, "extern void *mi_malloc(noor_usize size);").unwrap();
+        writeln!(out, "extern void *mi_realloc(void *ptr, noor_usize size);").unwrap();
+        writeln!(out, "extern void mi_free(void *ptr);").unwrap();
+        writeln!(out, "#define malloc mi_malloc").unwrap();
+        writeln!(out, "#define realloc mi_realloc").unwrap();
+        writeln!(out, "#define free mi_free").unwrap();
+        writeln!(out, "#else").unwrap();
         writeln!(out, "extern void *malloc(noor_usize size);").unwrap();
         writeln!(out, "extern void *realloc(void *ptr, noor_usize size);").unwrap();
         writeln!(out, "extern void free(void *ptr);").unwrap();
+        writeln!(out, "#endif").unwrap();
         writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
         writeln!(out, "extern void *memset(void *dst, int c, noor_usize n);").unwrap();
         writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();

@@ -10,6 +10,7 @@ enum Allocator {
     System,
     Jemalloc,
     Tcmalloc,
+    Mimalloc,
 }
 
 enum Mode {
@@ -42,7 +43,7 @@ fn main() -> ExitCode {
 fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
+            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] <file.noor>\n  {0} [--tokens | --ast] <file.noor>",
             args[0]
         )
     };
@@ -80,9 +81,10 @@ fn parse_cli(args: &[String]) -> Result<(Mode, String), String> {
                     "system" => Allocator::System,
                     "jemalloc" => Allocator::Jemalloc,
                     "tcmalloc" => Allocator::Tcmalloc,
+                    "mimalloc" => Allocator::Mimalloc,
                     other => {
                         return Err(format!(
-                            "unknown allocator '{other}' (expected 'system', 'jemalloc', or 'tcmalloc')"
+                            "unknown allocator '{other}' (expected 'system', 'jemalloc', 'tcmalloc', or 'mimalloc')"
                         ));
                     }
                 };
@@ -231,6 +233,12 @@ fn allocator_link_args(allocator: Allocator) -> Vec<String> {
             "/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4",
             "/usr/lib/libtcmalloc_minimal.so",
         ],
+        Allocator::Mimalloc => &[
+            "/lib64/libmimalloc.so.2",
+            "/usr/lib64/libmimalloc.so.2",
+            "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2",
+            "/usr/lib/libmimalloc.so",
+        ],
     };
     for path in candidates {
         if std::path::Path::new(path).exists() {
@@ -243,6 +251,7 @@ fn allocator_link_args(allocator: Allocator) -> Vec<String> {
             "-Wl,--no-as-needed".to_string(),
             "-ltcmalloc_minimal".to_string(),
         ],
+        Allocator::Mimalloc => vec!["-Wl,--no-as-needed".to_string(), "-lmimalloc".to_string()],
         Allocator::System => Vec::new(),
     }
 }
@@ -270,6 +279,9 @@ fn compile_c(
         cmd.arg(c_path).args(["-o", bin_path]);
         if use_pthread {
             cmd.arg("-lpthread");
+        }
+        if allocator == Allocator::Mimalloc {
+            cmd.arg("-DNOOR_USE_MIMALLOC");
         }
         cmd.args(&alloc_args);
         if release && compiler != "tcc" {
