@@ -1280,6 +1280,7 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::Binary { left, op, right } => {
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
+                    let pre_right_states = self.states.clone();
                     let mut r_pre = Vec::new();
                     let mut r_post = Vec::new();
                     let mut r_drops = Vec::new();
@@ -1292,6 +1293,8 @@ impl<'a> LowerCtx<'a> {
                             right: Box::new(ir_right),
                         }
                     } else {
+                        self.states =
+                            merge_state_maps(&pre_right_states, &self.states, self.structs);
                         let sc_name = self.next_temp_name("__noor_sc");
                         pre.push(IrStmt::Let {
                             local: LocalId(usize::MAX),
