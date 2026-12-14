@@ -509,7 +509,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if !self.sig.is_async {
                     return Err(err(
                         expr.span,
-                        "`.await` can only be used inside an `async fun`",
+                        "`wait` can only be used inside a `task fun`",
                     ));
                 }
                 let typed_inner = self.check_expr(inner, None)?;
@@ -517,7 +517,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Err(err(
                         expr.span,
                         &format!(
-                            "`.await` requires a `Future` value, found {}",
+                            "`wait` requires a `Future` value, found {}",
                             self.mono.format_type(typed_inner.ty)
                         ),
                     ));

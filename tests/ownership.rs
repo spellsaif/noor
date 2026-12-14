@@ -1055,20 +1055,20 @@ fn asan_or_patterns_and_match_guards() {
 fn asan_async_await_and_cancellation_drops() {
     let out = run_asan_ok(
         r#"
-            async fun add_ten(x: Int) Int {
+            task fun add_ten(x: Int) Int {
                 return x + 10;
             }
 
-            async fun checked_step(n: Int) Result<Int, String> {
+            task fun checked_step(n: Int) Result<Int, String> {
                 if n < 0 {
                     return Err("neg");
                 }
-                let v = add_ten(n).await;
+                let v = wait add_ten(n);
                 return Ok(v * 2);
             }
 
-            async fun pipeline(move prefix: String, n: Int) Result<String, String> {
-                let first = checked_step(n).await?;
+            task fun pipeline(move prefix: String, n: Int) Result<String, String> {
+                let first = wait checked_step(n)?;
                 mut sum = 0;
                 for i in 0..3 {
                     sum += i;
@@ -1076,18 +1076,18 @@ fn asan_async_await_and_cancellation_drops() {
                 return Ok(prefix + ":" + (first + sum).to_string());
             }
 
-            async fun cancel_me(move payload: String) Int {
+            task fun cancel_me(move payload: String) Int {
                 let extra = payload + "-extra";
-                let v = add_ten(extra.len()).await;
+                let v = wait add_ten(extra.len());
                 return v;
             }
 
             fun main() {
-                match block_on(pipeline("res", 5)) {
+                match Task.run(pipeline("res", 5)) {
                     case Ok(s) { println(s); }
                     case Err(e) { println("ERR:" + e); }
                 }
-                match block_on(pipeline("bad", -1)) {
+                match Task.run(pipeline("bad", -1)) {
                     case Ok(s) { println(s); }
                     case Err(e) { println("ERR:" + e); }
                 }
@@ -1105,19 +1105,19 @@ fn rejects_invalid_async_await() {
     assert_compile_fails(
         "await_outside_async_fun",
         r#"
-            async fun f() Int { return 1; }
+            task fun f() Int { return 1; }
             fun main() {
-                let _ = f().await;
+                let _ = wait f();
             }
         "#,
-        "async fun",
+        "task fun",
     );
 
     assert_compile_fails(
         "await_non_future",
         r#"
-            async fun main_async() Int {
-                return 42.await;
+            task fun main_async() Int {
+                return wait 42;
             }
             fun main() {}
         "#,
@@ -1127,12 +1127,12 @@ fn rejects_invalid_async_await() {
     assert_compile_fails(
         "async_fun_borrowed_non_copy_param",
         r#"
-            async fun bad(in s: String) Int {
+            task fun bad(in s: String) Int {
                 return s.len();
             }
             fun main() {}
         "#,
-        "cannot be borrowed across .await",
+        "cannot be borrowed across `wait`",
     );
 }
 
@@ -1144,45 +1144,45 @@ fn asan_async_yield_sleep_join_for_and_methods() {
             struct Worker { id: Int }
 
             impl Worker {
-                async fun step(move self, delta: Int) Int {
-                    yield_now().await;
+                task fun step(move self, delta: Int) Int {
+                    wait Task.yield_now();
                     return self.id + delta;
                 }
             }
 
-            async fun task_one(move tx: Sender<String>) {
+            task fun task_one(move tx: Sender<String>) {
                 tx.send("a1");
-                yield_now().await;
+                wait Task.yield_now();
                 tx.send("a2");
             }
 
-            async fun task_two(move tx: Sender<String>) {
+            task fun task_two(move tx: Sender<String>) {
                 tx.send("b1");
-                sleep_ms(5).await;
+                wait Task.sleep_ms(5);
                 tx.send("b2");
             }
 
-            async fun sum_list(move nums: List<Int>, move w: Worker) Int {
+            task fun sum_list(move nums: List<Int>, move w: Worker) Int {
                 mut total = 0;
                 for n in nums {
-                    let s = w.clone().step(n).await;
+                    let s = wait w.clone().step(n);
                     total += s;
                 }
-                let p = Pair { a: w.clone().step(1).await, b: total };
+                let p = Pair { a: wait w.clone().step(1), b: total };
                 return p.a + p.b;
             }
 
-            async fun orchestrate(move tx: Sender<String>) {
+            task fun orchestrate(move tx: Sender<String>) {
                 let t1 = tx.clone();
                 let t2 = move tx;
-                join(task_one(move t1), task_two(move t2)).await;
+                wait Task.join(task_one(move t1), task_two(move t2));
             }
 
             fun main() {
                 let ch = Channel<String>.bounded(8);
                 let tx = ch.sender();
                 let rx = ch.receiver();
-                block_on(orchestrate(move tx));
+                Task.run(orchestrate(move tx));
 
                 mut got = "";
                 for _ in 0..4 {
@@ -1199,7 +1199,7 @@ fn asan_async_yield_sleep_join_for_and_methods() {
                 println(got);
 
                 let w = Worker { id: 10 };
-                let res = block_on(sum_list([1, 2, 3], move w));
+                let res = Task.run(sum_list([1, 2, 3], move w));
                 println(res);
             }
         "#,

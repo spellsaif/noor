@@ -1650,7 +1650,7 @@ impl<'a> MonoCtx<'a> {
                     FuncParamSig::Callback { name, .. } => {
                         return Err(err(
                             func.span,
-                            &format!("async fun cannot take scoped callback parameter '{name}'"),
+                            &format!("task fun cannot take scoped callback parameter '{name}'"),
                         ));
                     }
                     FuncParamSig::Value { mode, name, ty } => {
@@ -1658,7 +1658,7 @@ impl<'a> MonoCtx<'a> {
                             return Err(err(
                                 func.span,
                                 &format!(
-                                    "async fun parameter '{name}' cannot be borrowed across .await (use 'move' or a Copy type)"
+                                    "task fun parameter '{name}' cannot be borrowed across `wait` (use 'move' or a Copy type)"
                                 ),
                             ));
                         }
