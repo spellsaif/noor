@@ -212,6 +212,33 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
             }
             verify_expr(future, program, ctx)?;
         }
+        IrExprKind::SleepMs { ms, future_id } => {
+            if future_id.0 >= program.futures.len() {
+                return Err(format!(
+                    "IR verification failed in '{ctx}': invalid future id {}",
+                    future_id.0
+                ));
+            }
+            verify_expr(ms, program, ctx)?;
+        }
+        IrExprKind::JoinFutures {
+            f1,
+            f2,
+            f1_id,
+            f2_id,
+            future_id,
+        } => {
+            if f1_id.0 >= program.futures.len()
+                || f2_id.0 >= program.futures.len()
+                || future_id.0 >= program.futures.len()
+            {
+                return Err(format!(
+                    "IR verification failed in '{ctx}': invalid join future id"
+                ));
+            }
+            verify_expr(f1, program, ctx)?;
+            verify_expr(f2, program, ctx)?;
+        }
         IrExprKind::Binary { left, right, .. }
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }

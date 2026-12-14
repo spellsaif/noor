@@ -153,12 +153,21 @@ pub enum TypeDecl {
     Future(FutureId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FutureKind {
+    User,
+    Yield,
+    Sleep,
+    Join(FutureId, FutureId),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonoFutureDef {
     pub id: FutureId,
     pub c_name: String,
     pub display_name: String,
     pub out_ty: Type,
+    pub kind: FutureKind,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -932,6 +941,20 @@ pub enum TypedExprKind {
     },
     BlockOn {
         future: Box<TypedExpr>,
+        future_id: FutureId,
+    },
+    YieldNow {
+        future_id: FutureId,
+    },
+    SleepMs {
+        ms: Box<TypedExpr>,
+        future_id: FutureId,
+    },
+    JoinFutures {
+        f1: Box<TypedExpr>,
+        f2: Box<TypedExpr>,
+        f1_id: FutureId,
+        f2_id: FutureId,
         future_id: FutureId,
     },
 }

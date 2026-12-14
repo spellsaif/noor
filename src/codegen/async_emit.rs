@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::ast::*;
@@ -16,6 +16,7 @@ struct AsyncFrameInfo {
     var_set: HashSet<String>,
     flags: Vec<String>,
     awaits: Vec<(usize, FutureId)>,
+    for_loops: Vec<(usize, Type, bool)>,
 }
 
 fn collect_vars_in_stmts(
@@ -25,6 +26,7 @@ fn collect_vars_in_stmts(
     flags: &mut Vec<String>,
     flag_set: &mut HashSet<String>,
     awaits: &mut Vec<(usize, FutureId)>,
+    for_loops: &mut Vec<(usize, Type, bool)>,
 ) {
     for stmt in stmts {
         match stmt {
@@ -54,20 +56,15 @@ fn collect_vars_in_stmts(
                 if let Some((v, _)) = value {
                     collect_awaits_in_expr(v, awaits);
                 }
-                collect_vars_in_stmts(drops, vars, var_set, flags, flag_set, awaits);
+                collect_vars_in_stmts(drops, vars, var_set, flags, flag_set, awaits, for_loops);
             }
-            IrStmt::SetDropFlag { flag_name, .. } => {
-                if flag_set.insert(flag_name.clone()) {
-                    flags.push(flag_name.clone());
-                }
-            }
-            IrStmt::DropIfFlag { flag_name, .. } => {
+            IrStmt::SetDropFlag { flag_name, .. } | IrStmt::DropIfFlag { flag_name, .. } => {
                 if flag_set.insert(flag_name.clone()) {
                     flags.push(flag_name.clone());
                 }
             }
             IrStmt::Scope(body) => {
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits);
+                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
             }
             IrStmt::If {
                 cond,
@@ -75,14 +72,14 @@ fn collect_vars_in_stmts(
                 else_body,
             } => {
                 collect_awaits_in_expr(cond, awaits);
-                collect_vars_in_stmts(then_body, vars, var_set, flags, flag_set, awaits);
+                collect_vars_in_stmts(then_body, vars, var_set, flags, flag_set, awaits, for_loops);
                 if let Some(eb) = else_body {
-                    collect_vars_in_stmts(eb, vars, var_set, flags, flag_set, awaits);
+                    collect_vars_in_stmts(eb, vars, var_set, flags, flag_set, awaits, for_loops);
                 }
             }
             IrStmt::While { cond, body } => {
                 collect_awaits_in_expr(cond, awaits);
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits);
+                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
             }
             IrStmt::ForRange {
                 var_c_name,
@@ -95,7 +92,23 @@ fn collect_vars_in_stmts(
                 if var_set.insert(var_c_name.clone()) {
                     vars.push((var_c_name.clone(), Type::Int));
                 }
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits);
+                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
+            }
+            IrStmt::For {
+                var_c_name,
+                elem_ty,
+                iter,
+                drop_temp_iter,
+                body,
+                ..
+            } => {
+                collect_awaits_in_expr(iter, awaits);
+                let lid = for_loops.len();
+                for_loops.push((lid, iter.ty, *drop_temp_iter));
+                if var_set.insert(var_c_name.clone()) {
+                    vars.push((var_c_name.clone(), *elem_ty));
+                }
+                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
             }
             IrStmt::Match { expr, arms, .. } => {
                 collect_awaits_in_expr(expr, awaits);
@@ -109,11 +122,16 @@ fn collect_vars_in_stmts(
                     if let Some(g) = &arm.guard {
                         collect_awaits_in_expr(g, awaits);
                     }
-                    collect_vars_in_stmts(&arm.body, vars, var_set, flags, flag_set, awaits);
+                    collect_vars_in_stmts(
+                        &arm.body,
+                        vars,
+                        var_set,
+                        flags,
+                        flag_set,
+                        awaits,
+                        for_loops,
+                    );
                 }
-            }
-            IrStmt::For { body, .. } => {
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits);
             }
             IrStmt::DropDirect { .. } | IrStmt::Break | IrStmt::Continue | IrStmt::Line(_) => {}
         }
@@ -153,6 +171,11 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
             awaits.push((k, *future_id));
         }
         IrExprKind::BlockOn { future, .. } => collect_awaits_in_expr(future, awaits),
+        IrExprKind::SleepMs { ms, .. } => collect_awaits_in_expr(ms, awaits),
+        IrExprKind::JoinFutures { f1, f2, .. } => {
+            collect_awaits_in_expr(f1, awaits);
+            collect_awaits_in_expr(f2, awaits);
+        }
         IrExprKind::Unary { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
@@ -160,6 +183,7 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::StringLen { expr: e }
         | IrExprKind::IntToString { expr: e }
         | IrExprKind::ListLen { expr: e }
+        | IrExprKind::ListPop { list: e, .. }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
         | IrExprKind::EnumVariantField { expr: e, .. } => collect_awaits_in_expr(e, awaits),
         IrExprKind::Binary { left, right, .. }
@@ -199,6 +223,7 @@ fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
     let mut flags = Vec::new();
     let mut flag_set = HashSet::new();
     let mut awaits = Vec::new();
+    let mut for_loops = Vec::new();
 
     for p in &func.params {
         if let IrParam::Value { c_name, ty, .. } = p {
@@ -219,6 +244,7 @@ fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
         &mut flags,
         &mut flag_set,
         &mut awaits,
+        &mut for_loops,
     );
 
     AsyncFrameInfo {
@@ -228,15 +254,205 @@ fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
         var_set,
         flags,
         awaits,
+        for_loops,
     }
 }
 
-pub(super) fn emit_async_frame_struct(
-    out: &mut String,
-    func: &IrFunction,
-    program: &IrProgram,
-) {
-    let info = build_frame_info(func, program);
+fn emit_reactor_runtime(out: &mut String) {
+    out.push_str(
+        r#"#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+static long long __noor_now_ms(void) {
+    return (long long)GetTickCount64();
+}
+static void __noor_sleep_ms(long long ms) {
+    if (ms > 0) Sleep((DWORD)ms);
+}
+#else
+#include <time.h>
+static long long __noor_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+static void __noor_sleep_ms(long long ms) {
+    if (ms > 0) {
+        struct timespec req;
+        req.tv_sec = ms / 1000LL;
+        req.tv_nsec = (ms % 1000LL) * 1000000LL;
+        nanosleep(&req, 0);
+    }
+}
+#endif
+static long long __noor_next_wake_ms = -1LL;
+NOOR_UNUSED static inline void __noor_reactor_wait(void) {
+    if (__noor_next_wake_ms >= 0LL) {
+        long long now = __noor_now_ms();
+        if (__noor_next_wake_ms > now) {
+            __noor_sleep_ms(__noor_next_wake_ms - now);
+        }
+        __noor_next_wake_ms = -1LL;
+    }
+}
+
+"#,
+    );
+}
+
+pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProgram) {
+    emit_reactor_runtime(out);
+
+    let mut fn_by_fid: HashMap<FutureId, &IrFunction> = HashMap::new();
+    for func in &program.functions {
+        if let Some(fid) = func.future_id {
+            fn_by_fid.insert(fid, func);
+        }
+    }
+
+    let mut emitted = vec![false; program.futures.len()];
+    let mut visiting = vec![false; program.futures.len()];
+
+    fn emit_one(
+        fid: FutureId,
+        program: &IrProgram,
+        fn_by_fid: &HashMap<FutureId, &IrFunction>,
+        emitted: &mut [bool],
+        visiting: &mut [bool],
+        out: &mut String,
+    ) {
+        if emitted[fid.0] || visiting[fid.0] {
+            return;
+        }
+        visiting[fid.0] = true;
+        let fut = &program.futures[fid.0];
+        match fut.kind {
+            FutureKind::Yield => {
+                let fc = &fut.c_name;
+                writeln!(out, "struct noor_{fc} {{ int __state; }};").unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{ if (__f) __f->__state = -1; }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{ if (__f->__state == 0) {{ __f->__state = 1; return 0; }} __f->__state = -1; return 1; }}"
+                )
+                .unwrap();
+                writeln!(out).unwrap();
+            }
+            FutureKind::Sleep => {
+                let fc = &fut.c_name;
+                writeln!(
+                    out,
+                    "struct noor_{fc} {{ int __state; long long ms; long long deadline_ms; }};"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{ if (__f) __f->__state = -1; }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{"
+                )
+                .unwrap();
+                writeln!(out, "    long long now = __noor_now_ms();").unwrap();
+                writeln!(out, "    if (__f->__state == 0) {{").unwrap();
+                writeln!(
+                    out,
+                    "        __f->deadline_ms = now + (__f->ms > 0LL ? __f->ms : 0LL);"
+                )
+                .unwrap();
+                writeln!(out, "        __f->__state = 1;").unwrap();
+                writeln!(out, "    }}").unwrap();
+                writeln!(out, "    if (now >= __f->deadline_ms) {{").unwrap();
+                writeln!(out, "        __f->__state = -1;").unwrap();
+                writeln!(out, "        return 1;").unwrap();
+                writeln!(out, "    }}").unwrap();
+                writeln!(
+                    out,
+                    "    if (__noor_next_wake_ms < 0LL || __f->deadline_ms < __noor_next_wake_ms) __noor_next_wake_ms = __f->deadline_ms;"
+                )
+                .unwrap();
+                writeln!(out, "    return 0;").unwrap();
+                writeln!(out, "}}").unwrap();
+                writeln!(out).unwrap();
+            }
+            FutureKind::Join(f1, f2) => {
+                emit_one(f1, program, fn_by_fid, emitted, visiting, out);
+                emit_one(f2, program, fn_by_fid, emitted, visiting, out);
+                let fc = &fut.c_name;
+                let f1c = &program.futures[f1.0].c_name;
+                let f2c = &program.futures[f2.0].c_name;
+                writeln!(
+                    out,
+                    "struct noor_{fc} {{ int __state; _Bool d1; _Bool d2; noor_{f1c} s1; noor_{f2c} s2; }};"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{"
+                )
+                .unwrap();
+                writeln!(out, "    if (!__f || __f->__state < 0) return;").unwrap();
+                writeln!(out, "    if (!__f->d1) noor_drop_{f1c}(&__f->s1);").unwrap();
+                writeln!(out, "    if (!__f->d2) noor_drop_{f2c}(&__f->s2);").unwrap();
+                writeln!(out, "    __f->__state = -1;").unwrap();
+                writeln!(out, "}}").unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{"
+                )
+                .unwrap();
+                writeln!(out, "    if (__f->__state < 0) return 1;").unwrap();
+                writeln!(out, "    __f->__state = 1;").unwrap();
+                writeln!(
+                    out,
+                    "    if (!__f->d1 && noor_poll_{f1c}(&__f->s1)) {{ __f->d1 = 1; __f->s1.__state = -1; }}"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "    if (!__f->d2 && noor_poll_{f2c}(&__f->s2)) {{ __f->d2 = 1; __f->s2.__state = -1; }}"
+                )
+                .unwrap();
+                writeln!(out, "    if (__f->d1 && __f->d2) {{ __f->__state = -1; return 1; }}").unwrap();
+                writeln!(out, "    return 0;").unwrap();
+                writeln!(out, "}}").unwrap();
+                writeln!(out).unwrap();
+            }
+            FutureKind::User => {
+                let func = fn_by_fid[&fid];
+                let info = build_frame_info(func, program);
+                for (_, sub_fid) in &info.awaits {
+                    emit_one(*sub_fid, program, fn_by_fid, emitted, visiting, out);
+                }
+                emit_async_frame_struct(out, &info, program);
+                emit_async_drop_and_poll_decl(out, &info, program);
+            }
+        }
+        visiting[fid.0] = false;
+        emitted[fid.0] = true;
+    }
+
+    for i in 0..program.futures.len() {
+        emit_one(
+            FutureId(i),
+            program,
+            &fn_by_fid,
+            &mut emitted,
+            &mut visiting,
+            out,
+        );
+    }
+}
+
+fn emit_async_frame_struct(out: &mut String, info: &AsyncFrameInfo, program: &IrProgram) {
     let fut_c = &info.fut_c;
 
     writeln!(out, "struct noor_{fut_c} {{").unwrap();
@@ -251,6 +467,15 @@ pub(super) fn emit_async_frame_struct(
     for fname in &info.flags {
         writeln!(out, "    _Bool {fname};").unwrap();
     }
+    for (lid, iter_ty, drop_temp) in &info.for_loops {
+        writeln!(out, "    long long __fl_i_{lid};").unwrap();
+        writeln!(out, "    long long __fl_len_{lid};").unwrap();
+        if *drop_temp {
+            let it_c = c_type(*iter_ty, program);
+            writeln!(out, "    {it_c} __fl_iter_{lid};").unwrap();
+            writeln!(out, "    _Bool __fl_init_{lid};").unwrap();
+        }
+    }
     for (k, sub_fid) in &info.awaits {
         let sub = &program.futures[sub_fid.0];
         writeln!(out, "    noor_{} __sub_{k};", sub.c_name).unwrap();
@@ -263,12 +488,7 @@ pub(super) fn emit_async_frame_struct(
     writeln!(out).unwrap();
 }
 
-pub(super) fn emit_async_drop_and_poll_decl(
-    out: &mut String,
-    func: &IrFunction,
-    program: &IrProgram,
-) {
-    let info = build_frame_info(func, program);
+fn emit_async_drop_and_poll_decl(out: &mut String, info: &AsyncFrameInfo, program: &IrProgram) {
     let fut_c = &info.fut_c;
 
     writeln!(
@@ -289,6 +509,16 @@ pub(super) fn emit_async_drop_and_poll_decl(
         }
         writeln!(out, "        default: break;").unwrap();
         writeln!(out, "    }}").unwrap();
+    }
+    for (lid, iter_ty, drop_temp) in info.for_loops.iter().rev() {
+        if *drop_temp {
+            let df = drop_fn_name(*iter_ty, program);
+            writeln!(
+                out,
+                "    if (__f->__fl_init_{lid}) {{ {df}(&__f->__fl_iter_{lid}); __f->__fl_init_{lid} = 0; }}"
+            )
+            .unwrap();
+        }
     }
     for (v_c, v_ty) in info.vars.iter().rev() {
         if type_needs_drop(*v_ty, program) {
@@ -320,6 +550,7 @@ struct PollEmitter<'a> {
     info: &'a AsyncFrameInfo,
     program: &'a IrProgram,
     await_counter: usize,
+    for_counter: usize,
     temp_counter: usize,
 }
 
@@ -347,8 +578,62 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::ListPop { list: e, .. }
             | IrExprKind::Await { future: e, .. }
             | IrExprKind::BlockOn { future: e, .. }
+            | IrExprKind::SleepMs { ms: e, .. }
             | IrExprKind::EnumVariantTagIs { expr: e, .. }
-            | IrExprKind::EnumVariantField { expr: e, .. } => self.rewrite_expr_in_place(e),
+            | IrExprKind::EnumVariantField { expr: e, .. }
+            | IrExprKind::ChannelRecv { channel: e, .. }
+            | IrExprKind::ChannelClose { channel: e }
+            | IrExprKind::ChannelSender { channel: e, .. }
+            | IrExprKind::ChannelReceiver { channel: e, .. }
+            | IrExprKind::SenderClose { sender: e }
+            | IrExprKind::ReceiverRecv { receiver: e, .. }
+            | IrExprKind::MapLen { expr: e }
+            | IrExprKind::PoolLen { expr: e }
+            | IrExprKind::SharedGet { expr: e }
+            | IrExprKind::SharedDowngrade { expr: e, .. }
+            | IrExprKind::SharedWeakCount { expr: e }
+            | IrExprKind::SharedStrongCount { expr: e }
+            | IrExprKind::WeakUpgrade { weak: e, .. }
+            | IrExprKind::WeakStrongCount { expr: e }
+            | IrExprKind::WeakWeakCount { expr: e } => self.rewrite_expr_in_place(e),
+            IrExprKind::JoinFutures { f1, f2, .. }
+            | IrExprKind::ChannelSend {
+                channel: f1,
+                val: f2,
+            }
+            | IrExprKind::SenderSend {
+                sender: f1,
+                val: f2,
+            }
+            | IrExprKind::ListPush { list: f1, item: f2 }
+            | IrExprKind::MapContains { map: f1, key: f2 }
+            | IrExprKind::PoolInsert {
+                pool: f1,
+                val: f2,
+                ..
+            }
+            | IrExprKind::PoolContains {
+                pool: f1,
+                handle: f2,
+            }
+            | IrExprKind::PoolRemove {
+                pool: f1,
+                handle: f2,
+                ..
+            } => {
+                self.rewrite_expr_in_place(f1);
+                self.rewrite_expr_in_place(f2);
+            }
+            IrExprKind::ListSwap { list, i, j } => {
+                self.rewrite_expr_in_place(list);
+                self.rewrite_expr_in_place(i);
+                self.rewrite_expr_in_place(j);
+            }
+            IrExprKind::MapInsert { map, key, val } => {
+                self.rewrite_expr_in_place(map);
+                self.rewrite_expr_in_place(key);
+                self.rewrite_expr_in_place(val);
+            }
             IrExprKind::Binary { left, right, .. }
             | IrExprKind::StringConcat { left, right }
             | IrExprKind::StringByteAt { s: left, index: right }
@@ -464,6 +749,64 @@ impl<'a> PollEmitter<'a> {
                     }
                 }
                 format!("{c_callee}({})", arg_strs.join(", "))
+            }
+            IrExprKind::StructLit { struct_id, fields } => {
+                let sc = &self.program.structs[struct_id.0].c_name;
+                let mut inits = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let v_c = self.emit_expr_hoisting_awaits(out, &f.value, pad);
+                    inits.push(format!(".noor_{} = {v_c}", f.name));
+                }
+                format!("((noor_{sc}){{ {} }})", inits.join(", "))
+            }
+            IrExprKind::EnumLit {
+                enum_id,
+                variant_idx,
+                fields,
+            } => {
+                let ec = &self.program.enums[enum_id.0].c_name;
+                let vname = &self.program.enums[enum_id.0].variants[*variant_idx].name;
+                if fields.is_empty() {
+                    format!("((noor_{ec}){{ .tag = noor_{ec}_Tag_{vname} }})")
+                } else {
+                    let mut inits = Vec::with_capacity(fields.len());
+                    for (i, f) in fields.iter().enumerate() {
+                        let fc = self.emit_expr_hoisting_awaits(out, f, pad);
+                        inits.push(format!(".f{i} = {fc}"));
+                    }
+                    format!(
+                        "((noor_{ec}){{ .tag = noor_{ec}_Tag_{vname}, .payload = {{ .v_{vname} = {{ {} }} }} }})",
+                        inits.join(", ")
+                    )
+                }
+            }
+            IrExprKind::ListLit { list_id, items } => {
+                let lc = &self.program.lists[list_id.0].c_name;
+                let tmp = format!("__await_list_{}", self.next_tmp());
+                writeln!(out, "{pad}noor_{lc} {tmp} = noor_list_new_{lc}();").unwrap();
+                for item in items {
+                    let ic = self.emit_expr_hoisting_awaits(out, item, pad);
+                    writeln!(out, "{pad}noor_list_push_{lc}(&{tmp}, {ic});").unwrap();
+                }
+                tmp
+            }
+            IrExprKind::JoinFutures {
+                f1,
+                f2,
+                future_id,
+                ..
+            } => {
+                let fc = &self.program.futures[future_id.0].c_name;
+                let f1_c = self.emit_expr_hoisting_awaits(out, f1, pad);
+                let f2_c = self.emit_expr_hoisting_awaits(out, f2, pad);
+                format!(
+                    "((noor_{fc}){{ .__state = 0, .d1 = 0, .d2 = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
+                )
+            }
+            IrExprKind::SleepMs { ms, future_id } => {
+                let fc = &self.program.futures[future_id.0].c_name;
+                let ms_c = self.emit_expr_hoisting_awaits(out, ms, pad);
+                format!("((noor_{fc}){{ .__state = 0, .ms = ({ms_c}), .deadline_ms = 0LL }})")
             }
             _ => {
                 let rw = self.rewrite_expr_vars(expr);
@@ -637,6 +980,48 @@ impl<'a> PollEmitter<'a> {
                     self.emit_stmts(out, body, indent + 1);
                     writeln!(out, "{pad}}}").unwrap();
                 }
+                IrStmt::For {
+                    var_c_name,
+                    iter,
+                    drop_temp_iter,
+                    body,
+                    ..
+                } => {
+                    let lid = self.for_counter;
+                    self.for_counter += 1;
+                    let iter_c = self.emit_expr_hoisting_awaits(out, iter, &pad);
+                    let iter_ref = if *drop_temp_iter {
+                        writeln!(out, "{pad}__f->__fl_iter_{lid} = {iter_c};").unwrap();
+                        writeln!(out, "{pad}__f->__fl_init_{lid} = 1;").unwrap();
+                        format!("__f->__fl_iter_{lid}")
+                    } else {
+                        iter_c
+                    };
+                    let data_field = if matches!(iter.ty, Type::Pool(_)) {
+                        "values"
+                    } else {
+                        "data"
+                    };
+                    writeln!(out, "{pad}__f->__fl_len_{lid} = ({iter_ref}).len;").unwrap();
+                    writeln!(
+                        out,
+                        "{pad}for (__f->__fl_i_{lid} = 0LL; __f->__fl_i_{lid} < __f->__fl_len_{lid}; __f->__fl_i_{lid}++) {{"
+                    )
+                    .unwrap();
+                    let inner_pad = "    ".repeat(indent + 1);
+                    writeln!(
+                        out,
+                        "{inner_pad}__f->{var_c_name} = ({iter_ref}).{data_field}[__f->__fl_i_{lid}];"
+                    )
+                    .unwrap();
+                    self.emit_stmts(out, body, indent + 1);
+                    writeln!(out, "{pad}}}").unwrap();
+                    if *drop_temp_iter {
+                        let df = drop_fn_name(iter.ty, self.program);
+                        writeln!(out, "{pad}{df}(&__f->__fl_iter_{lid});").unwrap();
+                        writeln!(out, "{pad}__f->__fl_init_{lid} = 0;").unwrap();
+                    }
+                }
                 IrStmt::Break => writeln!(out, "{pad}break;").unwrap(),
                 IrStmt::Continue => writeln!(out, "{pad}continue;").unwrap(),
                 IrStmt::Match { expr, arms, .. } => {
@@ -687,7 +1072,7 @@ impl<'a> PollEmitter<'a> {
                     writeln!(out, "{pad}abort(); __builtin_unreachable();").unwrap();
                     writeln!(out, "{end_label}: (void)0;").unwrap();
                 }
-                IrStmt::Line(_) | IrStmt::For { .. } => {}
+                IrStmt::Line(_) => {}
             }
         }
     }
@@ -697,6 +1082,8 @@ fn expr_has_await(expr: &IrExpr) -> bool {
     match &expr.kind {
         IrExprKind::Await { .. } => true,
         IrExprKind::BlockOn { future, .. } => expr_has_await(future),
+        IrExprKind::SleepMs { ms, .. } => expr_has_await(ms),
+        IrExprKind::JoinFutures { f1, f2, .. } => expr_has_await(f1) || expr_has_await(f2),
         IrExprKind::Unary { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
@@ -784,6 +1171,7 @@ pub(super) fn emit_async_function(
         info: &info,
         program,
         await_counter: 0,
+        for_counter: 0,
         temp_counter: 0,
     };
     emitter.emit_stmts(out, &func.body, 1);

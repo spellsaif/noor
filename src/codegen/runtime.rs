@@ -1139,7 +1139,14 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 scan_expr(list, program, set);
                 scan_expr(item, program, set);
             }
-            IrExprKind::ListPop { list, .. } => scan_expr(list, program, set),
+            IrExprKind::ListPop { list, .. }
+            | IrExprKind::Await { future: list, .. }
+            | IrExprKind::BlockOn { future: list, .. }
+            | IrExprKind::SleepMs { ms: list, .. } => scan_expr(list, program, set),
+            IrExprKind::JoinFutures { f1, f2, .. } => {
+                scan_expr(f1, program, set);
+                scan_expr(f2, program, set);
+            }
             IrExprKind::ListSwap { list, i, j } | IrExprKind::ListWithPairMut { list, i, j, .. } => {
                 scan_expr(list, program, set);
                 scan_expr(i, program, set);

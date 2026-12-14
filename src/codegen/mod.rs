@@ -721,11 +721,8 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         emit_args_runtime_helpers(&mut out, program);
     }
 
-    for func in &program.functions {
-        if func.is_async {
-            async_emit::emit_async_frame_struct(&mut out, func, program);
-            async_emit::emit_async_drop_and_poll_decl(&mut out, func, program);
-        }
+    if !program.futures.is_empty() {
+        async_emit::emit_all_async_frames_and_decls(&mut out, program);
     }
 
     // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.

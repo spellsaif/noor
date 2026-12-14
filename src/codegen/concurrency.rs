@@ -767,6 +767,11 @@ pub(super) fn find_channel_recv_enum(chan_id: ChannelId, program: &IrProgram) ->
                 IrStmt::For { iter, body, .. } => {
                     in_expr(iter, chan_id, program).or_else(|| in_stmts(body, chan_id, program))
                 }
+                IrStmt::ForRange {
+                    start, end, body, ..
+                } => in_expr(start, chan_id, program)
+                    .or_else(|| in_expr(end, chan_id, program))
+                    .or_else(|| in_stmts(body, chan_id, program)),
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, chan_id, program)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, chan_id, program))),
                 IrStmt::Scope(body) => in_stmts(body, chan_id, program),

@@ -1136,4 +1136,77 @@ fn rejects_invalid_async_await() {
     );
 }
 
+#[test]
+fn asan_async_yield_sleep_join_for_and_methods() {
+    let out = run_asan_ok(
+        r#"
+            struct Pair { a: Int, b: Int }
+            struct Worker { id: Int }
+
+            impl Worker {
+                async fun step(move self, delta: Int) Int {
+                    yield_now().await;
+                    return self.id + delta;
+                }
+            }
+
+            async fun task_one(move tx: Sender<String>) {
+                tx.send("a1");
+                yield_now().await;
+                tx.send("a2");
+            }
+
+            async fun task_two(move tx: Sender<String>) {
+                tx.send("b1");
+                sleep_ms(5).await;
+                tx.send("b2");
+            }
+
+            async fun sum_list(move nums: List<Int>, move w: Worker) Int {
+                mut total = 0;
+                for n in nums {
+                    let s = w.clone().step(n).await;
+                    total += s;
+                }
+                let p = Pair { a: w.clone().step(1).await, b: total };
+                return p.a + p.b;
+            }
+
+            async fun orchestrate(move tx: Sender<String>) {
+                let t1 = tx.clone();
+                let t2 = move tx;
+                join(task_one(move t1), task_two(move t2)).await;
+            }
+
+            fun main() {
+                let ch = Channel<String>.bounded(8);
+                let tx = ch.sender();
+                let rx = ch.receiver();
+                block_on(orchestrate(move tx));
+
+                mut got = "";
+                for _ in 0..4 {
+                    match rx.recv() {
+                        case Some(s) {
+                            if got.len() > 0 {
+                                got = got + ",";
+                            }
+                            got = got + s;
+                        }
+                        case None {}
+                    }
+                }
+                println(got);
+
+                let w = Worker { id: 10 };
+                let res = block_on(sum_list([1, 2, 3], move w));
+                println(res);
+            }
+        "#,
+    );
+    // task_one sends a1, yields -> task_two sends b1, sleeps 5ms -> task_one resumes & sends a2 -> task_two wakes & sends b2
+    // sum_list: (10+1) + (10+2) + (10+3) + (10+1) = 11 + 12 + 13 + 11 = 47
+    assert_eq!(out.trim(), "a1,b1,a2,b2\n47");
+}
+
 

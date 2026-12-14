@@ -53,6 +53,63 @@ pub(super) struct MonoCtx<'a> {
 }
 
 impl<'a> MonoCtx<'a> {
+    pub(super) fn ensure_yield_future(&mut self) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Yield)
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: "Async_builtin_yield".to_string(),
+            display_name: "Future<Void>".to_string(),
+            out_ty: Type::Void,
+            kind: FutureKind::Yield,
+        });
+        id
+    }
+
+    pub(super) fn ensure_sleep_future(&mut self) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Sleep)
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: "Async_builtin_sleep".to_string(),
+            display_name: "Future<Void>".to_string(),
+            out_ty: Type::Void,
+            kind: FutureKind::Sleep,
+        });
+        id
+    }
+
+    pub(super) fn ensure_join_future(&mut self, f1: FutureId, f2: FutureId) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Join(f1, f2))
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: format!("Async_join_{}_{}", f1.0, f2.0),
+            display_name: "Future<Void>".to_string(),
+            out_ty: Type::Void,
+            kind: FutureKind::Join(f1, f2),
+        });
+        id
+    }
+
     pub(super) fn format_type(&self, ty: Type) -> String {
         match ty {
             Type::Int => "Int".to_string(),
@@ -1616,6 +1673,7 @@ impl<'a> MonoCtx<'a> {
                 c_name: fut_c,
                 display_name: disp,
                 out_ty: return_type,
+                kind: FutureKind::User,
             });
             future_id = Some(fid);
             async_out_ty = Some(return_type);

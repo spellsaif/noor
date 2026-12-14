@@ -59,13 +59,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         };
 
         let (body, definitely_returns) = checker.check_block(&func.body, false)?;
-        if sig.return_type != Type::Void && !definitely_returns {
+        if return_target_ty != Type::Void && !definitely_returns {
             return Err(err(
                 func.span,
                 &format!(
                     "function '{}' returns {} but not all control paths return a value",
                     func.name,
-                    checker.mono.format_type(sig.return_type)
+                    checker.mono.format_type(return_target_ty)
                 ),
             ));
         }

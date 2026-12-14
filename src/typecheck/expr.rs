@@ -959,6 +959,91 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
+        if callee == "yield_now" {
+            if !type_args.is_empty() || !args.is_empty() {
+                return Err(err(span, "`yield_now` takes 0 arguments"));
+            }
+            let fid = self.mono.ensure_yield_future();
+            return Ok(TypedExpr {
+                kind: TypedExprKind::YieldNow { future_id: fid },
+                ty: Type::Future(fid),
+            });
+        }
+
+        if callee == "sleep_ms" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`sleep_ms` does not take generic type arguments"));
+            }
+            if args.len() != 1 {
+                return Err(err(
+                    span,
+                    &format!("`sleep_ms` expects 1 argument, found {}", args.len()),
+                ));
+            }
+            if args[0].mode != ArgMode::In {
+                return Err(err(args[0].span, "`sleep_ms` takes an `in` Int argument"));
+            }
+            let ms = self.check_expr(&args[0].expr, Some(Type::Int))?;
+            if ms.ty != Type::Int {
+                return Err(err(
+                    args[0].span,
+                    &format!("`sleep_ms` expects Int, found {}", self.mono.format_type(ms.ty)),
+                ));
+            }
+            let fid = self.mono.ensure_sleep_future();
+            return Ok(TypedExpr {
+                kind: TypedExprKind::SleepMs {
+                    ms: Box::new(ms),
+                    future_id: fid,
+                },
+                ty: Type::Future(fid),
+            });
+        }
+
+        if callee == "join" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`join` does not take generic type arguments"));
+            }
+            if args.len() != 2 {
+                return Err(err(
+                    span,
+                    &format!("`join` expects 2 arguments, found {}", args.len()),
+                ));
+            }
+            for a in args {
+                if a.mode == ArgMode::Mut {
+                    return Err(err(a.span, "`join` consumes futures; do not pass `mut`"));
+                }
+            }
+            let f1 = self.check_expr(&args[0].expr, None)?;
+            let f2 = self.check_expr(&args[1].expr, None)?;
+            let (Type::Future(f1_id), Type::Future(f2_id)) = (f1.ty, f2.ty) else {
+                return Err(err(
+                    span,
+                    "`join` requires two `Future<Void>` arguments",
+                ));
+            };
+            if self.mono.mono_futures[f1_id.0].out_ty != Type::Void
+                || self.mono.mono_futures[f2_id.0].out_ty != Type::Void
+            {
+                return Err(err(
+                    span,
+                    "`join` currently requires `Future<Void>` futures",
+                ));
+            }
+            let fid = self.mono.ensure_join_future(f1_id, f2_id);
+            return Ok(TypedExpr {
+                kind: TypedExprKind::JoinFutures {
+                    f1: Box::new(f1),
+                    f2: Box::new(f2),
+                    f1_id,
+                    f2_id,
+                    future_id: fid,
+                },
+                ty: Type::Future(fid),
+            });
+        }
+
         if callee == "block_on" {
             if !type_args.is_empty() {
                 return Err(err(span, "`block_on` does not take generic type arguments"));
