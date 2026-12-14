@@ -417,6 +417,7 @@ pub enum TypedStmt {
     Break,
     Continue,
     Expr(TypedExpr),
+    Line(Span),
 }
 
 #[derive(Debug, Clone, PartialEq)]

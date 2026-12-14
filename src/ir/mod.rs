@@ -2,11 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 mod drops;
 mod lower;
+pub mod verify;
 
 use drops::*;
 use lower::*;
 
-use crate::ast::{AssignOp, BinaryOp, ParamMode, UnaryOp};
+use crate::ast::{AssignOp, BinaryOp, ParamMode, Span, UnaryOp};
 use crate::typecheck::{
     ArenaRefId, CallbackSig, ChannelId, EnumId, ExternAbiType, HandleId, ListId, MapId,
     MonoArenaRefDef, MonoChannelDef, MonoEnumDef, MonoHandleDef, MonoListDef, MonoMapDef,
@@ -28,6 +29,7 @@ pub struct FlagKey {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrProgram {
+    pub source_file: Option<String>,
     pub externs: Vec<TypedExternFunc>,
     pub structs: Vec<MonoStructDef>,
     pub enums: Vec<MonoEnumDef>,
@@ -184,6 +186,7 @@ pub enum IrStmt {
     Continue,
     Scope(Vec<IrStmt>),
     Expr(IrExpr),
+    Line(Span),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -699,7 +702,8 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
 
     callbacks.sort_by_key(|c| c.id);
     lifted_threads.sort_by_key(|t| t.id);
-    Ok(IrProgram {
+    let ir_program = IrProgram {
+        source_file: None,
         externs: program.externs.clone(),
         structs: program.structs.clone(),
         enums: program.enums.clone(),
@@ -720,7 +724,9 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
         callbacks,
         lifted_threads,
         functions: ir_functions,
-    })
+    };
+    verify::verify(&ir_program)?;
+    Ok(ir_program)
 }
 
 pub(super) fn lower_function(
@@ -751,6 +757,7 @@ pub(super) fn lower_function(
         temp_counter: 0,
         suppress_flag_writes: false,
         in_flight_try_drops: Vec::new(),
+        current_span: Span { line: 0, col: 0 },
     };
 
     let mut ir_params = Vec::with_capacity(func.params.len());
@@ -889,7 +896,12 @@ mod tests {
         "#;
         let ir = lower_src(cond_src).unwrap();
         let main_fn = ir.functions.iter().find(|f| f.name == "main").unwrap();
-        let IrStmt::Let { drop_flags, .. } = &main_fn.body[0] else {
+        let IrStmt::Let { drop_flags, .. } = main_fn
+            .body
+            .iter()
+            .find(|s| matches!(s, IrStmt::Let { .. }))
+            .unwrap()
+        else {
             panic!("expected let");
         };
         assert_eq!(drop_flags.len(), 1);
@@ -907,7 +919,12 @@ mod tests {
         "#;
         let ir2 = lower_src(uncond_src).unwrap();
         let main_fn2 = ir2.functions.iter().find(|f| f.name == "main").unwrap();
-        let IrStmt::Let { drop_flags: df2, .. } = &main_fn2.body[0] else {
+        let IrStmt::Let { drop_flags: df2, .. } = main_fn2
+            .body
+            .iter()
+            .find(|s| matches!(s, IrStmt::Let { .. }))
+            .unwrap()
+        else {
             panic!("expected let");
         };
         assert!(df2.is_empty());

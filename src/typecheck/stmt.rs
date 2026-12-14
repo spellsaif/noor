@@ -178,9 +178,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         let mut definitely_returns = false;
 
         for stmt in &block.statements {
+            let sp = stmt_span(stmt);
             let (ts, returns) = self.check_stmt(stmt)?;
             if returns {
                 definitely_returns = true;
+            }
+            if sp.line > 0 {
+                typed.push(TypedStmt::Line(sp));
             }
             typed.push(ts);
         }
@@ -902,6 +906,21 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
     }
+}
 
-
+fn stmt_span(stmt: &Stmt) -> Span {
+    match stmt {
+        Stmt::Let { span, .. }
+        | Stmt::Assign { span, .. }
+        | Stmt::Return { span, .. }
+        | Stmt::If { span, .. }
+        | Stmt::While { span, .. }
+        | Stmt::For { span, .. }
+        | Stmt::Match { span, .. }
+        | Stmt::With { span, .. }
+        | Stmt::Unsafe { span, .. }
+        | Stmt::Break { span }
+        | Stmt::Continue { span }
+        | Stmt::Expr { span, .. } => *span,
+    }
 }

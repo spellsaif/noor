@@ -87,8 +87,9 @@ impl<'a> LowerCtx<'a> {
         };
         if !path_is_fully_owned(state, &place.path) {
             return Err(format!(
-                "in function '{}': use of moved or partially moved value '{}'",
-                self.func_name, place.label
+                "{}: use of moved or partially moved value '{}'",
+                self.err_prefix(),
+                place.label
             ));
         }
         Ok(())
@@ -102,15 +103,17 @@ impl<'a> LowerCtx<'a> {
     ) -> Result<(), String> {
         if self.active_for_borrows.get(&place.local).copied().unwrap_or(0) > 0 {
             return Err(format!(
-                "in function '{}': cannot move '{}' while it is borrowed by a `for` loop",
-                self.func_name, place.label
+                "{}: cannot move '{}' while it is borrowed by a `for` loop",
+                self.err_prefix(),
+                place.label
             ));
         }
         let meta = &self.locals[place.local.0];
         if meta.is_borrowed_param {
             return Err(format!(
-                "in function '{}': cannot move out of borrowed parameter or captured variable '{}' (use `.clone()`)",
-                self.func_name, place.label
+                "{}: cannot move out of borrowed parameter or captured variable '{}' (use `.clone()`)",
+                self.err_prefix(),
+                place.label
             ));
         }
 
@@ -120,8 +123,10 @@ impl<'a> LowerCtx<'a> {
             for seg in &place.path {
                 if self.has_custom_drop(cur_ty) {
                     return Err(format!(
-                        "in function '{}': cannot partially move '{}' because '{}' implements custom `drop`",
-                        self.func_name, place.label, meta.name
+                        "{}: cannot partially move '{}' because '{}' implements custom `drop`",
+                        self.err_prefix(),
+                        place.label,
+                        meta.name
                     ));
                 }
                 let Type::Struct(sid) = cur_ty else {
@@ -143,8 +148,9 @@ impl<'a> LowerCtx<'a> {
 
         if !path_is_fully_owned(state, &place.path) {
             return Err(format!(
-                "in function '{}': use of moved value '{}'",
-                self.func_name, place.label
+                "{}: use of moved value '{}'",
+                self.err_prefix(),
+                place.label
             ));
         }
 

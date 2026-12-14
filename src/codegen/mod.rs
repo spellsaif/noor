@@ -18,11 +18,15 @@ use crate::typecheck::*;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodegenOptions {
     pub emit_restrict: bool,
+    pub debug_info: bool,
 }
 
 impl Default for CodegenOptions {
     fn default() -> Self {
-        Self { emit_restrict: true }
+        Self {
+            emit_restrict: true,
+            debug_info: false,
+        }
     }
 }
 
@@ -662,7 +666,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out).unwrap();
     }
     for th in &program.lifted_threads {
-        emit_lifted_thread_def(&mut out, th, program);
+        emit_lifted_thread_def(&mut out, th, program, opts);
         writeln!(out).unwrap();
     }
 

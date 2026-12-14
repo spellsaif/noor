@@ -19,6 +19,7 @@ pub(super) struct LowerCtx<'a> {
     pub(super) temp_counter: usize,
     pub(super) suppress_flag_writes: bool,
     pub(super) in_flight_try_drops: Vec<(IrExpr, Type)>,
+    pub(super) current_span: Span,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -202,8 +203,24 @@ impl<'a> LowerCtx<'a> {
         Ok((ir_stmts, terminated))
     }
 
+    pub(super) fn err_prefix(&self) -> String {
+        if self.current_span.line > 0 {
+            format!(
+                "line {}, col {}: in function '{}'",
+                self.current_span.line, self.current_span.col, self.func_name
+            )
+        } else {
+            format!("in function '{}'", self.func_name)
+        }
+    }
+
     pub(super) fn lower_stmt(&mut self, stmt: &TypedStmt, out: &mut Vec<IrStmt>) -> Result<bool, String> {
         match stmt {
+            TypedStmt::Line(span) => {
+                self.current_span = *span;
+                out.push(IrStmt::Line(*span));
+                Ok(false)
+            }
             TypedStmt::Let { name, ty, value } => {
                 let mut pre = Vec::new();
                 let mut post_writes = Vec::new();
@@ -246,8 +263,8 @@ impl<'a> LowerCtx<'a> {
                         && !self.locals[root_local.0].is_mut_param
                     {
                         return Err(format!(
-                            "in function '{}': cannot reassign '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root_local.0].name
+                            "{}: cannot reassign '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root_local.0].name
                         ));
                     }
 
@@ -885,8 +902,8 @@ impl<'a> LowerCtx<'a> {
             if let Some(place) = self.extract_place(expr) {
                 if self.locals[place.local.0].is_borrowed_param {
                     return Err(format!(
-                        "in function '{}': cannot move out of borrowed binding '{}' inside `match` (use `.clone()`)",
-                        self.func_name, place.label
+                        "{}: cannot move out of borrowed binding '{}' inside `match` (use `.clone()`)",
+                        self.err_prefix(), place.label
                     ));
                 }
             }
@@ -1051,7 +1068,7 @@ impl<'a> LowerCtx<'a> {
                     };
                     if consume_value && !ty.is_copy() {
                         return Err(format!(
-                            "in function '{}': cannot move field '{field}' out of indexed or temporary value",
+                            "{}: cannot move field '{field}' out of indexed or temporary value",
                             self.func_name
                         ));
                     }
@@ -1089,7 +1106,7 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::Index { base, index } => {
                 if consume_value && !ty.is_copy() {
                     return Err(format!(
-                        "in function '{}': cannot move out of indexed List element (use `.pop()` or `.swap()`)",
+                        "{}: cannot move out of indexed List element (use `.pop()` or `.swap()`)",
                         self.func_name
                     ));
                 }
@@ -1129,8 +1146,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(list) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.push()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.push()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1153,8 +1170,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(list) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.pop()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.pop()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1169,8 +1186,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(list) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.swap()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.swap()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1194,8 +1211,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(list) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1615,8 +1632,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(pool) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.insert()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.insert()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1648,8 +1665,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(pool) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.remove()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.remove()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1665,7 +1682,7 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::PoolGet { pool, handle } => {
                 if consume_value && !ty.is_copy() {
                     return Err(format!(
-                        "in function '{}': cannot move out of Pool element (use `.remove()`, `.with()`, or `.clone()`)",
+                        "{}: cannot move out of Pool element (use `.remove()`, `.with()`, or `.clone()`)",
                         self.func_name
                     ));
                 }
@@ -1700,8 +1717,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(pool) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.with_mut()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.with_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1724,8 +1741,8 @@ impl<'a> LowerCtx<'a> {
                 if let Some((root, _)) = self.extract_root_for_assign(pool) {
                     if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
-                            self.func_name, self.locals[root.0].name
+                            "{}: cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
                         ));
                     }
                 }
@@ -1894,8 +1911,8 @@ impl<'a> LowerCtx<'a> {
                         .expect("captured variable in scope");
                     if self.active_for_borrows.get(&outer_local).copied().unwrap_or(0) > 0 {
                         return Err(format!(
-                            "in function '{}': cannot capture '{}' in `spawn_thread` while it is borrowed by a `for` loop",
-                            self.func_name, c.name
+                            "{}: cannot capture '{}' in `spawn_thread` while it is borrowed by a `for` loop",
+                            self.err_prefix(), c.name
                         ));
                     }
                     let meta_mut_param = self.locals[outer_local.0].is_mut_param;
@@ -1948,6 +1965,7 @@ impl<'a> LowerCtx<'a> {
                         temp_counter: 0,
                         suppress_flag_writes: false,
                         in_flight_try_drops: Vec::new(),
+                        current_span: self.current_span,
                     };
 
                     let mut cap_local_ids = Vec::with_capacity(lifted_caps.len());
@@ -2491,8 +2509,8 @@ impl<'a> LowerCtx<'a> {
                             {
                                 self.in_flight_try_drops.truncate(saved_in_flight);
                                 return Err(format!(
-                                    "in function '{}': cannot pass '{}' as `mut` while it is borrowed by a `for` loop",
-                                    self.func_name, self.locals[root.0].name
+                                    "{}: cannot pass '{}' as `mut` while it is borrowed by a `for` loop",
+                                    self.err_prefix(), self.locals[root.0].name
                                 ));
                             }
                         }
@@ -2570,8 +2588,8 @@ impl<'a> LowerCtx<'a> {
                             && !self.locals[local.0].is_mut_param
                         {
                             return Err(format!(
-                                "in function '{}': cannot mutably capture '{}' while it is borrowed by a `for` loop",
-                                self.func_name, c.name
+                                "{}: cannot mutably capture '{}' while it is borrowed by a `for` loop",
+                                self.err_prefix(), c.name
                             ));
                         }
                         let meta = &self.locals[local.0];
@@ -2625,6 +2643,7 @@ impl<'a> LowerCtx<'a> {
                         temp_counter: 0,
                         suppress_flag_writes: false,
                         in_flight_try_drops: Vec::new(),
+                        current_span: self.current_span,
                     };
 
                     for (cap_spec, ir_cap) in captures.iter().zip(ir_captures.iter()) {

@@ -70,11 +70,16 @@ pub(super) fn emit_callback_def(
     for (_, fname) in &cb.param_drop_flags {
         writeln!(out, "    _Bool {fname} = 1;").unwrap();
     }
-    emit_block(out, &cb.body, 1, program, &mut temp_counter);
+    emit_block(out, &cb.body, 1, program, &mut temp_counter, opts);
     writeln!(out, "}}").unwrap();
 }
 
-pub(super) fn emit_lifted_thread_def(out: &mut String, th: &IrLiftedThread, program: &IrProgram) {
+pub(super) fn emit_lifted_thread_def(
+    out: &mut String,
+    th: &IrLiftedThread,
+    program: &IrProgram,
+    opts: CodegenOptions,
+) {
     let mut temp_counter = 0usize;
     let st_c = &program.threads[th.thread_id.0].c_name;
     writeln!(out, "static void *{}(void *__raw) {{", th.fn_c_name).unwrap();
@@ -98,6 +103,7 @@ pub(super) fn emit_lifted_thread_def(out: &mut String, th: &IrLiftedThread, prog
         program,
         &mut temp_counter,
         Some(th.return_type),
+        opts,
     );
     writeln!(out, "    return 0;").unwrap();
     writeln!(out, "}}").unwrap();
@@ -148,7 +154,7 @@ pub(super) fn emit_function(out: &mut String, func: &IrFunction, program: &IrPro
     for (_, fname) in &func.param_drop_flags {
         writeln!(out, "    _Bool {fname} = 1;").unwrap();
     }
-    emit_block(out, &func.body, 1, program, &mut temp_counter);
+    emit_block(out, &func.body, 1, program, &mut temp_counter, opts);
     writeln!(out, "}}").unwrap();
 }
 
@@ -171,8 +177,9 @@ pub(super) fn emit_block(
     indent: usize,
     program: &IrProgram,
     temp_counter: &mut usize,
+    opts: CodegenOptions,
 ) {
-    emit_block_with_thread_ret(out, stmts, indent, program, temp_counter, None);
+    emit_block_with_thread_ret(out, stmts, indent, program, temp_counter, None, opts);
 }
 
 pub(super) fn emit_block_with_thread_ret(
@@ -182,6 +189,7 @@ pub(super) fn emit_block_with_thread_ret(
     program: &IrProgram,
     temp_counter: &mut usize,
     thread_ret: Option<Type>,
+    opts: CodegenOptions,
 ) {
     let pad = "    ".repeat(indent);
     for stmt in stmts {
@@ -269,7 +277,7 @@ pub(super) fn emit_block_with_thread_ret(
                 writeln!(out, "{pad}{helper}(&__noor_tmp_{tmp_id});").unwrap();
             }
             IrStmt::Return { value: None, drops } => {
-                emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret);
+                emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret, opts);
                 if thread_ret.is_some() {
                     writeln!(out, "{pad}return 0;").unwrap();
                 } else {
@@ -286,7 +294,7 @@ pub(super) fn emit_block_with_thread_ret(
                     *temp_counter += 1;
                     let c_ty = c_type(*ty, program);
                     writeln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};").unwrap();
-                    emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret);
+                    emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret, opts);
                     writeln!(out, "{pad}__st->ret = __noor_ret_{tmp_id};").unwrap();
                     writeln!(out, "{pad}__st->has_ret = 1;").unwrap();
                     writeln!(out, "{pad}return 0;").unwrap();
@@ -297,7 +305,7 @@ pub(super) fn emit_block_with_thread_ret(
                     *temp_counter += 1;
                     let c_ty = c_type(*ty, program);
                     writeln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};").unwrap();
-                    emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret);
+                    emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret, opts);
                     writeln!(out, "{pad}return __noor_ret_{tmp_id};").unwrap();
                 }
             }
@@ -308,17 +316,17 @@ pub(super) fn emit_block_with_thread_ret(
             } => {
                 let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
                 writeln!(out, "{pad}if ({cond_c}) {{").unwrap();
-                emit_block_with_thread_ret(out, then_body, indent + 1, program, temp_counter, thread_ret);
+                emit_block_with_thread_ret(out, then_body, indent + 1, program, temp_counter, thread_ret, opts);
                 if let Some(eb) = else_body {
                     writeln!(out, "{pad}}} else {{").unwrap();
-                    emit_block_with_thread_ret(out, eb, indent + 1, program, temp_counter, thread_ret);
+                    emit_block_with_thread_ret(out, eb, indent + 1, program, temp_counter, thread_ret, opts);
                 }
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::While { cond, body } => {
                 let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
                 writeln!(out, "{pad}while ({cond_c}) {{").unwrap();
-                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret);
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::For {
@@ -374,7 +382,7 @@ pub(super) fn emit_block_with_thread_ret(
                     )
                     .unwrap();
                 }
-                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret);
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
                 writeln!(out, "{pad}}}").unwrap();
                 if *drop_temp_iter {
                     let helper = drop_fn_name(iter.ty, program);
@@ -434,7 +442,7 @@ pub(super) fn emit_block_with_thread_ret(
                     for (_, fname) in &arm.arm_drop_flags {
                         writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
                     }
-                    emit_block_with_thread_ret(out, &arm.body, indent + 1, program, temp_counter, thread_ret);
+                    emit_block_with_thread_ret(out, &arm.body, indent + 1, program, temp_counter, thread_ret, opts);
                 }
                 writeln!(out, "{pad}}}").unwrap();
 
@@ -451,7 +459,7 @@ pub(super) fn emit_block_with_thread_ret(
             }
             IrStmt::Scope(body) => {
                 writeln!(out, "{pad}{{").unwrap();
-                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret);
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::Expr(expr) => {
@@ -460,6 +468,12 @@ pub(super) fn emit_block_with_thread_ret(
                     writeln!(out, "{pad}{expr_c};").unwrap();
                 } else {
                     writeln!(out, "{pad}(void){expr_c};").unwrap();
+                }
+            }
+            IrStmt::Line(span) => {
+                if opts.debug_info && span.line > 0 {
+                    let src_name = program.source_file.as_deref().unwrap_or("main.noor");
+                    writeln!(out, "#line {} {}", span.line, emit_c_string_literal(src_name)).unwrap();
                 }
             }
         }
