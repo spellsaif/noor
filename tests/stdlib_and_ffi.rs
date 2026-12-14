@@ -730,3 +730,85 @@ fn bundled_tcc_compiles_and_runs_noor_program() {
     assert!(out.contains("job-beta-zero-copy-thread-transfer"));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asan_std_json_parse_and_stringify() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_json_test_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("json_test.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/json";
+            import "std/json" { JsonValue };
+
+            fun main() {
+                let raw = "  { \"lang\": \"noor\\n\", \"ver\": 1, \"ok\": true, \"items\": [10, -2, null] } ";
+                match json.parse(raw) {
+                    case Ok(doc) {
+                        doc.with_field("lang", fun(v) {
+                            match v.as_str() {
+                                case Some(s) { println(s.len()); }
+                                case None {}
+                            }
+                        });
+                        doc.with_field("ver", fun(v) {
+                            match v.as_int() {
+                                case Some(n) { println(n); }
+                                case None {}
+                            }
+                        });
+                        doc.with_field("ok", fun(v) {
+                            match v.as_bool() {
+                                case Some(b) { println(b); }
+                                case None {}
+                            }
+                        });
+                        println(json.stringify(doc).len() > 20);
+                    }
+                    case Err(e) {
+                        println("ERR:" + e);
+                    }
+                }
+                match json.parse("{bad") {
+                    case Ok(_) { println("unexpected"); }
+                    case Err(_) { println("bad-err"); }
+                }
+            }
+        "#,
+    )
+    .expect("write json_test.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/json test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, &c_code).expect("write out.c");
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            c_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke clang");
+    assert!(
+        cc.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run json binary");
+    assert!(
+        run.status.success(),
+        "json binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(out.trim(), "5\n1\ntrue\ntrue\nbad-err");
+    let _ = fs::remove_dir_all(&dir);
+}

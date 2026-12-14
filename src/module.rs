@@ -18,6 +18,7 @@ pub struct LoadOptions {
 const EMBEDDED_STD: &[(&str, &str)] = &[
     ("net", include_str!("../std/net.noor")),
     ("http", include_str!("../std/http.noor")),
+    ("json", include_str!("../std/json.noor")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

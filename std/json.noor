@@ -1,0 +1,350 @@
+// JSON parser & serializer for Noor (`import "std/json";`).
+
+struct JsonField {
+    key: String,
+    value: JsonValue,
+}
+
+enum JsonValue {
+    Null,
+    Bool(Bool),
+    Int(Int),
+    Str(String),
+    Array(List<JsonValue>),
+    Object(List<JsonField>),
+}
+
+struct ParserState {
+    src: String,
+    pos: Int,
+    len: Int,
+}
+
+impl ParserState {
+    fun skip_ws(mut self) {
+        while self.pos < self.len {
+            let b = self.src.byte_at(self.pos);
+            if b == 32 || b == 9 || b == 10 || b == 13 {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fun starts_with(in self, in lit: String) Bool {
+        let n = lit.len();
+        if self.pos + n > self.len {
+            return false;
+        }
+        mut i = 0;
+        while i < n {
+            if self.src.byte_at(self.pos + i) != lit.byte_at(i) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fun parse_string_raw(mut self) Result<String, String> {
+        if self.pos >= self.len || self.src.byte_at(self.pos) != 34 {
+            return Err("expected '\"' at offset " + self.pos.to_string());
+        }
+        self.pos += 1;
+        mut out = "";
+        mut chunk_start = self.pos;
+        while self.pos < self.len {
+            let b = self.src.byte_at(self.pos);
+            if b == 34 {
+                if self.pos > chunk_start {
+                    out = out + self.src.slice(Span.new(chunk_start, self.pos - chunk_start));
+                }
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == 92 {
+                if self.pos > chunk_start {
+                    out = out + self.src.slice(Span.new(chunk_start, self.pos - chunk_start));
+                }
+                self.pos += 1;
+                if self.pos >= self.len {
+                    return Err("unterminated escape sequence");
+                }
+                let esc = self.src.byte_at(self.pos);
+                self.pos += 1;
+                match esc {
+                    case 34 { out = out + "\""; }
+                    case 92 { out = out + "\\"; }
+                    case 47 { out = out + "/"; }
+                    case 110 { out = out + "\n"; }
+                    case 114 { out = out + "\r"; }
+                    case 116 { out = out + "\t"; }
+                    case _ {
+                        return Err("unsupported JSON escape at offset " + (self.pos - 1).to_string());
+                    }
+                }
+                chunk_start = self.pos;
+            } else if b < 32 {
+                return Err("unescaped control character in JSON string at offset " + self.pos.to_string());
+            } else {
+                self.pos += 1;
+            }
+        }
+        return Err("unterminated JSON string");
+    }
+
+    fun parse_int_val(mut self) Result<JsonValue, String> {
+        let start = self.pos;
+        mut neg = false;
+        if self.pos < self.len && self.src.byte_at(self.pos) == 45 {
+            neg = true;
+            self.pos += 1;
+        }
+        if self.pos >= self.len {
+            return Err("expected number at offset " + start.to_string());
+        }
+        mut digits = 0;
+        mut val = 0;
+        while self.pos < self.len {
+            let b = self.src.byte_at(self.pos);
+            if b >= 48 && b <= 57 {
+                val = val * 10 + (b - 48);
+                digits += 1;
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if digits == 0 {
+            return Err("invalid JSON number at offset " + start.to_string());
+        }
+        if neg {
+            val = -val;
+        }
+        return Ok(JsonValue.Int(val));
+    }
+
+    fun parse_value(mut self) Result<JsonValue, String> {
+        self.skip_ws();
+        if self.pos >= self.len {
+            return Err("unexpected end of JSON input");
+        }
+        let b = self.src.byte_at(self.pos);
+        if b == 110 {
+            if self.starts_with("null") {
+                self.pos += 4;
+                return Ok(JsonValue.Null);
+            }
+            return Err("invalid literal at offset " + self.pos.to_string());
+        }
+        if b == 116 {
+            if self.starts_with("true") {
+                self.pos += 4;
+                return Ok(JsonValue.Bool(true));
+            }
+            return Err("invalid literal at offset " + self.pos.to_string());
+        }
+        if b == 102 {
+            if self.starts_with("false") {
+                self.pos += 5;
+                return Ok(JsonValue.Bool(false));
+            }
+            return Err("invalid literal at offset " + self.pos.to_string());
+        }
+        if b == 34 {
+            let s = self.parse_string_raw()?;
+            return Ok(JsonValue.Str(s));
+        }
+        if b == 91 {
+            self.pos += 1;
+            mut items: List<JsonValue> = List.new();
+            self.skip_ws();
+            if self.pos < self.len && self.src.byte_at(self.pos) == 93 {
+                self.pos += 1;
+                return Ok(JsonValue.Array(items));
+            }
+            while true {
+                let item = self.parse_value()?;
+                items.push(move item);
+                self.skip_ws();
+                if self.pos >= self.len {
+                    return Err("unterminated JSON array");
+                }
+                let sep = self.src.byte_at(self.pos);
+                if sep == 44 {
+                    self.pos += 1;
+                } else if sep == 93 {
+                    self.pos += 1;
+                    return Ok(JsonValue.Array(items));
+                } else {
+                    return Err("expected ',' or ']' in JSON array at offset " + self.pos.to_string());
+                }
+            }
+        }
+        if b == 123 {
+            self.pos += 1;
+            mut obj: List<JsonField> = List.new();
+            self.skip_ws();
+            if self.pos < self.len && self.src.byte_at(self.pos) == 125 {
+                self.pos += 1;
+                return Ok(JsonValue.Object(obj));
+            }
+            while true {
+                self.skip_ws();
+                let key = self.parse_string_raw()?;
+                self.skip_ws();
+                if self.pos >= self.len || self.src.byte_at(self.pos) != 58 {
+                    return Err("expected ':' after JSON object key at offset " + self.pos.to_string());
+                }
+                self.pos += 1;
+                let val = self.parse_value()?;
+                obj.push(JsonField { key: move key, value: move val });
+                self.skip_ws();
+                if self.pos >= self.len {
+                    return Err("unterminated JSON object");
+                }
+                let sep = self.src.byte_at(self.pos);
+                if sep == 44 {
+                    self.pos += 1;
+                } else if sep == 125 {
+                    self.pos += 1;
+                    return Ok(JsonValue.Object(obj));
+                } else {
+                    return Err("expected ',' or '}' in JSON object at offset " + self.pos.to_string());
+                }
+            }
+        }
+        if b == 45 || (b >= 48 && b <= 57) {
+            return self.parse_int_val();
+        }
+        return Err("unexpected token in JSON at offset " + self.pos.to_string());
+    }
+}
+
+fun parse(in input: String) Result<JsonValue, String> {
+    mut st = ParserState {
+        src: input.clone(),
+        pos: 0,
+        len: input.len(),
+    };
+    let val = st.parse_value()?;
+    st.skip_ws();
+    if st.pos < st.len {
+        return Err("trailing characters in JSON at offset " + st.pos.to_string());
+    }
+    return Ok(val);
+}
+
+fun escape_json_str(in s: String) String {
+    mut out = "\"";
+    mut i = 0;
+    let n = s.len();
+    mut chunk_start = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b == 34 || b == 92 || b == 10 || b == 13 || b == 9 {
+            if i > chunk_start {
+                out = out + s.slice(Span.new(chunk_start, i - chunk_start));
+            }
+            match b {
+                case 34 { out = out + "\\\""; }
+                case 92 { out = out + "\\\\"; }
+                case 10 { out = out + "\\n"; }
+                case 13 { out = out + "\\r"; }
+                case 9 { out = out + "\\t"; }
+                case _ {}
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if n > chunk_start {
+        out = out + s.slice(Span.new(chunk_start, n - chunk_start));
+    }
+    return out + "\"";
+}
+
+fun stringify(in val: JsonValue) String {
+    match val.clone() {
+        case JsonValue.Null { return "null"; }
+        case JsonValue.Bool(b) {
+            if b { return "true"; }
+            return "false";
+        }
+        case JsonValue.Int(n) { return n.to_string(); }
+        case JsonValue.Str(s) { return escape_json_str(s); }
+        case JsonValue.Array(items) {
+            mut out = "[";
+            mut first = true;
+            for item in items {
+                if !first {
+                    out = out + ",";
+                }
+                first = false;
+                out = out + stringify(item);
+            }
+            return out + "]";
+        }
+        case JsonValue.Object(obj) {
+            mut out = "{";
+            mut first = true;
+            for entry in obj {
+                if !first {
+                    out = out + ",";
+                }
+                first = false;
+                out = out + escape_json_str(entry.key) + ":" + stringify(entry.value);
+            }
+            return out + "}";
+        }
+    }
+}
+
+impl JsonValue {
+    fun is_null(in self) Bool {
+        match self {
+            case JsonValue.Null { return true; }
+            case _ { return false; }
+        }
+    }
+
+    fun as_bool(in self) Option<Bool> {
+        match self {
+            case JsonValue.Bool(b) { return Some(b); }
+            case _ { return None; }
+        }
+    }
+
+    fun as_int(in self) Option<Int> {
+        match self {
+            case JsonValue.Int(n) { return Some(n); }
+            case _ { return None; }
+        }
+    }
+
+    fun as_str(in self) Option<String> {
+        match self.clone() {
+            case JsonValue.Str(s) { return Some(s); }
+            case _ { return None; }
+        }
+    }
+
+    fun with_field(in self, in key: String, f: fun(in JsonValue)) {
+        match self.clone() {
+            case JsonValue.Object(obj) {
+                for field in obj {
+                    if field.key == key {
+                        f(field.value);
+                        return;
+                    }
+                }
+            }
+            case _ {}
+        }
+    }
+
+    fun to_string(in self) String {
+        return stringify(self);
+    }
+}

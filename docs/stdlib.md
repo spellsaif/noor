@@ -59,3 +59,23 @@ HTTP/1.1 server built on `std/net`.
 - `server.serve(in self, handler: fun(in Request) Response) Result<Int, String>`
 - `server.close(mut self)`
 - `http.listen(in host: String, port: Int, handler: fun(in Request) Response) Result<Int, String>`
+
+---
+
+## `import "std/json";`
+
+Zero-dependency JSON parser and serializer using `Span` slicing.
+
+### `JsonValue` & `JsonField`
+- `JsonField` fields: `key: String`, `value: JsonValue`
+- `JsonValue` variants: `Null`, `Bool(Bool)`, `Int(Int)`, `Str(String)`, `Array(List<JsonValue>)`, `Object(List<JsonField>)`
+- `val.is_null(in self) Bool`
+- `val.as_bool(in self) Option<Bool>`
+- `val.as_int(in self) Option<Int>`
+- `val.as_str(in self) Option<String>`
+- `val.with_field(in self, in key: String, f: fun(in JsonValue))`
+- `val.to_string(in self) String`
+
+### Functions
+- `json.parse(in input: String) Result<JsonValue, String>`
+- `json.stringify(in val: JsonValue) String`
