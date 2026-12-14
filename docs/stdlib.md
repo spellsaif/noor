@@ -1,0 +1,61 @@
+# Noor Standard Library Reference (`std/`)
+
+Noor's standard library modules are written in Noor and bundled into the compiler binary (with `--stdlib <dir>` and `NOOR_STDLIB` overrides for local development).
+
+---
+
+## `import "std/net";`
+
+POSIX TCP networking primitives (Linux `AF_INET` / `SOCK_STREAM`).
+
+### `TcpListener`
+- `TcpListener.bind(in host: String, port: Int) Result<TcpListener, String>`
+  - Binds an IPv4 TCP socket (`"127.0.0.1"`, `"0.0.0.0"`, etc.). Passing `port: 0` requests an ephemeral OS port.
+- `listener.local_port(in self) Result<Int, String>`
+  - Returns the bound TCP port via `getsockname`.
+- `listener.accept(in self) Result<TcpStream, String>`
+  - Blocks until a client connects and returns the accepted `TcpStream`.
+- `listener.close(mut self)`
+  - Closes the underlying socket descriptor.
+
+### `TcpStream`
+- `TcpStream.connect(in host: String, port: Int) Result<TcpStream, String>`
+  - Connects to an IPv4 TCP endpoint.
+- `stream.read_bytes(in self, max_bytes: Int) Result<String, String>`
+  - Reads up to `max_bytes` bytes (returning an empty `String` on EOF).
+- `stream.write_all(in self, in data: String) Result<Int, String>`
+  - Writes the full `String` buffer (`MSG_NOSIGNAL`) and returns bytes written.
+- `stream.close(mut self)`
+  - Closes the stream socket descriptor.
+
+---
+
+## `import "std/http";`
+
+HTTP/1.1 server built on `std/net`.
+
+### `Header`
+- Fields: `name: String`, `value: String`
+
+### `Request`
+- Fields: `method: String`, `target: String`, `path: String`, `query: String`, `version: String`, `headers: List<Header>`, `body: String`
+- `req.header(in self, in name: String) Option<String>` *(case-insensitive)*
+- `req.has_header(in self, in name: String) Bool`
+
+### `Response`
+- Fields: `status: Int`, `content_type: String`, `headers: List<Header>`, `body: String`
+- `Response.new(status: Int, in content_type: String, in body: String) Response`
+- `Response.text(status: Int, in body: String) Response`
+- `Response.html(status: Int, in body: String) Response`
+- `Response.json(status: Int, in body: String) Response`
+- `Response.no_content() Response`
+- `Response.redirect(status: Int, in location: String) Response`
+- `resp.with_header(move self, in name: String, in value: String) Response`
+
+### `Server` & `http.listen`
+- `Server.bind(in host: String, port: Int) Result<Server, String>`
+- `server.local_port(in self) Result<Int, String>`
+- `server.accept_once(in self, handler: fun(in Request) Response) Result<Int, String>`
+- `server.serve(in self, handler: fun(in Request) Response) Result<Int, String>`
+- `server.close(mut self)`
+- `http.listen(in host: String, port: Int, handler: fun(in Request) Response) Result<Int, String>`

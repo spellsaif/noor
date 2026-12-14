@@ -7,6 +7,7 @@ pub(super) enum TargetTypeKey {
 }
 
 pub(super) struct MonoCtx<'a> {
+    pub(super) trait_impls: &'a HashMap<String, Vec<&'a ImplBlock>>,
     pub(super) struct_defs: &'a HashMap<String, StructDef>,
     pub(super) enum_defs: &'a HashMap<String, EnumDef>,
     pub(super) func_defs: &'a HashMap<String, &'a Function>,
@@ -477,6 +478,7 @@ impl<'a> MonoCtx<'a> {
                 ),
             ));
         }
+        self.check_generic_bounds(&def.generic_params, args, span)?;
 
         if self.depth >= 64 {
             return Err(err(span, "monomorphization depth limit exceeded"));
@@ -953,6 +955,178 @@ impl<'a> MonoCtx<'a> {
         }
     }
 
+    pub(super) fn check_generic_bounds(
+        &mut self,
+        params: &[GenericParam],
+        args: &[Type],
+        span: Span,
+    ) -> Result<(), String> {
+        for (gp, &ty) in params.iter().zip(args.iter()) {
+            for bound in &gp.bounds {
+                match bound.as_str() {
+                    "Send" => {
+                        if !self.is_send(ty) {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "type {} does not satisfy `Send` bound for generic parameter '{}'",
+                                    self.format_type(ty),
+                                    gp.name
+                                ),
+                            ));
+                        }
+                    }
+                    "Copy" => {
+                        if !ty.is_copy() {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "type {} does not satisfy `Copy` bound for generic parameter '{}'",
+                                    self.format_type(ty),
+                                    gp.name
+                                ),
+                            ));
+                        }
+                    }
+                    "TrivialDrop" => {
+                        if !self.is_trivial_drop(ty, span)? {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "type {} does not satisfy `TrivialDrop` bound for generic parameter '{}'",
+                                    self.format_type(ty),
+                                    gp.name
+                                ),
+                            ));
+                        }
+                    }
+                    "Eq" => {
+                        if !self.is_eq_type(ty) {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "type {} does not satisfy `Eq` bound for generic parameter '{}'",
+                                    self.format_type(ty),
+                                    gp.name
+                                ),
+                            ));
+                        }
+                    }
+                    "Clone" => {
+                        if !self.is_clone_type(ty) {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "type {} does not satisfy `Clone` bound for generic parameter '{}'",
+                                    self.format_type(ty),
+                                    gp.name
+                                ),
+                            ));
+                        }
+                    }
+                    trait_name => {
+                        if !self.type_implements_trait(ty, trait_name, span)? {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "type {} does not implement trait '{trait_name}' required by generic parameter '{}'",
+                                    self.format_type(ty),
+                                    gp.name
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn is_eq_type(&self, ty: Type) -> bool {
+        match ty {
+            Type::Int | Type::Float | Type::Bool | Type::String | Type::Span | Type::Ptr | Type::Handle(_) => true,
+            Type::Struct(sid) => self.mono_structs[sid.0].fields.iter().all(|f| self.is_eq_type(f.ty)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_clone_type(&self, ty: Type) -> bool {
+        match ty {
+            Type::File | Type::Mutex(_) | Type::RwLock(_) | Type::Thread(_) | Type::Arena => false,
+            Type::Struct(sid) => self.mono_structs[sid.0].fields.iter().all(|f| self.is_clone_type(f.ty)),
+            Type::Enum(eid) => self.mono_enums[eid.0]
+                .variants
+                .iter()
+                .all(|v| v.fields.iter().all(|&f| self.is_clone_type(f))),
+            _ => true,
+        }
+    }
+
+    pub(super) fn type_implements_trait(
+        &mut self,
+        target_ty: Type,
+        trait_name: &str,
+        span: Span,
+    ) -> Result<bool, String> {
+        let Some(impls) = self.trait_impls.get(trait_name) else {
+            return Ok(false);
+        };
+        let (is_struct, raw_name, target_type_args) = match target_ty {
+            Type::Struct(sid) => {
+                let Some((n, a)) = self
+                    .struct_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == sid).then(|| (n.clone(), a.clone())))
+                else {
+                    return Ok(false);
+                };
+                (true, n, a)
+            }
+            Type::Enum(eid) => {
+                let Some((n, a)) = self
+                    .enum_cache
+                    .iter()
+                    .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
+                else {
+                    return Ok(false);
+                };
+                (false, n, a)
+            }
+            _ => return Ok(false),
+        };
+
+        let candidates: Vec<&ImplBlock> = impls.to_vec();
+        for imp in candidates {
+            let Some((imp_target_name, imp_target_args)) = imp.target.as_named() else {
+                continue;
+            };
+            let target_matches = if is_struct {
+                self.struct_defs.contains_key(imp_target_name) && imp_target_name == raw_name
+            } else {
+                self.enum_defs.contains_key(imp_target_name) && imp_target_name == raw_name
+            };
+            if !target_matches {
+                continue;
+            }
+            let impl_param_names: HashSet<&str> =
+                imp.generic_params.iter().map(|p| p.name.as_str()).collect();
+            let mut env = HashMap::new();
+            if self.match_target_type_args(imp_target_args, &target_type_args, &impl_param_names, &mut env)
+                && env.len() == impl_param_names.len()
+            {
+                let imp_args: Vec<Type> = imp
+                    .generic_params
+                    .iter()
+                    .map(|gp| *env.get(&gp.name).unwrap())
+                    .collect();
+                if self.check_generic_bounds(&imp.generic_params, &imp_args, span).is_ok() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn instantiate_enum(
         &mut self,
         name: &str,
@@ -983,6 +1157,7 @@ impl<'a> MonoCtx<'a> {
                 ),
             ));
         }
+        self.check_generic_bounds(&def.generic_params, args, span)?;
 
         if self.depth >= 64 {
             return Err(err(span, "monomorphization depth limit exceeded"));
@@ -1054,6 +1229,7 @@ impl<'a> MonoCtx<'a> {
                 ),
             ));
         }
+        self.check_generic_bounds(&func.generic_params, args, span)?;
 
         if self.depth >= 64 {
             return Err(err(span, "monomorphization depth limit exceeded"));
@@ -1180,9 +1356,16 @@ impl<'a> MonoCtx<'a> {
             }
         }
 
-        let Some((_imp, method, mut type_env)) = matched else {
+        let Some((imp, method, mut type_env)) = matched else {
             return Ok(None);
         };
+
+        let imp_args: Vec<Type> = imp
+            .generic_params
+            .iter()
+            .map(|gp| *type_env.get(&gp.name).unwrap())
+            .collect();
+        self.check_generic_bounds(&imp.generic_params, &imp_args, span)?;
 
         if method_type_args.len() != method.generic_params.len() {
             return Err(err(
@@ -1194,6 +1377,7 @@ impl<'a> MonoCtx<'a> {
                 ),
             ));
         }
+        self.check_generic_bounds(&method.generic_params, method_type_args, span)?;
 
         for (gp, ty) in method.generic_params.iter().zip(method_type_args.iter()) {
             if type_env.contains_key(&gp.name) {

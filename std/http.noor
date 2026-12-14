@@ -145,6 +145,13 @@ impl Request {
         }
         return None;
     }
+
+    fun has_header(in self, in name: String) Bool {
+        match self.header(name) {
+            case Some(_) { return true; }
+            case None { return false; }
+        }
+    }
 }
 
 impl Response {
@@ -167,6 +174,15 @@ impl Response {
 
     fun json(status: Int, in body: String) Response {
         return Response.new(status, "application/json; charset=utf-8", body);
+    }
+
+    fun no_content() Response {
+        return Response.new(204, "text/plain; charset=utf-8", "");
+    }
+
+    fun redirect(status: Int, in location: String) Response {
+        return Response.new(status, "text/plain; charset=utf-8", "")
+            .with_header("Location", location);
     }
 
     fun with_header(move self, in name: String, in value: String) Response {

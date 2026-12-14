@@ -455,7 +455,10 @@ pub(super) fn collect_active_flags(stmts: &[IrStmt], flags: &mut HashSet<String>
                     collect_active_flags(eb, flags);
                 }
             }
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
+            IrStmt::While { body, .. }
+            | IrStmt::For { body, .. }
+            | IrStmt::ForRange { body, .. }
+            | IrStmt::Scope(body) => {
                 collect_active_flags(body, flags);
             }
             IrStmt::Match { arms, .. } => {
@@ -485,7 +488,10 @@ pub(super) fn prune_unused_flags(stmts: &mut Vec<IrStmt>, active: &HashSet<Strin
                     prune_unused_flags(eb, active);
                 }
             }
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
+            IrStmt::While { body, .. }
+            | IrStmt::For { body, .. }
+            | IrStmt::ForRange { body, .. }
+            | IrStmt::Scope(body) => {
                 prune_unused_flags(body, active);
             }
             IrStmt::Match { arms, .. } => {
@@ -583,7 +589,10 @@ pub(super) fn attach_let_and_arm_flags(
                     attach_let_and_arm_flags(eb, ctx, active);
                 }
             }
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
+            IrStmt::While { body, .. }
+            | IrStmt::For { body, .. }
+            | IrStmt::ForRange { body, .. }
+            | IrStmt::Scope(body) => {
                 attach_let_and_arm_flags(body, ctx, active);
             }
             IrStmt::Match { arms, .. } => {
@@ -614,7 +623,7 @@ pub(super) fn collect_pattern_moved_locals(pat: &IrPattern, out: &mut Vec<LocalI
                 out.push(*local);
             }
         }
-        IrPattern::Variant { bindings, .. } => {
+        IrPattern::Variant { bindings, .. } | IrPattern::Or(bindings) => {
             for b in bindings {
                 collect_pattern_moved_locals(b, out);
             }

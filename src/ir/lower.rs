@@ -747,6 +747,255 @@ impl<'a> LowerCtx<'a> {
                 Ok(false)
             }
 
+            TypedStmt::ForRange {
+                mutable: _,
+                var_name,
+                start,
+                end,
+                body,
+            } => {
+                let mut pre = Vec::new();
+                let mut post_writes = Vec::new();
+                let mut temp_drops = Vec::new();
+                let ir_start =
+                    self.lower_expr(start, false, &mut pre, &mut post_writes, &mut temp_drops)?;
+                let ir_end =
+                    self.lower_expr(end, false, &mut pre, &mut post_writes, &mut temp_drops)?;
+                out.extend(pre);
+                out.extend(post_writes);
+                out.extend(temp_drops);
+
+                let pre_states = self.states.clone();
+                let scope_depth = self.scopes.len();
+                self.loop_stack.push((
+                    scope_depth,
+                    LoopExitStates {
+                        continue_states: Vec::new(),
+                        break_states: Vec::new(),
+                    },
+                ));
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let loop_var_id = self.alloc_local(var_name.clone(), Type::Int, true, false);
+                let var_c_name = self.locals[loop_var_id.0].c_name.clone();
+                let (mut ir_body, body_term) = self.lower_block(body, false)?;
+                let loop_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                if !body_term {
+                    ir_body.extend(self.emit_drops_for_locals(&loop_locals));
+                }
+                for id in loop_locals {
+                    self.states.remove(&id);
+                }
+                let (_, mut exits) = self.loop_stack.pop().unwrap();
+                if !body_term {
+                    exits.continue_states.push(self.states.clone());
+                }
+                let mut back_edge = pre_states.clone();
+                for cs in &exits.continue_states {
+                    back_edge = merge_state_maps(&back_edge, cs, self.structs);
+                }
+                if back_edge != pre_states {
+                    self.states = back_edge.clone();
+                    let prev_suppress = self.suppress_flag_writes;
+                    self.suppress_flag_writes = true;
+                    self.scopes.push(Vec::new());
+                    self.name_scopes.push(HashMap::new());
+                    let _ = self.alloc_local(var_name.clone(), Type::Int, true, false);
+                    let _ = self.lower_block(body, false)?;
+                    let loop_locals2 = self.scopes.pop().unwrap();
+                    self.name_scopes.pop().unwrap();
+                    for id in loop_locals2 {
+                        self.states.remove(&id);
+                    }
+                    self.suppress_flag_writes = prev_suppress;
+                }
+                let mut post_loop = back_edge;
+                for bs in &exits.break_states {
+                    post_loop = merge_state_maps(&post_loop, bs, self.structs);
+                }
+                self.states = post_loop;
+                out.push(IrStmt::ForRange {
+                    var_c_name,
+                    start: ir_start,
+                    end: ir_end,
+                    body: ir_body,
+                });
+                Ok(false)
+            }
+
+            TypedStmt::ForNext {
+                mutable: _,
+                var_name,
+                elem_ty,
+                iter,
+                next_fn_c_name,
+                opt_enum_id,
+                body,
+            } => {
+                let mut pre = Vec::new();
+                let mut post_writes = Vec::new();
+                let mut temp_drops = Vec::new();
+                let ir_iter =
+                    self.lower_expr(iter, true, &mut pre, &mut post_writes, &mut temp_drops)?;
+                out.extend(pre);
+                out.extend(post_writes);
+                out.extend(temp_drops);
+
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let iter_id = self.alloc_local("__iter".to_string(), iter.ty, false, false);
+                let iter_c_name = self.locals[iter_id.0].c_name.clone();
+                self.states.insert(iter_id, InitState::Owned);
+
+                let mut scope_stmts = Vec::new();
+                scope_stmts.push(IrStmt::Let {
+                    local: iter_id,
+                    c_name: iter_c_name.clone(),
+                    ty: iter.ty,
+                    value: ir_iter,
+                    drop_flags: Vec::new(),
+                });
+
+                let pre_states = self.states.clone();
+                let scope_depth = self.scopes.len();
+                self.loop_stack.push((
+                    scope_depth,
+                    LoopExitStates {
+                        continue_states: Vec::new(),
+                        break_states: Vec::new(),
+                    },
+                ));
+
+                let opt_ty = Type::Enum(*opt_enum_id);
+                let opt_c_name = format!("noor_{}", self.next_temp_name("__opt"));
+                let opt_id = LocalId(self.locals.len());
+                self.locals.push(LocalMeta {
+                    name: opt_c_name.clone(),
+                    c_name: opt_c_name.clone(),
+                    ty: opt_ty,
+                    is_borrowed_param: false,
+                    is_mut_param: false,
+                    needs_drop: false,
+                });
+                let none_idx = self.enums[opt_enum_id.0]
+                    .variants
+                    .iter()
+                    .position(|v| v.name == "None")
+                    .unwrap();
+                let some_idx = self.enums[opt_enum_id.0]
+                    .variants
+                    .iter()
+                    .position(|v| v.name == "Some")
+                    .unwrap();
+                let call_next = IrExpr {
+                    kind: IrExprKind::Call {
+                        c_callee: next_fn_c_name.clone(),
+                        args: vec![IrCallArg::Value {
+                            mode: ParamMode::Mut,
+                            expr: IrExpr {
+                                kind: IrExprKind::Var {
+                                    c_name: iter_c_name,
+                                    is_mut_param: false,
+                                },
+                                ty: iter.ty,
+                            },
+                        }],
+                    },
+                    ty: opt_ty,
+                };
+                let opt_var = IrExpr {
+                    kind: IrExprKind::Var {
+                        c_name: opt_c_name.clone(),
+                        is_mut_param: false,
+                    },
+                    ty: opt_ty,
+                };
+
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let var_id = self.alloc_local(var_name.clone(), *elem_ty, false, false);
+                let var_c_name = self.locals[var_id.0].c_name.clone();
+                self.states.insert(var_id, InitState::Owned);
+
+                let (mut inner_body, body_term) = self.lower_block(body, false)?;
+                let loop_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                if !body_term {
+                    inner_body.extend(self.emit_drops_for_locals(&loop_locals));
+                }
+                for id in loop_locals {
+                    self.states.remove(&id);
+                }
+
+                let mut full_body = vec![
+                    IrStmt::Let {
+                        local: opt_id,
+                        c_name: opt_c_name,
+                        ty: opt_ty,
+                        value: call_next,
+                        drop_flags: Vec::new(),
+                    },
+                    IrStmt::If {
+                        cond: IrExpr {
+                            kind: IrExprKind::EnumVariantTagIs {
+                                expr: Box::new(opt_var.clone()),
+                                tag: none_idx,
+                            },
+                            ty: Type::Bool,
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: None,
+                    },
+                    IrStmt::Let {
+                        local: var_id,
+                        c_name: var_c_name,
+                        ty: *elem_ty,
+                        value: IrExpr {
+                            kind: IrExprKind::EnumVariantField {
+                                expr: Box::new(opt_var),
+                                variant_idx: some_idx,
+                                field_idx: 0,
+                            },
+                            ty: *elem_ty,
+                        },
+                        drop_flags: Vec::new(),
+                    },
+                ];
+                full_body.extend(inner_body);
+
+                let (_, mut exits) = self.loop_stack.pop().unwrap();
+                if !body_term {
+                    exits.continue_states.push(self.states.clone());
+                }
+                let mut back_edge = pre_states.clone();
+                for cs in &exits.continue_states {
+                    back_edge = merge_state_maps(&back_edge, cs, self.structs);
+                }
+                let mut post_loop = back_edge;
+                for bs in &exits.break_states {
+                    post_loop = merge_state_maps(&post_loop, bs, self.structs);
+                }
+                self.states = post_loop;
+
+                scope_stmts.push(IrStmt::While {
+                    cond: IrExpr {
+                        kind: IrExprKind::Bool(true),
+                        ty: Type::Bool,
+                    },
+                    body: full_body,
+                });
+
+                let outer_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                scope_stmts.extend(self.emit_drops_for_locals(&outer_locals));
+                for id in outer_locals {
+                    self.states.remove(&id);
+                }
+                out.push(IrStmt::Scope(scope_stmts));
+                Ok(false)
+            }
+
             TypedStmt::Match { expr, arms } => self.lower_match(expr, arms, out),
 
             TypedStmt::With {
@@ -883,7 +1132,8 @@ impl<'a> LowerCtx<'a> {
         arms: &[TypedMatchArm],
         out: &mut Vec<IrStmt>,
     ) -> Result<bool, String> {
-        let moves_scrutinee = arms.iter().any(|arm| pattern_binds_non_copy(&arm.pattern));
+        let has_guard = arms.iter().any(|a| a.guard.is_some());
+        let moves_scrutinee = !has_guard && arms.iter().any(|arm| pattern_binds_non_copy(&arm.pattern));
         let mut pre = Vec::new();
         let mut post_writes = Vec::new();
         let mut temp_drops = Vec::new();
@@ -919,6 +1169,23 @@ impl<'a> LowerCtx<'a> {
             self.name_scopes.push(HashMap::new());
 
             let ir_pat = self.lower_pattern(&arm.pattern, expr.ty, moves_scrutinee);
+            let ir_guard = match &arm.guard {
+                Some(g) => {
+                    let mut g_pre = Vec::new();
+                    let mut g_post = Vec::new();
+                    let mut g_drops = Vec::new();
+                    let ig =
+                        self.lower_expr(g, false, &mut g_pre, &mut g_post, &mut g_drops)?;
+                    if !g_pre.is_empty() || !g_post.is_empty() || !g_drops.is_empty() {
+                        return Err(format!(
+                            "{}: `match` guard cannot contain complex temporary allocations or moves",
+                            self.err_prefix()
+                        ));
+                    }
+                    Some(ig)
+                }
+                None => None,
+            };
             let (mut arm_body, arm_term) = self.lower_block(&arm.body, false)?;
             let arm_locals = self.scopes.pop().unwrap();
             self.name_scopes.pop().unwrap();
@@ -933,6 +1200,7 @@ impl<'a> LowerCtx<'a> {
             arm_results.push((
                 IrMatchArm {
                     pattern: ir_pat,
+                    guard: ir_guard,
                     arm_drop_flags: Vec::new(),
                     body: arm_body,
                 },
@@ -1002,6 +1270,11 @@ impl<'a> LowerCtx<'a> {
             TypedPattern::Int(n) => IrPattern::Int(*n),
             TypedPattern::Bool(b) => IrPattern::Bool(*b),
             TypedPattern::String(s) => IrPattern::String(s.clone()),
+            TypedPattern::Or(alts) => IrPattern::Or(
+                alts.iter()
+                    .map(|p| self.lower_pattern(p, expected_ty, moves_scrutinee))
+                    .collect(),
+            ),
             TypedPattern::Binding { name, ty } => {
                 let is_borrowed = !moves_scrutinee || ty.is_copy();
                 let id = self.alloc_local(name.clone(), *ty, is_borrowed, false);

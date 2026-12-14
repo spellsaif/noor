@@ -176,6 +176,12 @@ pub enum IrStmt {
         drop_temp_iter: bool,
         body: Vec<IrStmt>,
     },
+    ForRange {
+        var_c_name: String,
+        start: IrExpr,
+        end: IrExpr,
+        body: Vec<IrStmt>,
+    },
     Match {
         expr: IrExpr,
         scrutinee_ty: Type,
@@ -192,6 +198,7 @@ pub enum IrStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrMatchArm {
     pub pattern: IrPattern,
+    pub guard: Option<IrExpr>,
     pub arm_drop_flags: Vec<(FlagKey, String)>,
     pub body: Vec<IrStmt>,
 }
@@ -208,6 +215,7 @@ pub enum IrPattern {
     Int(i64),
     Bool(bool),
     String(String),
+    Or(Vec<IrPattern>),
     Variant {
         enum_id: EnumId,
         variant_idx: usize,

@@ -186,9 +186,19 @@ pub(super) fn any_stmt_expr_matches(stmts: &[IrStmt], pred: &dyn Fn(&IrExpr) -> 
         IrStmt::For { iter, body, .. } => {
             any_ir_expr_matches(iter, pred) || any_stmt_expr_matches(body, pred)
         }
+        IrStmt::ForRange {
+            start, end, body, ..
+        } => {
+            any_ir_expr_matches(start, pred)
+                || any_ir_expr_matches(end, pred)
+                || any_stmt_expr_matches(body, pred)
+        }
         IrStmt::Match { expr, arms, .. } => {
             any_ir_expr_matches(expr, pred)
-                || arms.iter().any(|a| any_stmt_expr_matches(&a.body, pred))
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(|g| any_ir_expr_matches(g, pred))
+                        || any_stmt_expr_matches(&a.body, pred)
+                })
         }
         IrStmt::Scope(body) => any_stmt_expr_matches(body, pred),
         _ => false,
@@ -541,6 +551,9 @@ pub(super) fn uses_span(program: &IrProgram) -> bool {
                     || else_body.as_deref().is_some_and(stmts_have_span)
             }
             IrStmt::While { cond, body } => expr_has_span(cond) || stmts_have_span(body),
+            IrStmt::ForRange {
+                start, end, body, ..
+            } => expr_has_span(start) || expr_has_span(end) || stmts_have_span(body),
             IrStmt::For {
                 elem_ty,
                 iter,
@@ -598,7 +611,10 @@ pub(super) fn uses_arena(program: &IrProgram) -> bool {
                 else_body,
                 ..
             } => stmts_have_arena(then_body) || else_body.as_deref().is_some_and(stmts_have_arena),
-            IrStmt::While { body, .. } | IrStmt::For { body, .. } | IrStmt::Scope(body) => {
+            IrStmt::While { body, .. }
+            | IrStmt::For { body, .. }
+            | IrStmt::ForRange { body, .. }
+            | IrStmt::Scope(body) => {
                 stmts_have_arena(body)
             }
             IrStmt::Match { arms, .. } => arms.iter().any(|a| stmts_have_arena(&a.body)),
@@ -806,6 +822,9 @@ pub(super) fn uses_string(program: &IrProgram) -> bool {
                     || else_body.as_deref().is_some_and(stmts_have_str)
             }
             IrStmt::While { cond, body } => expr_has_str(cond) || stmts_have_str(body),
+            IrStmt::ForRange {
+                start, end, body, ..
+            } => expr_has_str(start) || expr_has_str(end) || stmts_have_str(body),
             IrStmt::For {
                 elem_ty,
                 iter,
@@ -1111,6 +1130,13 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                 }
                 IrStmt::For { iter, body, .. } => {
                     scan_expr(iter, program, set);
+                    scan_stmts(body, program, set);
+                }
+                IrStmt::ForRange {
+                    start, end, body, ..
+                } => {
+                    scan_expr(start, program, set);
+                    scan_expr(end, program, set);
                     scan_stmts(body, program, set);
                 }
                 IrStmt::Scope(body) => {

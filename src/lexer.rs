@@ -8,6 +8,7 @@ pub enum TokenKind {
     Fun,
     Struct,
     Enum,
+    Trait,
     Impl,
     Let,
     Mut,
@@ -61,6 +62,7 @@ pub enum TokenKind {
     LBracket,
     RBracket,
     Dot,
+    DotDot,
     Comma,
     Colon,
     Semicolon,
@@ -141,7 +143,13 @@ impl Lexer {
                 ';' => TokenKind::Semicolon,
                 ':' => TokenKind::Colon,
                 ',' => TokenKind::Comma,
-                '.' => TokenKind::Dot,
+                '.' => {
+                    if self.match_char('.') {
+                        TokenKind::DotDot
+                    } else {
+                        TokenKind::Dot
+                    }
+                }
                 '?' => TokenKind::Question,
                 '(' => TokenKind::LParen,
                 ')' => TokenKind::RParen,
@@ -357,6 +365,7 @@ impl Lexer {
             "fun" => TokenKind::Fun,
             "struct" => TokenKind::Struct,
             "enum" => TokenKind::Enum,
+            "trait" => TokenKind::Trait,
             "impl" => TokenKind::Impl,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,

@@ -389,6 +389,33 @@ pub(super) fn emit_block_with_thread_ret(
                     writeln!(out, "{pad}{helper}(&{iter_ref});").unwrap();
                 }
             }
+            IrStmt::ForRange {
+                var_c_name,
+                start,
+                end,
+                body,
+            } => {
+                let loop_id = *temp_counter;
+                *temp_counter += 1;
+                let start_c = emit_expr(start, program);
+                let end_c = emit_expr(end, program);
+                writeln!(out, "{pad}long long __noor_end_{loop_id} = {end_c};").unwrap();
+                writeln!(
+                    out,
+                    "{pad}for (long long {var_c_name} = {start_c}; {var_c_name} < __noor_end_{loop_id}; {var_c_name}++) {{"
+                )
+                .unwrap();
+                emit_block_with_thread_ret(
+                    out,
+                    body,
+                    indent + 1,
+                    program,
+                    temp_counter,
+                    thread_ret,
+                    opts,
+                );
+                writeln!(out, "{pad}}}").unwrap();
+            }
             IrStmt::Match {
                 expr,
                 scrutinee_ty,
@@ -402,49 +429,122 @@ pub(super) fn emit_block_with_thread_ret(
                 let scrut_val = emit_expr(expr, program);
                 writeln!(out, "{pad}{scrut_ty} {tmp_name} = {scrut_val};").unwrap();
 
-                let last_idx = arms.len().saturating_sub(1);
-                for (idx, arm) in arms.iter().enumerate() {
-                    let mut conds = Vec::new();
-                    let mut bindings = Vec::new();
-                    collect_pattern_checks(
-                        &arm.pattern,
-                        &tmp_name,
-                        program,
-                        &mut conds,
-                        &mut bindings,
-                    );
-
-                    if arms.len() == 1 {
-                        writeln!(out, "{pad}{{").unwrap();
-                    } else if idx == 0 {
+                let has_guards = arms.iter().any(|a| a.guard.is_some());
+                if has_guards {
+                    let end_label = format!("__noor_match_end_{tmp_id}");
+                    for arm in arms {
+                        let mut conds = Vec::new();
+                        let mut bindings = Vec::new();
+                        collect_pattern_checks(
+                            &arm.pattern,
+                            &tmp_name,
+                            program,
+                            &mut conds,
+                            &mut bindings,
+                        );
                         let cond_str = if conds.is_empty() {
                             "1".to_string()
                         } else {
                             conds.join(" && ")
                         };
                         writeln!(out, "{pad}if ({cond_str}) {{").unwrap();
-                    } else if idx == last_idx {
-                        writeln!(out, "{pad}}} else {{").unwrap();
-                    } else {
-                        let cond_str = if conds.is_empty() {
-                            "1".to_string()
+                        let inner_pad = "    ".repeat(indent + 1);
+                        for (var_c_name, var_ty, access_expr) in bindings {
+                            let b_ty = c_type(var_ty, program);
+                            writeln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};")
+                                .unwrap();
+                        }
+                        if let Some(guard) = &arm.guard {
+                            let g_c = emit_expr(guard, program);
+                            writeln!(out, "{inner_pad}if ({g_c}) {{").unwrap();
+                            let body_pad = "    ".repeat(indent + 2);
+                            for (_, fname) in &arm.arm_drop_flags {
+                                writeln!(out, "{body_pad}_Bool {fname} = 1;").unwrap();
+                            }
+                            emit_block_with_thread_ret(
+                                out,
+                                &arm.body,
+                                indent + 2,
+                                program,
+                                temp_counter,
+                                thread_ret,
+                                opts,
+                            );
+                            writeln!(out, "{body_pad}goto {end_label};").unwrap();
+                            writeln!(out, "{inner_pad}}}").unwrap();
                         } else {
-                            conds.join(" && ")
-                        };
-                        writeln!(out, "{pad}}} else if ({cond_str}) {{").unwrap();
+                            for (_, fname) in &arm.arm_drop_flags {
+                                writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
+                            }
+                            emit_block_with_thread_ret(
+                                out,
+                                &arm.body,
+                                indent + 1,
+                                program,
+                                temp_counter,
+                                thread_ret,
+                                opts,
+                            );
+                            writeln!(out, "{inner_pad}goto {end_label};").unwrap();
+                        }
+                        writeln!(out, "{pad}}}").unwrap();
                     }
+                    writeln!(out, "{pad}abort(); __builtin_unreachable();").unwrap();
+                    writeln!(out, "{end_label}: (void)0;").unwrap();
+                } else {
+                    let last_idx = arms.len().saturating_sub(1);
+                    for (idx, arm) in arms.iter().enumerate() {
+                        let mut conds = Vec::new();
+                        let mut bindings = Vec::new();
+                        collect_pattern_checks(
+                            &arm.pattern,
+                            &tmp_name,
+                            program,
+                            &mut conds,
+                            &mut bindings,
+                        );
 
-                    let inner_pad = "    ".repeat(indent + 1);
-                    for (var_c_name, var_ty, access_expr) in bindings {
-                        let b_ty = c_type(var_ty, program);
-                        writeln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};").unwrap();
+                        if arms.len() == 1 {
+                            writeln!(out, "{pad}{{").unwrap();
+                        } else if idx == 0 {
+                            let cond_str = if conds.is_empty() {
+                                "1".to_string()
+                            } else {
+                                conds.join(" && ")
+                            };
+                            writeln!(out, "{pad}if ({cond_str}) {{").unwrap();
+                        } else if idx == last_idx {
+                            writeln!(out, "{pad}}} else {{").unwrap();
+                        } else {
+                            let cond_str = if conds.is_empty() {
+                                "1".to_string()
+                            } else {
+                                conds.join(" && ")
+                            };
+                            writeln!(out, "{pad}}} else if ({cond_str}) {{").unwrap();
+                        }
+
+                        let inner_pad = "    ".repeat(indent + 1);
+                        for (var_c_name, var_ty, access_expr) in bindings {
+                            let b_ty = c_type(var_ty, program);
+                            writeln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};")
+                                .unwrap();
+                        }
+                        for (_, fname) in &arm.arm_drop_flags {
+                            writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
+                        }
+                        emit_block_with_thread_ret(
+                            out,
+                            &arm.body,
+                            indent + 1,
+                            program,
+                            temp_counter,
+                            thread_ret,
+                            opts,
+                        );
                     }
-                    for (_, fname) in &arm.arm_drop_flags {
-                        writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
-                    }
-                    emit_block_with_thread_ret(out, &arm.body, indent + 1, program, temp_counter, thread_ret, opts);
+                    writeln!(out, "{pad}}}").unwrap();
                 }
-                writeln!(out, "{pad}}}").unwrap();
 
                 if *move_scrutinee && type_needs_drop(*scrutinee_ty, program) {
                     let helper = drop_fn_name(*scrutinee_ty, program);
@@ -527,6 +627,38 @@ pub(super) fn collect_pattern_checks(
             let escaped = emit_c_string_literal(s);
             let len = s.len();
             conds.push(format!("noor_str_eq_lit({access}, {escaped}, {len}ULL)"));
+        }
+        IrPattern::Or(alts) => {
+            let mut alt_cond_strs = Vec::with_capacity(alts.len());
+            let mut alt_bind_lists = Vec::with_capacity(alts.len());
+            for alt in alts {
+                let mut sub_conds = Vec::new();
+                let mut sub_bindings = Vec::new();
+                collect_pattern_checks(alt, access, program, &mut sub_conds, &mut sub_bindings);
+                let cs = if sub_conds.is_empty() {
+                    "1".to_string()
+                } else {
+                    format!("({})", sub_conds.join(" && "))
+                };
+                alt_cond_strs.push(cs);
+                alt_bind_lists.push(sub_bindings);
+            }
+            conds.push(format!("({})", alt_cond_strs.join(" || ")));
+            if let Some(first_binds) = alt_bind_lists.first() {
+                for (b_idx, (c_name, var_ty, _)) in first_binds.iter().enumerate() {
+                    let mut expr = alt_bind_lists
+                        .last()
+                        .and_then(|v| v.get(b_idx))
+                        .map(|(_, _, e)| e.clone())
+                        .unwrap_or_default();
+                    for i in (0..alt_bind_lists.len().saturating_sub(1)).rev() {
+                        if let Some((_, _, alt_e)) = alt_bind_lists[i].get(b_idx) {
+                            expr = format!("({} ? ({alt_e}) : ({expr}))", alt_cond_strs[i]);
+                        }
+                    }
+                    bindings.push((c_name.clone(), *var_ty, expr));
+                }
+            }
         }
         IrPattern::Variant {
             enum_id,

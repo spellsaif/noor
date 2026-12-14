@@ -3,7 +3,8 @@ use crate::{
         ArgMode, AssignOp, BinaryOp, Block, CallArg, CallbackParam, CallbackParamSpec, EnumDef,
         Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam, ImplBlock, ImportBinding,
         ImportDecl, MatchArm, Param, ParamMode, Pattern, PatternKind, Program, Span, Stmt,
-        StructDef, StructFieldInit, TypeRef, TypeRefKind, UnaryOp, VariantDef,
+        StructDef, StructFieldInit, TraitDef, TraitMethodSig, TypeRef, TypeRefKind, UnaryOp,
+        VariantDef,
     },
     lexer::{Token, TokenKind},
 };
@@ -80,6 +81,7 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, String> {
         let mut imports = Vec::new();
         let mut externs = Vec::new();
+        let mut traits = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
         let mut impls = Vec::new();
@@ -89,6 +91,7 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Import => imports.push(self.parse_import_decl()?),
                 TokenKind::Extern => externs.push(self.parse_extern_func()?),
+                TokenKind::Trait => traits.push(self.parse_trait_def()?),
                 TokenKind::Struct => structs.push(self.parse_struct_def()?),
                 TokenKind::Enum => enums.push(self.parse_enum_def()?),
                 TokenKind::Impl => impls.push(self.parse_impl_block()?),
@@ -96,7 +99,7 @@ impl Parser {
                 ref other => {
                     let tok = self.peek();
                     return Err(format!(
-                        "line {}, col {}: expected top-level 'import', 'extern', 'struct', 'enum', 'impl', or 'fun', found {:?}",
+                        "line {}, col {}: expected top-level 'import', 'extern', 'trait', 'struct', 'enum', 'impl', or 'fun', found {:?}",
                         tok.line, tok.col, other
                     ));
                 }
@@ -106,6 +109,7 @@ impl Parser {
         Ok(Program {
             imports,
             externs,
+            traits,
             structs,
             enums,
             impls,
@@ -216,7 +220,25 @@ impl Parser {
         let mut params = Vec::new();
         while !matches!(self.peek().kind, TokenKind::Greater | TokenKind::Eof) {
             let (name, span) = self.expect_ident("generic parameter name")?;
-            params.push(GenericParam { name, span });
+            let mut bounds = Vec::new();
+            if self.peek().kind == TokenKind::Colon {
+                self.advance();
+                loop {
+                    let (mut bname, _) = self.expect_ident("trait bound name")?;
+                    if self.peek().kind == TokenKind::Dot {
+                        self.advance();
+                        let (member, _) = self.expect_ident("trait name after '.'")?;
+                        bname = format!("{bname}.{member}");
+                    }
+                    bounds.push(bname);
+                    if self.peek().kind == TokenKind::Plus {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            params.push(GenericParam { name, bounds, span });
             if self.peek().kind == TokenKind::Comma {
                 self.advance();
             } else {
@@ -225,6 +247,59 @@ impl Parser {
         }
         self.expect(&TokenKind::Greater, "'>'")?;
         Ok(params)
+    }
+
+    fn parse_trait_def(&mut self) -> Result<TraitDef, String> {
+        let kw = self.expect(&TokenKind::Trait, "'trait'")?;
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        let (name, _) = self.expect_ident("trait name")?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+        let mut methods = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            let fn_tok = self.expect(&TokenKind::Fun, "'fun' in trait body")?;
+            let m_span = Span {
+                line: fn_tok.line,
+                col: fn_tok.col,
+            };
+            let (m_name, _) = self.expect_ident("trait method name")?;
+            self.expect(&TokenKind::LParen, "'('")?;
+            let mut params = Vec::new();
+            if self.peek().kind != TokenKind::RParen {
+                loop {
+                    params.push(self.parse_param()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                        if self.peek().kind == TokenKind::RParen {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RParen, "')'")?;
+            let return_type = if self.peek().kind == TokenKind::Semicolon {
+                None
+            } else {
+                Some(self.parse_type_ref()?)
+            };
+            self.expect(&TokenKind::Semicolon, "';' after trait method signature")?;
+            methods.push(TraitMethodSig {
+                name: m_name,
+                params,
+                return_type,
+                span: m_span,
+            });
+        }
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(TraitDef {
+            name,
+            methods,
+            span,
+        })
     }
 
     fn parse_struct_def(&mut self) -> Result<StructDef, String> {
@@ -322,6 +397,13 @@ impl Parser {
         };
         let generic_params = self.parse_generic_params()?;
         let target = self.parse_type_ref()?;
+        let trait_name = if self.peek().kind == TokenKind::Colon {
+            self.advance();
+            let (tname, _) = self.expect_ident("trait name")?;
+            Some(tname)
+        } else {
+            None
+        };
         self.expect(&TokenKind::LBrace, "'{'")?;
 
         let mut methods = Vec::new();
@@ -332,6 +414,7 @@ impl Parser {
         self.expect(&TokenKind::RBrace, "'}'")?;
         Ok(ImplBlock {
             generic_params,
+            trait_name,
             target,
             methods,
             span,
@@ -742,9 +825,16 @@ impl Parser {
             self.expect(&TokenKind::Case, "'case' in match arm")?;
             let arm_span = self.span();
             let pattern = self.parse_pattern()?;
+            let guard = if self.peek().kind == TokenKind::If {
+                self.advance();
+                Some(self.parse_expr_with_struct(false)?)
+            } else {
+                None
+            };
             let body = self.parse_block()?;
             arms.push(MatchArm {
                 pattern,
+                guard,
                 body,
                 span: arm_span,
             });
@@ -755,6 +845,23 @@ impl Parser {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, String> {
+        let first = self.parse_pattern_atom()?;
+        if self.peek().kind != TokenKind::Pipe {
+            return Ok(first);
+        }
+        let span = first.span;
+        let mut alts = vec![first];
+        while self.peek().kind == TokenKind::Pipe {
+            self.advance();
+            alts.push(self.parse_pattern_atom()?);
+        }
+        Ok(Pattern {
+            kind: PatternKind::Or(alts),
+            span,
+        })
+    }
+
+    fn parse_pattern_atom(&mut self) -> Result<Pattern, String> {
         let tok = self.peek().clone();
         let span = Span {
             line: tok.line,
@@ -919,7 +1026,20 @@ impl Parser {
     }
 
     fn parse_expr_with_struct(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
-        self.parse_or(allow_struct_lit)
+        let start = self.parse_or(allow_struct_lit)?;
+        if self.peek().kind == TokenKind::DotDot {
+            let span = start.span;
+            self.advance();
+            let end = self.parse_or(allow_struct_lit)?;
+            return Ok(Expr {
+                kind: ExprKind::Range {
+                    start: Box::new(start),
+                    end: Box::new(end),
+                },
+                span,
+            });
+        }
+        Ok(start)
     }
 
     fn parse_or(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {

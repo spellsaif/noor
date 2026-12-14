@@ -874,4 +874,181 @@ fn rejects_nested_callback_capture_aliasing() {
     );
 }
 
+#[test]
+fn asan_traits_and_generic_constraints() {
+    let out = run_asan_ok(
+        r#"
+            trait Describable {
+                fun describe(in self) String;
+            }
+
+            struct Item {
+                id: Int,
+                tag: String,
+            }
+
+            impl Item: Describable {
+                fun describe(in self) String {
+                    return self.tag + ":" + self.id.to_string();
+                }
+            }
+
+            fun render<T: Describable + Send + Clone>(in val: T) String {
+                let cloned = val.clone();
+                return cloned.describe();
+            }
+
+            fun main() {
+                let item = Item { id: 7, tag: "noor" };
+                println(render<Item>(item));
+            }
+        "#,
+    );
+    assert_eq!(out.trim(), "noor:7");
+}
+
+#[test]
+fn rejects_missing_trait_or_constraint_impl() {
+    assert_compile_fails(
+        "missing_trait_method",
+        r#"
+            trait Named {
+                fun name(in self) String;
+            }
+            struct Blank { x: Int }
+            impl Blank: Named {}
+            fun main() {}
+        "#,
+        "missing method",
+    );
+
+    assert_compile_fails(
+        "unsatisfied_copy_bound",
+        r#"
+            fun dup_copy<T: Copy>(x: T) Int {
+                let _a = x;
+                let _b = x;
+                return 0;
+            }
+            fun main() {
+                let s = "heap";
+                let _ = dup_copy<String>(s);
+            }
+        "#,
+        "Copy",
+    );
+
+    assert_compile_fails(
+        "unsatisfied_user_trait_bound",
+        r#"
+            trait Show {
+                fun show(in self) String;
+            }
+            struct Plain { v: Int }
+            fun print_show<T: Show>(in x: T) {
+                println(x.show());
+            }
+            fun main() {
+                let p = Plain { v: 1 };
+                print_show<Plain>(p);
+            }
+        "#,
+        "Show",
+    );
+}
+
+#[test]
+fn asan_range_and_custom_next_iterators() {
+    let out = run_asan_ok(
+        r#"
+            struct Counter {
+                cur: Int,
+                max: Int,
+                prefix: String,
+            }
+
+            impl Counter {
+                fun next(mut self) Option<String> {
+                    if self.cur >= self.max {
+                        return None;
+                    }
+                    let out = self.prefix + self.cur.to_string();
+                    self.cur += 1;
+                    return Some(out);
+                }
+            }
+
+            fun main() {
+                mut sum = 0;
+                for i in 0..6 {
+                    if i == 2 {
+                        continue;
+                    }
+                    if i == 5 {
+                        break;
+                    }
+                    sum += i;
+                }
+                println(sum);
+
+                mut total_len = 0;
+                let c = Counter { cur: 1, max: 4, prefix: "item-" };
+                for s in c {
+                    total_len += s.len();
+                    println(s);
+                }
+                println(total_len);
+            }
+        "#,
+    );
+    assert_eq!(out.trim(), "8\nitem-1\nitem-2\nitem-3\n18");
+}
+
+#[test]
+fn asan_or_patterns_and_match_guards() {
+    let out = run_asan_ok(
+        r#"
+            fun classify(n: Int) String {
+                match n {
+                    case 1 | 2 | 3 { return "small"; }
+                    case x if x > 10 { return "big:" + x.to_string(); }
+                    case _ { return "other"; }
+                }
+            }
+
+            fun check_opt(o: Option<Int>) String {
+                match o {
+                    case Some(v) if v >= 100 { return "high"; }
+                    case Some(v) { return "low:" + v.to_string(); }
+                    case None { return "none"; }
+                }
+            }
+
+            fun main() {
+                println(classify(2));
+                println(classify(15));
+                println(classify(7));
+                println(check_opt(Some(150)));
+                println(check_opt(Some(5)));
+                println(check_opt(None));
+            }
+        "#,
+    );
+    assert_eq!(out.trim(), "small\nbig:15\nother\nhigh\nlow:5\nnone");
+
+    assert_compile_fails(
+        "or_pattern_mismatched_bindings",
+        r#"
+            fun main() {
+                let o = Some(1);
+                match o {
+                    case Some(a) | None { println(a); }
+                    case _ {}
+                }
+            }
+        "#,
+        "same variables",
+    );
+}
+
 

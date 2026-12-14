@@ -505,6 +505,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 "scoped callback literal (`fun(...) { ... }`) cannot escape; pass it directly as a callback argument",
             )),
             ExprKind::Try { expr: inner } => self.check_try_expr(inner, expr.span),
+            ExprKind::Range { .. } => Err(err(
+                expr.span,
+                "range expressions (`start..end`) can only be used as `for` loop iterators",
+            )),
         }
     }
 

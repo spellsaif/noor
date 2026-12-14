@@ -463,7 +463,106 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 body,
                 span,
             } => {
+                if let ExprKind::Range { start, end } = &iter.kind {
+                    let typed_start = self.check_expr(start, Some(Type::Int))?;
+                    let typed_end = self.check_expr(end, Some(Type::Int))?;
+                    if typed_start.ty != Type::Int || typed_end.ty != Type::Int {
+                        return Err(err(
+                            *span,
+                            "`for` range bounds (`start..end`) must have type Int",
+                        ));
+                    }
+                    self.scopes.push(HashMap::new());
+                    self.insert_var(
+                        var_name.clone(),
+                        BindingInfo::Value {
+                            ty: Type::Int,
+                            mutable: *mutable,
+                            is_mut_param: false,
+                        },
+                    );
+                    self.loop_depth += 1;
+                    let (typed_body, _) = self.check_block(body, false)?;
+                    self.loop_depth -= 1;
+                    self.scopes.pop();
+                    return Ok((
+                        TypedStmt::ForRange {
+                            mutable: *mutable,
+                            var_name: var_name.clone(),
+                            start: typed_start,
+                            end: typed_end,
+                            body: typed_body,
+                        },
+                        false,
+                    ));
+                }
+
                 let typed_iter = self.check_expr(iter, None)?;
+                if matches!(typed_iter.ty, Type::Struct(_) | Type::Enum(_)) {
+                    if let Some(sig) = self.mono.find_impl_method(typed_iter.ty, "next", &[], *span)? {
+                        let valid_self = matches!(
+                            sig.params.as_slice(),
+                            [FuncParamSig::Value { mode: ParamMode::Mut, .. }]
+                        );
+                        if !valid_self {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "iterator method `{}.next` must take `(mut self)`",
+                                    self.mono.format_type(typed_iter.ty)
+                                ),
+                            ));
+                        }
+                        let Type::Enum(opt_eid) = sig.return_type else {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "iterator method `{}.next` must return `Option<T>`, found {}",
+                                    self.mono.format_type(typed_iter.ty),
+                                    self.mono.format_type(sig.return_type)
+                                ),
+                            ));
+                        };
+                        let ed = &self.mono.mono_enums[opt_eid.0];
+                        if ed.base_name != "Option" || ed.type_args.len() != 1 {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "iterator method `{}.next` must return `Option<T>`, found {}",
+                                    self.mono.format_type(typed_iter.ty),
+                                    ed.display_name
+                                ),
+                            ));
+                        }
+                        let elem_ty = ed.type_args[0];
+                        self.scopes.push(HashMap::new());
+                        self.insert_var(
+                            var_name.clone(),
+                            BindingInfo::Value {
+                                ty: elem_ty,
+                                mutable: *mutable,
+                                is_mut_param: false,
+                            },
+                        );
+                        self.loop_depth += 1;
+                        let (typed_body, _) = self.check_block(body, false)?;
+                        self.loop_depth -= 1;
+                        self.scopes.pop();
+                        return Ok((
+                            TypedStmt::ForNext {
+                                mutable: *mutable,
+                                var_name: var_name.clone(),
+                                elem_ty,
+                                iter: typed_iter,
+                                next_fn_c_name: sig.c_name,
+                                opt_enum_id: opt_eid,
+                                body: typed_body,
+                            },
+                            false,
+                        ));
+                    }
+                }
+
                 let elem_ty = match typed_iter.ty {
                     Type::List(lid) => self.mono.mono_lists[lid.0].elem_ty,
                     Type::Pool(pid) => self.mono.mono_pools[pid.0].elem_ty,
@@ -471,7 +570,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         return Err(err(
                             *span,
                             &format!(
-                                "`for` loop requires List<T> or Pool<T>, found {}",
+                                "`for` loop requires List<T>, Pool<T>, range (`a..b`), or an iterator with `next(mut self) Option<T>`, found {}",
                                 self.mono.format_type(typed_iter.ty)
                             ),
                         ));
@@ -633,49 +732,86 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
             self.scopes.push(HashMap::new());
             let typed_pat = self.check_pattern(&arm.pattern, scrutinee_ty)?;
+            let typed_guard = match &arm.guard {
+                Some(g) => {
+                    let tg = self.check_expr(g, Some(Type::Bool))?;
+                    if tg.ty != Type::Bool {
+                        return Err(err(
+                            g.span,
+                            &format!(
+                                "`match` guard must be Bool, found {}",
+                                self.mono.format_type(tg.ty)
+                            ),
+                        ));
+                    }
+                    Some(tg)
+                }
+                None => None,
+            };
 
-            // Track coverage for exhaustiveness.
-            match (&typed_pat, scrutinee_ty) {
-                (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
-                    covered_all = true;
-                }
-                (TypedPattern::Bool(true), Type::Bool) => {
-                    if seen_true {
-                        return Err(err(arm.span, "duplicate `true` match arm"));
-                    }
-                    seen_true = true;
-                    if seen_false {
-                        covered_all = true;
-                    }
-                }
-                (TypedPattern::Bool(false), Type::Bool) => {
-                    if seen_false {
-                        return Err(err(arm.span, "duplicate `false` match arm"));
-                    }
-                    seen_false = true;
-                    if seen_true {
-                        covered_all = true;
-                    }
-                }
-                (
-                    TypedPattern::Variant {
-                        variant_idx,
-                        bindings,
-                        ..
-                    },
-                    Type::Enum(_),
-                ) => {
-                    if bindings.iter().all(pattern_is_irrefutable) {
-                        if covered_variants[*variant_idx] {
-                            return Err(err(arm.span, "duplicate match arm for enum variant"));
-                        }
-                        covered_variants[*variant_idx] = true;
-                        if covered_variants.iter().all(|&c| c) {
+            // Guarded arms are never exhaustively covering.
+            if typed_guard.is_none() {
+                let mut track = |p: &TypedPattern| -> Result<(), String> {
+                    match (p, scrutinee_ty) {
+                        (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
                             covered_all = true;
                         }
+                        (TypedPattern::Bool(true), Type::Bool) => {
+                            if seen_true {
+                                return Err(err(arm.span, "duplicate `true` match arm"));
+                            }
+                            seen_true = true;
+                            if seen_false {
+                                covered_all = true;
+                            }
+                        }
+                        (TypedPattern::Bool(false), Type::Bool) => {
+                            if seen_false {
+                                return Err(err(arm.span, "duplicate `false` match arm"));
+                            }
+                            seen_false = true;
+                            if seen_true {
+                                covered_all = true;
+                            }
+                        }
+                        (
+                            TypedPattern::Variant {
+                                variant_idx,
+                                bindings,
+                                ..
+                            },
+                            Type::Enum(_),
+                        ) => {
+                            if bindings.iter().all(pattern_is_irrefutable) {
+                                if covered_variants[*variant_idx] {
+                                    return Err(err(arm.span, "duplicate match arm for enum variant"));
+                                }
+                                covered_variants[*variant_idx] = true;
+                                if covered_variants.iter().all(|&c| c) {
+                                    covered_all = true;
+                                }
+                            }
+                        }
+                        _ => {}
                     }
+                    Ok(())
+                };
+                let track_res = if let TypedPattern::Or(alts) = &typed_pat {
+                    let mut res = Ok(());
+                    for alt in alts {
+                        res = track(alt);
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    res
+                } else {
+                    track(&typed_pat)
+                };
+                if let Err(e) = track_res {
+                    self.scopes.pop();
+                    return Err(e);
                 }
-                _ => {}
             }
 
             let (arm_body, arm_returns) = self.check_block(&arm.body, false)?;
@@ -686,6 +822,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             typed_arms.push(TypedMatchArm {
                 pattern: typed_pat,
+                guard: typed_guard,
                 body: arm_body,
             });
         }
@@ -739,6 +876,45 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
     pub(super) fn check_pattern(&mut self, pat: &Pattern, expected: Type) -> Result<TypedPattern, String> {
         match &pat.kind {
+            PatternKind::Or(alts) => {
+                let mut typed_alts = Vec::with_capacity(alts.len());
+                let mut first_bindings: Option<HashMap<String, Type>> = None;
+                for alt in alts {
+                    self.scopes.push(HashMap::new());
+                    let tp = self.check_pattern(alt, expected)?;
+                    let alt_scope = self.scopes.pop().unwrap();
+                    let mut alt_map = HashMap::new();
+                    for (k, info) in alt_scope {
+                        if let BindingInfo::Value { ty, .. } = info {
+                            alt_map.insert(k, ty);
+                        }
+                    }
+                    if let Some(ref fb) = first_bindings {
+                        if fb != &alt_map {
+                            return Err(err(
+                                alt.span,
+                                "all branches of an `|` pattern must bind the same variables with the same types",
+                            ));
+                        }
+                    } else {
+                        first_bindings = Some(alt_map);
+                    }
+                    typed_alts.push(tp);
+                }
+                if let Some(fb) = first_bindings {
+                    for (k, ty) in fb {
+                        self.insert_var(
+                            k,
+                            BindingInfo::Value {
+                                ty,
+                                mutable: false,
+                                is_mut_param: false,
+                            },
+                        );
+                    }
+                }
+                Ok(TypedPattern::Or(typed_alts))
+            }
             PatternKind::Wildcard => Ok(TypedPattern::Wildcard),
             PatternKind::Int(n) => {
                 if expected != Type::Int {

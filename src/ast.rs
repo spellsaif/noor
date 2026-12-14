@@ -8,6 +8,7 @@ pub struct Span {
 pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub externs: Vec<ExternFunc>,
+    pub traits: Vec<TraitDef>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
     pub impls: Vec<ImplBlock>,
@@ -39,6 +40,22 @@ pub struct ExternFunc {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericParam {
     pub name: String,
+    pub bounds: Vec<String>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitMethodSig {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeRef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraitDef {
+    pub name: String,
+    pub methods: Vec<TraitMethodSig>,
     pub span: Span,
 }
 
@@ -75,6 +92,7 @@ pub struct VariantDef {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplBlock {
     pub generic_params: Vec<GenericParam>,
+    pub trait_name: Option<String>,
     pub target: TypeRef,
     pub methods: Vec<Function>,
     pub span: Span,
@@ -222,6 +240,7 @@ pub enum AssignOp {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Block,
     pub span: Span,
 }
@@ -242,6 +261,7 @@ pub enum PatternKind {
     Int(i64),
     Bool(bool),
     String(String),
+    Or(Vec<Pattern>),
     Variant {
         enum_name: Option<String>,
         type_args: Vec<TypeRef>,
@@ -337,6 +357,10 @@ pub enum ExprKind {
     },
     Try {
         expr: Box<Expr>,
+    },
+    Range {
+        start: Box<Expr>,
+        end: Box<Expr>,
     },
 }
 

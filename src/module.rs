@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::ast::{
     Block, CallArg, EnumDef, Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam,
     ImplBlock, ImportBinding, MatchArm, Param, Pattern, PatternKind, Program, Span, Stmt, StructDef,
-    StructFieldInit, TypeRef, TypeRefKind, VariantDef,
+    StructFieldInit, TraitDef, TraitMethodSig, TypeRef, TypeRefKind, VariantDef,
 };
 use crate::{lexer, parser};
 
@@ -33,6 +33,7 @@ struct ParsedModule {
 }
 
 struct ModuleExports {
+    traits: HashMap<String, String>,
     structs: HashMap<String, String>,
     enums: HashMap<String, String>,
     funcs: HashMap<String, String>,
@@ -42,6 +43,7 @@ struct ModuleExports {
 struct ModuleScope<'a> {
     exports: &'a [ModuleExports],
     namespaces: HashMap<String, usize>,
+    direct_traits: HashMap<String, String>,
     direct_types: HashMap<String, String>,
     direct_funcs: HashMap<String, String>,
     direct_externs: HashMap<String, String>,
@@ -320,6 +322,7 @@ fn build_exports(modules: &[ParsedModule]) -> Vec<ModuleExports> {
                 externs.insert(ext.name.clone(), ext.name.clone());
             }
             ModuleExports {
+                traits: HashMap::new(),
                 structs,
                 enums,
                 funcs,
@@ -335,12 +338,16 @@ fn build_module_scope<'a>(
     exports: &'a [ModuleExports],
 ) -> Result<ModuleScope<'a>, String> {
     let mut namespaces: HashMap<String, usize> = HashMap::new();
+    let mut direct_traits: HashMap<String, String> = HashMap::new();
     let mut direct_types: HashMap<String, String> = HashMap::new();
     let mut direct_funcs: HashMap<String, String> = HashMap::new();
     let mut direct_externs: HashMap<String, String> = HashMap::new();
 
     // Own module definitions take priority in the module's local scope.
     let own = &exports[mod_idx];
+    for (k, v) in &own.traits {
+        direct_traits.insert(k.clone(), v.clone());
+    }
     for (k, v) in &own.structs {
         direct_types.insert(k.clone(), v.clone());
     }
@@ -384,7 +391,18 @@ fn build_module_scope<'a>(
             }
             ImportBinding::Items(items) => {
                 for sym in items {
-                    if let Some(internal) = dep.structs.get(sym).or_else(|| dep.enums.get(sym)) {
+                    if let Some(internal) = dep.traits.get(sym) {
+                        if let Some(existing) = direct_traits.get(sym) {
+                            if existing != internal {
+                                return Err(format!(
+                                    "{}:{}:{}: imported trait '{sym}' conflicts with another definition in this module",
+                                    m.label, imp.span.line, imp.span.col
+                                ));
+                            }
+                        } else {
+                            direct_traits.insert(sym.clone(), internal.clone());
+                        }
+                    } else if let Some(internal) = dep.structs.get(sym).or_else(|| dep.enums.get(sym)) {
                         if let Some(existing) = direct_types.get(sym) {
                             if existing != internal {
                                 return Err(format!(
@@ -431,6 +449,7 @@ fn build_module_scope<'a>(
     Ok(ModuleScope {
         exports,
         namespaces,
+        direct_traits,
         direct_types,
         direct_funcs,
         direct_externs,
@@ -462,6 +481,10 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                     format!("__noor_m{idx}_{name}")
                 }
             };
+            let mut traits = HashMap::new();
+            for t in &m.program.traits {
+                traits.insert(t.name.clone(), mangle(&t.name));
+            }
             let mut structs = HashMap::new();
             for s in &m.program.structs {
                 structs.insert(s.name.clone(), mangle(&s.name));
@@ -479,6 +502,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                 externs.insert(ext.name.clone(), ext.name.clone());
             }
             ModuleExports {
+                traits,
                 structs,
                 enums,
                 funcs,
@@ -490,6 +514,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
     let mut out = Program {
         imports: Vec::new(),
         externs: Vec::new(),
+        traits: Vec::new(),
         structs: Vec::new(),
         enums: Vec::new(),
         impls: Vec::new(),
@@ -521,6 +546,49 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
             }
         }
 
+        for t in &m.program.traits {
+            let empty = HashSet::new();
+            let methods = t
+                .methods
+                .iter()
+                .map(|meth| {
+                    let params = meth
+                        .params
+                        .iter()
+                        .map(|p| {
+                            Ok(Param {
+                                mode: p.mode,
+                                name: p.name.clone(),
+                                is_self: p.is_self,
+                                ty: match &p.ty {
+                                    Some(ty_ref) => {
+                                        Some(scope.rewrite_type_ref(ty_ref, &empty, &m.label)?)
+                                    }
+                                    None => None,
+                                },
+                                span: p.span,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    let return_type = match &meth.return_type {
+                        Some(rt) => Some(scope.rewrite_type_ref(rt, &empty, &m.label)?),
+                        None => None,
+                    };
+                    Ok(TraitMethodSig {
+                        name: meth.name.clone(),
+                        params,
+                        return_type,
+                        span: meth.span,
+                    })
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            out.traits.push(TraitDef {
+                name: mangle(&t.name),
+                methods,
+                span: t.span,
+            });
+        }
+
         for s in &m.program.structs {
             let generics = generic_set(&s.generic_params);
             let fields = s
@@ -534,9 +602,10 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let generic_params = scope.rewrite_generic_params(&s.generic_params, &m.label)?;
             out.structs.push(StructDef {
                 name: mangle(&s.name),
-                generic_params: s.generic_params.clone(),
+                generic_params,
                 fields,
                 span: s.span,
             });
@@ -560,9 +629,10 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                     })
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let generic_params = scope.rewrite_generic_params(&e.generic_params, &m.label)?;
             out.enums.push(EnumDef {
                 name: mangle(&e.name),
-                generic_params: e.generic_params.clone(),
+                generic_params,
                 variants,
                 span: e.span,
             });
@@ -570,6 +640,11 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
 
         for imp in &m.program.impls {
             let generics = generic_set(&imp.generic_params);
+            let generic_params = scope.rewrite_generic_params(&imp.generic_params, &m.label)?;
+            let trait_name = match &imp.trait_name {
+                Some(tn) => Some(scope.resolve_trait_name(tn, imp.span, &m.label)?),
+                None => None,
+            };
             let target = scope.rewrite_type_ref(&imp.target, &generics, &m.label)?;
             let methods = imp
                 .methods
@@ -577,7 +652,8 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                 .map(|meth| scope.rewrite_function(meth, &generics, &meth.name, &m.label))
                 .collect::<Result<Vec<_>, String>>()?;
             out.impls.push(ImplBlock {
-                generic_params: imp.generic_params.clone(),
+                generic_params,
+                trait_name,
                 target,
                 methods,
                 span: imp.span,
@@ -609,6 +685,51 @@ fn generic_set(params: &[GenericParam]) -> HashSet<String> {
 }
 
 impl<'a> ModuleScope<'a> {
+    fn resolve_trait_name(&self, raw: &str, span: Span, label: &str) -> Result<String, String> {
+        if let Some((ns, sym)) = raw.split_once('.') {
+            let Some(&dep_idx) = self.namespaces.get(ns) else {
+                return Err(format!(
+                    "{label}:{}:{}: unknown module namespace '{ns}' in trait '{raw}'",
+                    span.line, span.col
+                ));
+            };
+            let dep = &self.exports[dep_idx];
+            if let Some(internal) = dep.traits.get(sym) {
+                Ok(internal.clone())
+            } else {
+                Err(format!(
+                    "{label}:{}:{}: module '{ns}' has no trait '{sym}'",
+                    span.line, span.col
+                ))
+            }
+        } else if let Some(internal) = self.direct_traits.get(raw) {
+            Ok(internal.clone())
+        } else {
+            Ok(raw.to_string())
+        }
+    }
+
+    fn rewrite_generic_params(
+        &self,
+        params: &[GenericParam],
+        label: &str,
+    ) -> Result<Vec<GenericParam>, String> {
+        params
+            .iter()
+            .map(|g| {
+                let bounds = g
+                    .bounds
+                    .iter()
+                    .map(|b| self.resolve_trait_name(b, g.span, label))
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok(GenericParam {
+                    name: g.name.clone(),
+                    bounds,
+                    span: g.span,
+                })
+            })
+            .collect()
+    }
     fn resolve_type_name(
         &self,
         raw: &str,
@@ -719,9 +840,10 @@ impl<'a> ModuleScope<'a> {
         };
 
         let body = self.rewrite_block(&func.body, &generics, &locals, label)?;
+        let generic_params = self.rewrite_generic_params(&func.generic_params, label)?;
         Ok(Function {
             name: out_name.to_string(),
-            generic_params: func.generic_params.clone(),
+            generic_params,
             params,
             return_type,
             body,
@@ -836,9 +958,14 @@ impl<'a> ModuleScope<'a> {
                     let mut arm_locals = locals.clone();
                     let new_pat =
                         self.rewrite_pattern(&arm.pattern, generics, &mut arm_locals, label)?;
+                    let new_guard = match &arm.guard {
+                        Some(g) => Some(self.rewrite_expr(g, generics, &arm_locals, label)?),
+                        None => None,
+                    };
                     let new_body = self.rewrite_block(&arm.body, generics, &arm_locals, label)?;
                     new_arms.push(MatchArm {
                         pattern: new_pat,
+                        guard: new_guard,
                         body: new_body,
                         span: arm.span,
                     });
@@ -898,6 +1025,11 @@ impl<'a> ModuleScope<'a> {
             PatternKind::Int(n) => PatternKind::Int(*n),
             PatternKind::Bool(b) => PatternKind::Bool(*b),
             PatternKind::String(s) => PatternKind::String(s.clone()),
+            PatternKind::Or(alts) => PatternKind::Or(
+                alts.iter()
+                    .map(|p| self.rewrite_pattern(p, generics, arm_locals, label))
+                    .collect::<Result<Vec<_>, String>>()?,
+            ),
             PatternKind::Variant {
                 enum_name,
                 type_args,
@@ -1015,6 +1147,10 @@ impl<'a> ModuleScope<'a> {
             },
             ExprKind::Try { expr: inner } => ExprKind::Try {
                 expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
+            },
+            ExprKind::Range { start, end } => ExprKind::Range {
+                start: Box::new(self.rewrite_expr(start, generics, locals, label)?),
+                end: Box::new(self.rewrite_expr(end, generics, locals, label)?),
             },
             ExprKind::Callback { params, body } => {
                 let mut cb_locals = locals.clone();

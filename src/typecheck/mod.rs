@@ -10,7 +10,7 @@ use stmt::*;
 
 use crate::ast::{
     self, ArgMode, AssignOp, BinaryOp, Block, EnumDef, Expr, ExprKind, Function, GenericParam,
-    ImplBlock, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TypeRef,
+    ImplBlock, ParamMode, Pattern, PatternKind, Program, Span, Stmt, StructDef, TraitDef, TypeRef,
     TypeRefKind, UnaryOp, VariantDef,
 };
 
@@ -402,6 +402,22 @@ pub enum TypedStmt {
         iter: TypedExpr,
         body: Vec<TypedStmt>,
     },
+    ForRange {
+        mutable: bool,
+        var_name: String,
+        start: TypedExpr,
+        end: TypedExpr,
+        body: Vec<TypedStmt>,
+    },
+    ForNext {
+        mutable: bool,
+        var_name: String,
+        elem_ty: Type,
+        iter: TypedExpr,
+        next_fn_c_name: String,
+        opt_enum_id: EnumId,
+        body: Vec<TypedStmt>,
+    },
     Match {
         expr: TypedExpr,
         arms: Vec<TypedMatchArm>,
@@ -423,6 +439,7 @@ pub enum TypedStmt {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypedMatchArm {
     pub pattern: TypedPattern,
+    pub guard: Option<TypedExpr>,
     pub body: Vec<TypedStmt>,
 }
 
@@ -436,6 +453,7 @@ pub enum TypedPattern {
     Int(i64),
     Bool(bool),
     String(String),
+    Or(Vec<TypedPattern>),
     Variant {
         enum_id: EnumId,
         variant_idx: usize,
@@ -963,11 +981,37 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         ));
     }
 
+    let mut trait_defs: HashMap<String, &TraitDef> = HashMap::new();
     let mut struct_defs: HashMap<String, StructDef> = HashMap::new();
     let mut enum_defs: HashMap<String, EnumDef> = HashMap::new();
     let mut func_defs: HashMap<String, &Function> = HashMap::new();
     let mut extern_funcs: HashMap<String, TypedExternFunc> = HashMap::new();
     let mut typed_externs: Vec<TypedExternFunc> = Vec::new();
+
+    for t in &program.traits {
+        if is_builtin_constraint(&t.name) || is_reserved_type(&t.name) {
+            return Err(err(
+                t.span,
+                &format!("cannot define trait with reserved name '{}'", t.name),
+            ));
+        }
+        if trait_defs.contains_key(&t.name) {
+            return Err(err(
+                t.span,
+                &format!("duplicate trait definition '{}'", t.name),
+            ));
+        }
+        let mut seen_methods = HashSet::new();
+        for m in &t.methods {
+            if !seen_methods.insert(m.name.as_str()) {
+                return Err(err(
+                    m.span,
+                    &format!("duplicate method '{}' in trait '{}'", m.name, t.name),
+                ));
+            }
+        }
+        trait_defs.insert(t.name.clone(), t);
+    }
 
     // Pre-register built-in Option<T> and Result<T, E> enums (user definitions override if provided).
     for builtin in builtin_enums() {
@@ -1104,8 +1148,9 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
     }
 
     let mut impl_entries: HashMap<(ImplTargetKey, String), Vec<ImplEntry<'_>>> = HashMap::new();
+    let mut trait_impls: HashMap<String, Vec<&ImplBlock>> = HashMap::new();
     for imp in &program.impls {
-        validate_generic_params(&imp.generic_params)?;
+        validate_generic_params_with_traits(&imp.generic_params, &trait_defs)?;
         let (target_name, target_args) = imp.target.as_named().ok_or_else(|| {
             err(
                 imp.target.span,
@@ -1145,8 +1190,19 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
             ));
         };
 
+        if let Some(tname) = &imp.trait_name {
+            let Some(&tdef) = trait_defs.get(tname.as_str()) else {
+                return Err(err(
+                    imp.span,
+                    &format!("impl for unknown trait '{tname}'"),
+                ));
+            };
+            validate_trait_impl_methods(tdef, imp)?;
+            trait_impls.entry(tname.clone()).or_default().push(imp);
+        }
+
         for method in &imp.methods {
-            validate_generic_params(&method.generic_params)?;
+            validate_generic_params_with_traits(&method.generic_params, &trait_defs)?;
             impl_entries
                 .entry((target_key.clone(), method.name.clone()))
                 .or_default()
@@ -1155,6 +1211,16 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
                     method,
                 });
         }
+    }
+
+    for s in struct_defs.values() {
+        validate_generic_bounds_exist(&s.generic_params, &trait_defs)?;
+    }
+    for e in enum_defs.values() {
+        validate_generic_bounds_exist(&e.generic_params, &trait_defs)?;
+    }
+    for f in func_defs.values() {
+        validate_generic_bounds_exist(&f.generic_params, &trait_defs)?;
     }
 
     let main_fn = func_defs
@@ -1169,6 +1235,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
     }
 
     let mut mono = MonoCtx {
+        trait_impls: &trait_impls,
         struct_defs: &struct_defs,
         enum_defs: &enum_defs,
         func_defs: &func_defs,
@@ -1369,6 +1436,7 @@ pub(super) fn builtin_enums() -> Vec<EnumDef> {
             name: "Option".to_string(),
             generic_params: vec![GenericParam {
                 name: "T".to_string(),
+                bounds: Vec::new(),
                 span: sp,
             }],
             variants: vec![
@@ -1396,10 +1464,12 @@ pub(super) fn builtin_enums() -> Vec<EnumDef> {
             generic_params: vec![
                 GenericParam {
                     name: "T".to_string(),
+                    bounds: Vec::new(),
                     span: sp,
                 },
                 GenericParam {
                     name: "E".to_string(),
+                    bounds: Vec::new(),
                     span: sp,
                 },
             ],
@@ -1461,6 +1531,148 @@ pub(super) fn is_reserved_type(name: &str) -> bool {
             | "CStr"
             | "Void"
     )
+}
+
+pub(super) fn is_builtin_constraint(name: &str) -> bool {
+    matches!(name, "Send" | "Copy" | "TrivialDrop" | "Eq" | "Clone")
+}
+
+pub(super) fn validate_generic_bounds_exist(
+    params: &[GenericParam],
+    trait_defs: &HashMap<String, &TraitDef>,
+) -> Result<(), String> {
+    for p in params {
+        for b in &p.bounds {
+            if !is_builtin_constraint(b) && !trait_defs.contains_key(b.as_str()) {
+                return Err(err(
+                    p.span,
+                    &format!(
+                        "unknown trait or constraint '{b}' on generic parameter '{}'",
+                        p.name
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn validate_generic_params_with_traits(
+    params: &[GenericParam],
+    trait_defs: &HashMap<String, &TraitDef>,
+) -> Result<(), String> {
+    validate_generic_params(params)?;
+    validate_generic_bounds_exist(params, trait_defs)
+}
+
+fn validate_trait_impl_methods(tdef: &TraitDef, imp: &ImplBlock) -> Result<(), String> {
+    let impl_by_name: HashMap<&str, &Function> =
+        imp.methods.iter().map(|m| (m.name.as_str(), m)).collect();
+    let req_names: HashSet<&str> = tdef.methods.iter().map(|m| m.name.as_str()).collect();
+    for m in &imp.methods {
+        if !req_names.contains(m.name.as_str()) {
+            return Err(err(
+                m.span,
+                &format!("method '{}' is not a member of trait '{}'", m.name, tdef.name),
+            ));
+        }
+    }
+    for req in &tdef.methods {
+        let Some(got) = impl_by_name.get(req.name.as_str()) else {
+            return Err(err(
+                imp.span,
+                &format!(
+                    "impl of trait '{}' is missing method '{}'",
+                    tdef.name, req.name
+                ),
+            ));
+        };
+        if got.params.len() != req.params.len() {
+            return Err(err(
+                got.span,
+                &format!(
+                    "method '{}' in impl of '{}' has {} parameter(s), expected {}",
+                    req.name,
+                    tdef.name,
+                    got.params.len(),
+                    req.params.len()
+                ),
+            ));
+        }
+        for (gp, rp) in got.params.iter().zip(req.params.iter()) {
+            if gp.mode != rp.mode || gp.is_self != rp.is_self {
+                return Err(err(
+                    gp.span,
+                    &format!(
+                        "parameter '{}' in method '{}' does not match trait '{}' signature",
+                        gp.name, req.name, tdef.name
+                    ),
+                ));
+            }
+            if !gp.is_self && !opt_type_ref_eq(&gp.ty, &rp.ty) {
+                return Err(err(
+                    gp.span,
+                    &format!(
+                        "parameter '{}' type in method '{}' does not match trait '{}' signature",
+                        gp.name, req.name, tdef.name
+                    ),
+                ));
+            }
+        }
+        if !opt_type_ref_eq(&got.return_type, &req.return_type) {
+            return Err(err(
+                got.span,
+                &format!(
+                    "return type of method '{}' does not match trait '{}' signature",
+                    req.name, tdef.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn opt_type_ref_eq(a: &Option<TypeRef>, b: &Option<TypeRef>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => type_ref_eq(x, y),
+        _ => false,
+    }
+}
+
+fn type_ref_eq(a: &TypeRef, b: &TypeRef) -> bool {
+    match (&a.kind, &b.kind) {
+        (
+            TypeRefKind::Named { name: na, args: aa },
+            TypeRefKind::Named { name: nb, args: ab },
+        ) => {
+            na == nb
+                && aa.len() == ab.len()
+                && aa.iter().zip(ab.iter()).all(|(x, y)| type_ref_eq(x, y))
+        }
+        (
+            TypeRefKind::Callback {
+                params: pa,
+                return_type: ra,
+            },
+            TypeRefKind::Callback {
+                params: pb,
+                return_type: rb,
+            },
+        ) => {
+            pa.len() == pb.len()
+                && pa
+                    .iter()
+                    .zip(pb.iter())
+                    .all(|(x, y)| x.mode == y.mode && type_ref_eq(&x.ty, &y.ty))
+                && match (ra.as_deref(), rb.as_deref()) {
+                    (None, None) => true,
+                    (Some(x), Some(y)) => type_ref_eq(x, y),
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn validate_generic_params(params: &[GenericParam]) -> Result<(), String> {

@@ -134,6 +134,16 @@ fn verify_stmts(
                 verify_expr(iter, program, ctx)?;
                 verify_stmts(body, program, declared_flags, ctx)?;
             }
+            IrStmt::ForRange {
+                start,
+                end,
+                body,
+                ..
+            } => {
+                verify_expr(start, program, ctx)?;
+                verify_expr(end, program, ctx)?;
+                verify_stmts(body, program, declared_flags, ctx)?;
+            }
             IrStmt::Match {
                 expr,
                 scrutinee_ty,
@@ -143,6 +153,9 @@ fn verify_stmts(
                 verify_type(*scrutinee_ty, program, ctx)?;
                 verify_expr(expr, program, ctx)?;
                 for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        verify_expr(g, program, ctx)?;
+                    }
                     for (_, fname) in &arm.arm_drop_flags {
                         declared_flags.insert(fname.clone());
                     }

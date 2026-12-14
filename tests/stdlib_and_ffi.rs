@@ -636,3 +636,70 @@ fn diagnostics_debug_line_ir_verify_and_deterministic_builds() {
     let c2 = noor::compile_file_to_c(http_ex).expect("second build");
     assert_eq!(c1, c2, "C codegen output must be deterministic");
 }
+
+#[test]
+fn asan_std_http_helpers() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_http_helpers_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("helpers.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/http";
+            import "std/http" { Response };
+
+            fun main() {
+                let raw = "GET /hello HTTP/1.1\r\nHost: example.com";
+                match http.parse_request_headers(raw, "") {
+                    case Ok(req) {
+                        println(req.has_header("Host"));
+                        println(req.has_header("X-Missing"));
+                    }
+                    case Err(e) {
+                        println(e);
+                    }
+                }
+                let r1 = Response.no_content();
+                println(r1.status);
+                let r2 = Response.redirect(302, "/next");
+                println(r2.status);
+                println(r2.headers.len());
+            }
+        "#,
+    )
+    .expect("write helpers.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/http helpers");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, &c_code).expect("write out.c");
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            c_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke clang");
+    assert!(
+        cc.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run binary");
+    assert!(
+        run.status.success(),
+        "binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(out.trim(), "true\nfalse\n204\n302\n1");
+    let _ = fs::remove_dir_all(&dir);
+}
