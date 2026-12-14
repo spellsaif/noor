@@ -45,6 +45,7 @@ fn verify_type(ty: Type, program: &IrProgram, ctx: &str) -> Result<(), String> {
         Type::Channel(id) => id.0 < program.channels.len(),
         Type::Sender(id) => id.0 < program.senders.len(),
         Type::Receiver(id) => id.0 < program.receivers.len(),
+        Type::Future(id) => id.0 < program.futures.len(),
         Type::Int
         | Type::Float
         | Type::Bool
@@ -202,6 +203,15 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         | IrExprKind::StringLen { expr: base }
         | IrExprKind::IntToString { expr: base }
         | IrExprKind::ListLen { expr: base } => verify_expr(base, program, ctx)?,
+        IrExprKind::Await { future, future_id } | IrExprKind::BlockOn { future, future_id } => {
+            if future_id.0 >= program.futures.len() {
+                return Err(format!(
+                    "IR verification failed in '{ctx}': invalid future id {}",
+                    future_id.0
+                ));
+            }
+            verify_expr(future, program, ctx)?;
+        }
         IrExprKind::Binary { left, right, .. }
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }

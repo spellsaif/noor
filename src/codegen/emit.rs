@@ -1509,6 +1509,7 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 | Type::Channel(_)
                 | Type::Sender(_)
                 | Type::Receiver(_)
+                | Type::Future(_)
                 | Type::ArenaRef(_) => {
                     unreachable!("typecheck rejects unsupported types in println")
                 }
@@ -1687,6 +1688,24 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             } else {
                 let vname = &e.variants[*variant_idx].name;
                 format!("(({expr_c}).payload.v_{vname}.f{field_idx})")
+            }
+        }
+        IrExprKind::Await { .. } => {
+            unreachable!("`.await` is lowered inside async_emit")
+        }
+        IrExprKind::BlockOn { future, future_id } => {
+            let fut_c = emit_expr(future, program);
+            let fut = &program.futures[future_id.0];
+            let fc = &fut.c_name;
+            if fut.out_ty == Type::Void {
+                format!(
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); while (!noor_poll_{fc}(&__bf)) {{}} }}))"
+                )
+            } else {
+                let out_c = c_type(fut.out_ty, program);
+                format!(
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); {out_c} __bout; while (!noor_poll_{fc}(&__bf, &__bout)) {{}} __bout; }}))"
+                )
             }
         }
     }

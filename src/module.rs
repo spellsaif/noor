@@ -844,6 +844,7 @@ impl<'a> ModuleScope<'a> {
         let generic_params = self.rewrite_generic_params(&func.generic_params, label)?;
         Ok(Function {
             name: out_name.to_string(),
+            is_async: func.is_async,
             generic_params,
             params,
             return_type,
@@ -1147,6 +1148,9 @@ impl<'a> ModuleScope<'a> {
                 right: Box::new(self.rewrite_expr(right, generics, locals, label)?),
             },
             ExprKind::Try { expr: inner } => ExprKind::Try {
+                expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
+            },
+            ExprKind::Await { expr: inner } => ExprKind::Await {
                 expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
             },
             ExprKind::Range { start, end } => ExprKind::Range {

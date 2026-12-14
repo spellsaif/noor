@@ -37,6 +37,7 @@ impl<'a> LowerCtx<'a> {
             | Type::Channel(_)
             | Type::Sender(_)
             | Type::Receiver(_)
+            | Type::Future(_)
             | Type::Arena
             | Type::File => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
@@ -2594,6 +2595,24 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ProgramArgs { list_id } => {
                 is_owned_rvalue = true;
                 IrExprKind::ProgramArgs { list_id: *list_id }
+            }
+
+            TypedExprKind::Await { future, future_id } => {
+                let ir_fut = self.lower_expr(future, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = self.type_needs_drop(expr.ty);
+                IrExprKind::Await {
+                    future: Box::new(ir_fut),
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::BlockOn { future, future_id } => {
+                let ir_fut = self.lower_expr(future, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = self.type_needs_drop(expr.ty);
+                IrExprKind::BlockOn {
+                    future: Box::new(ir_fut),
+                    future_id: *future_id,
+                }
             }
 
             TypedExprKind::TryResult {

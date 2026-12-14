@@ -95,7 +95,7 @@ impl Parser {
                 TokenKind::Struct => structs.push(self.parse_struct_def()?),
                 TokenKind::Enum => enums.push(self.parse_enum_def()?),
                 TokenKind::Impl => impls.push(self.parse_impl_block()?),
-                TokenKind::Fun => functions.push(self.parse_function()?),
+                TokenKind::Fun | TokenKind::Async => functions.push(self.parse_function()?),
                 ref other => {
                     let tok = self.peek();
                     return Err(format!(
@@ -422,6 +422,12 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<Function, String> {
+        let is_async = if self.peek().kind == TokenKind::Async {
+            self.advance();
+            true
+        } else {
+            false
+        };
         let fn_tok = self.expect(&TokenKind::Fun, "'fun'")?;
         let span = Span {
             line: fn_tok.line,
@@ -456,6 +462,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(Function {
             name,
+            is_async,
             generic_params,
             params,
             return_type,
@@ -1253,6 +1260,17 @@ impl Parser {
                 continue;
             }
             self.advance(); // consume '.'
+            if self.peek().kind == TokenKind::Await {
+                pending_recv_type_args.clear();
+                self.advance();
+                expr = Expr {
+                    kind: ExprKind::Await {
+                        expr: Box::new(expr),
+                    },
+                    span,
+                };
+                continue;
+            }
             let member = if self.peek().kind == TokenKind::With {
                 self.advance();
                 "with".to_string()

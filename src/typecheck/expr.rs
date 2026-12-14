@@ -505,6 +505,32 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 "scoped callback literal (`fun(...) { ... }`) cannot escape; pass it directly as a callback argument",
             )),
             ExprKind::Try { expr: inner } => self.check_try_expr(inner, expr.span),
+            ExprKind::Await { expr: inner } => {
+                if !self.sig.is_async {
+                    return Err(err(
+                        expr.span,
+                        "`.await` can only be used inside an `async fun`",
+                    ));
+                }
+                let typed_inner = self.check_expr(inner, None)?;
+                let Type::Future(fid) = typed_inner.ty else {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "`.await` requires a `Future` value, found {}",
+                            self.mono.format_type(typed_inner.ty)
+                        ),
+                    ));
+                };
+                let out_ty = self.mono.mono_futures[fid.0].out_ty;
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Await {
+                        future: Box::new(typed_inner),
+                        future_id: fid,
+                    },
+                    ty: out_ty,
+                })
+            }
             ExprKind::Range { .. } => Err(err(
                 expr.span,
                 "range expressions (`start..end`) can only be used as `for` loop iterators",
@@ -930,6 +956,39 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     args: typed_args,
                 },
                 ty: sig.return_type,
+            });
+        }
+
+        if callee == "block_on" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`block_on` does not take generic type arguments"));
+            }
+            if args.len() != 1 {
+                return Err(err(
+                    span,
+                    &format!("`block_on` expects 1 argument, found {}", args.len()),
+                ));
+            }
+            if args[0].mode == ArgMode::Mut {
+                return Err(err(args[0].span, "`block_on` consumes the future; do not pass `mut`"));
+            }
+            let typed_arg = self.check_expr(&args[0].expr, None)?;
+            let Type::Future(fid) = typed_arg.ty else {
+                return Err(err(
+                    args[0].span,
+                    &format!(
+                        "`block_on` requires a `Future` value, found {}",
+                        self.mono.format_type(typed_arg.ty)
+                    ),
+                ));
+            };
+            let out_ty = self.mono.mono_futures[fid.0].out_ty;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::BlockOn {
+                    future: Box::new(typed_arg),
+                    future_id: fid,
+                },
+                ty: out_ty,
             });
         }
 

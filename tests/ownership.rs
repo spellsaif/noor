@@ -1051,4 +1051,89 @@ fn asan_or_patterns_and_match_guards() {
     );
 }
 
+#[test]
+fn asan_async_await_and_cancellation_drops() {
+    let out = run_asan_ok(
+        r#"
+            async fun add_ten(x: Int) Int {
+                return x + 10;
+            }
+
+            async fun checked_step(n: Int) Result<Int, String> {
+                if n < 0 {
+                    return Err("neg");
+                }
+                let v = add_ten(n).await;
+                return Ok(v * 2);
+            }
+
+            async fun pipeline(move prefix: String, n: Int) Result<String, String> {
+                let first = checked_step(n).await?;
+                mut sum = 0;
+                for i in 0..3 {
+                    sum += i;
+                }
+                return Ok(prefix + ":" + (first + sum).to_string());
+            }
+
+            async fun cancel_me(move payload: String) Int {
+                let extra = payload + "-extra";
+                let v = add_ten(extra.len()).await;
+                return v;
+            }
+
+            fun main() {
+                match block_on(pipeline("res", 5)) {
+                    case Ok(s) { println(s); }
+                    case Err(e) { println("ERR:" + e); }
+                }
+                match block_on(pipeline("bad", -1)) {
+                    case Ok(s) { println(s); }
+                    case Err(e) { println("ERR:" + e); }
+                }
+                // Drop unawaited future with owned String param to verify cancellation cleanup.
+                let _unused = cancel_me("heap-owned-data");
+                println("done");
+            }
+        "#,
+    );
+    assert_eq!(out.trim(), "res:33\nERR:neg\ndone");
+}
+
+#[test]
+fn rejects_invalid_async_await() {
+    assert_compile_fails(
+        "await_outside_async_fun",
+        r#"
+            async fun f() Int { return 1; }
+            fun main() {
+                let _ = f().await;
+            }
+        "#,
+        "async fun",
+    );
+
+    assert_compile_fails(
+        "await_non_future",
+        r#"
+            async fun main_async() Int {
+                return 42.await;
+            }
+            fun main() {}
+        "#,
+        "Future",
+    );
+
+    assert_compile_fails(
+        "async_fun_borrowed_non_copy_param",
+        r#"
+            async fun bad(in s: String) Int {
+                return s.len();
+            }
+            fun main() {}
+        "#,
+        "cannot be borrowed across .await",
+    );
+}
+
 

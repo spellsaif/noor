@@ -45,6 +45,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
+        let return_target_ty = sig.async_out_ty.unwrap_or(sig.return_type);
         let mut checker = Self {
             mono,
             sig,
@@ -52,7 +53,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             scopes: vec![root_scope],
             loop_depth: 0,
             unsafe_depth: 0,
-            return_targets: vec![ReturnTarget::Fixed(sig.return_type)],
+            return_targets: vec![ReturnTarget::Fixed(return_target_ty)],
             capture_frames: Vec::new(),
             in_with_init: false,
         };

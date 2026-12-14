@@ -60,6 +60,9 @@ pub struct SenderId(pub usize);
 pub struct ReceiverId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FutureId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Float,
@@ -85,6 +88,7 @@ pub enum Type {
     Channel(ChannelId),
     Sender(SenderId),
     Receiver(ReceiverId),
+    Future(FutureId),
 }
 
 impl Type {
@@ -146,6 +150,15 @@ pub enum TypeDecl {
     Channel(ChannelId),
     Sender(SenderId),
     Receiver(ReceiverId),
+    Future(FutureId),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonoFutureDef {
+    pub id: FutureId,
+    pub c_name: String,
+    pub display_name: String,
+    pub out_ty: Type,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -304,6 +317,7 @@ pub struct TypedProgram {
     pub channels: Vec<MonoChannelDef>,
     pub senders: Vec<MonoSenderDef>,
     pub receivers: Vec<MonoReceiverDef>,
+    pub futures: Vec<MonoFutureDef>,
     pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<TypedFunction>,
     pub warnings: Vec<String>,
@@ -313,6 +327,8 @@ pub struct TypedProgram {
 pub struct TypedFunction {
     pub name: String,
     pub c_name: String,
+    pub is_async: bool,
+    pub future_id: Option<FutureId>,
     pub params: Vec<TypedParam>,
     pub return_type: Type,
     pub body: Vec<TypedStmt>,
@@ -910,6 +926,14 @@ pub enum TypedExprKind {
         dst_enum: EnumId,
         some_ty: Type,
     },
+    Await {
+        future: Box<TypedExpr>,
+        future_id: FutureId,
+    },
+    BlockOn {
+        future: Box<TypedExpr>,
+        future_id: FutureId,
+    },
 }
 
 #[derive(Clone)]
@@ -919,6 +943,9 @@ pub(super) struct FuncSig {
     self_mode: Option<ParamMode>,
     params: Vec<FuncParamSig>,
     return_type: Type,
+    is_async: bool,
+    future_id: Option<FutureId>,
+    async_out_ty: Option<Type>,
 }
 
 #[derive(Clone)]
@@ -1256,6 +1283,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         mono_channels: Vec::new(),
         mono_senders: Vec::new(),
         mono_receivers: Vec::new(),
+        mono_futures: Vec::new(),
         mono_functions: Vec::new(),
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
@@ -1378,7 +1406,8 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
             | TypeDecl::Thread(_)
             | TypeDecl::Channel(_)
             | TypeDecl::Sender(_)
-            | TypeDecl::Receiver(_) => {}
+            | TypeDecl::Receiver(_)
+            | TypeDecl::Future(_) => {}
         }
     }
 
@@ -1401,6 +1430,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         channels: mono.mono_channels,
         senders: mono.mono_senders,
         receivers: mono.mono_receivers,
+        futures: mono.mono_futures,
         decl_order,
         functions: mono.mono_functions,
         warnings,
@@ -1421,6 +1451,7 @@ fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -
         | Type::Channel(_)
         | Type::Sender(_)
         | Type::Receiver(_)
+        | Type::Future(_)
         | Type::Arena
         | Type::File => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,

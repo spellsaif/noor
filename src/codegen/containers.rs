@@ -86,6 +86,7 @@ pub(super) fn drop_fn_name(ty: Type, program: &IrProgram) -> String {
         Type::Channel(cid) => format!("noor_drop_{}", program.channels[cid.0].c_name),
         Type::Sender(sid) => format!("noor_drop_{}", program.senders[sid.0].c_name),
         Type::Receiver(rid) => format!("noor_drop_{}", program.receivers[rid.0].c_name),
+        Type::Future(fid) => format!("noor_drop_{}", program.futures[fid.0].c_name),
         _ => unreachable!("type does not have a drop helper"),
     }
 }
@@ -121,6 +122,7 @@ pub(super) fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
         | Type::Channel(_)
         | Type::Sender(_)
         | Type::Receiver(_)
+        | Type::Future(_)
         | Type::Arena
         | Type::File => true,
         Type::Struct(sid) => program.structs[sid.0].needs_drop,
