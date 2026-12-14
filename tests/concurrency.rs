@@ -342,3 +342,46 @@ fn asan_and_tsan_mutex_rwlock_threads_and_channels() {
     assert_eq!(run_tsan_ok(channels_src), expected_chan);
 }
 
+#[test]
+fn asan_and_tsan_multi_hop_thread_ownership_transfer() {
+    let src = r#"
+        struct Packet {
+            id: Int,
+            payload: String,
+        }
+
+        fun main() {
+            let p0 = Packet {
+                id: 7,
+                payload: "multi-hop-owned-packet-over-twenty-three-bytes!",
+            };
+            let ch = Channel<Packet>.bounded(2);
+            let tx = ch.sender();
+            let rx = ch.receiver();
+
+            // Hop 1: main moves `p0` into thread A, which mutates and forwards over Channel.
+            let t_a = spawn_thread(fun() {
+                mut pkt = move p0;
+                pkt.id += 35;
+                tx.send(move pkt);
+            });
+
+            // Hop 2: thread B receives from Channel and returns owned Packet via join().
+            let t_b = spawn_thread(fun() {
+                match rx.recv() {
+                    case Some(pkt) { return pkt; }
+                    case None { return Packet { id: 0, payload: "empty" }; }
+                }
+            });
+
+            t_a.join();
+            let final_pkt = t_b.join();
+            println(final_pkt.id);
+            println(final_pkt.payload.len());
+        }
+    "#;
+    assert_eq!(run_asan_ok(src), "42\n47\n");
+    assert_eq!(run_tsan_ok(src), "42\n47\n");
+}
+
+

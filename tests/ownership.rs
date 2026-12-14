@@ -741,3 +741,137 @@ fn runtime_panics_safely_on_with_pair_mut_same_index_and_oob() {
     );
 }
 
+#[test]
+fn asan_short_circuit_and_conditional_reinit_drops() {
+    let src = r#"
+        fun consume_ok(move s: String) Bool {
+            println(s.len());
+            return true;
+        }
+
+        fun main() {
+            // 1. Short-circuit `&&`: false skips RHS move (s must still drop at scope exit).
+            let s1 = "short-circuit-skipped-over-twenty-three-bytes!";
+            if false && consume_ok(move s1) {
+                println(999);
+            }
+
+            // 2. Short-circuit `&&`: true executes RHS move (s2 must NOT double-drop).
+            let s2 = "short-circuit-taken-over-twenty-three-bytes!!";
+            if true && consume_ok(move s2) {
+                println(1);
+            }
+
+            // 3. Short-circuit `||`: true skips RHS move; false takes RHS move.
+            let s3 = "short-circuit-or-skipped-over-twenty-three!";
+            if true || consume_ok(move s3) {
+                println(2);
+            }
+            let s4 = "short-circuit-or-taken-over-twenty-three!!";
+            if false || consume_ok(move s4) {
+                println(3);
+            }
+
+            // 4. Re-initialization after conditional move (must cover all paths before reuse).
+            mut m = "initial-reinit-heap-string-over-twenty-three!";
+            let flag = true;
+            if flag {
+                let _ = consume_ok(move m);
+            }
+            m = "reinitialized-heap-string-over-twenty-three!!";
+            // Self-referential SSO->Heap reassignment on live binding:
+            mut acc = "prefix:";
+            acc = acc + m;
+            println(acc.len());
+        }
+    "#;
+    assert_eq!(run_asan_ok(src), "45\n1\n2\n42\n3\n45\n52\n");
+
+    assert_compile_fails(
+        "rejects_use_after_conditional_reinit_only_on_one_branch",
+        r#"
+            fun consume(move s: String) {}
+            fun main() {
+                mut m = "heap-string-over-twenty-three-bytes-for-test!";
+                let flag = true;
+                if flag {
+                    consume(move m);
+                }
+                if flag {
+                    m = "only-reinitialized-on-one-branch-string!";
+                }
+                println(m);
+            }
+        "#,
+        "use of moved or partially moved value 'm'",
+    );
+}
+
+#[test]
+fn asan_nested_callbacks_and_loop_break_continue_cleanup() {
+    let src = r#"
+        fun invoke(cb: fun()) {
+            cb();
+        }
+
+        fun main() {
+            // 3-level nested callbacks capturing and mutating outer bindings.
+            mut total = 0;
+            mut label = "start";
+            invoke(fun() {
+                total += 10;
+                invoke(fun() {
+                    total += 20;
+                    invoke(fun() {
+                        total += 12;
+                        label = label + "-deep-nested-callback-over-twenty-three!";
+                    });
+                });
+            });
+            println(total);
+            println(label.len());
+
+            // `continue` and `break` inside loop with heap locals and `with` Arena.
+            mut i = 0;
+            mut kept = 0;
+            while i < 6 {
+                i += 1;
+                let iter_heap = "per-iteration-heap-string-over-twenty-three-bytes!";
+                with scratch = Arena.new() {
+                    let sp = scratch.alloc_str(iter_heap.clone());
+                    if i % 2 == 0 {
+                        continue;
+                    }
+                    kept += scratch.slice(sp).len();
+                    if i == 5 {
+                        break;
+                    }
+                }
+            }
+            println(kept);
+        }
+    "#;
+    assert_eq!(run_asan_ok(src), "42\n45\n150\n");
+}
+
+#[test]
+fn rejects_nested_callback_capture_aliasing() {
+    assert_compile_fails(
+        "nested_callback_aliases_same_mut_root",
+        r#"
+            fun call_two(a: fun(), b: fun()) { a(); b(); }
+            fun main() {
+                mut x = 1;
+                call_two(
+                    fun() {
+                        call_two(fun() { x += 1; }, fun() { x += 2; });
+                    },
+                    fun() {},
+                );
+            }
+        "#,
+        "aliasing violation",
+    );
+}
+
+
