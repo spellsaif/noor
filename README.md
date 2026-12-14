@@ -375,20 +375,24 @@ noor [--tokens | --ast] [--stdlib <dir>] <file.noor>
 ```text
 noor/
 ├── src/
-│   ├── lexer.rs        # Tokenizer & locations
-│   ├── ast.rs          # AST definitions
-│   ├── parser.rs       # Recursive-descent parser & generic disambiguation
-│   ├── module.rs       # Namespaced `import` linker & `--stdlib`/embedded `std/` loader
-│   ├── lib.rs          # Public compilation & module loading APIs
-│   ├── typecheck.rs    # Monomorphization, place-aliasing, unsafe/Send & Tarjan SCC checks
-│   ├── ir.rs           # Ownership IR, partial moves, `?` cleanup, drop flags & LIFO drops
-│   ├── codegen.rs      # Minimal-header C codegen, verified restrict & runtime primitives
-│   └── main.rs         # CLI, allocator, `--stdlib` & linker driver
+│   ├── lexer.rs               # Tokenizer & locations
+│   ├── ast.rs                 # AST definitions
+│   ├── parser.rs              # Recursive-descent parser & generic disambiguation
+│   ├── module.rs              # Namespaced `import` linker & `--stdlib`/embedded `std/` loader
+│   ├── lib.rs                 # Public compilation & module loading APIs
+│   ├── typecheck/             # Monomorphization, place-aliasing, methods & Tarjan SCC checks
+│   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
+│   ├── codegen/               # C codegen, verified restrict & `runtime/*.c` via `include_str!`
+│   └── main.rs                # CLI, allocator, `--stdlib` & linker driver
 ├── std/
-│   ├── net.noor        # POSIX TCP sockets (`TcpListener`, `TcpStream`) over C FFI
-│   └── http.noor       # HTTP/1.1 server (`Server`, `Request`, `Response`, `http.listen`)
+│   ├── net.noor               # POSIX TCP sockets (`TcpListener`, `TcpStream`) over C FFI
+│   └── http.noor              # HTTP/1.1 server (`Server`, `Request`, `Response`, `http.listen`)
 ├── tests/
-│   └── safety_suite.rs # Compile rejections, panics, ASan/UBSan, TSan & -O3 restrict tests
+│   ├── common/mod.rs          # Shared ASan/UBSan/TSan compile-and-run helpers
+│   ├── ownership.rs           # Moves, drop flags, aliasing, callbacks & bounds panics
+│   ├── containers.rs          # Pool, Map, Arena/Span & `-O3 restrict` differential tests
+│   ├── concurrency.rs         # Shared/Weak, Mutex, RwLock, threads & Channel (TSan)
+│   └── stdlib_and_ffi.rs      # File I/O, FFI, modules, `std/net` & `std/http` loopback
 ├── examples/           # Runnable .noor examples
 └── benches/            # Cross-language benchmark suite (run.sh & RESULTS.md)
 ```
