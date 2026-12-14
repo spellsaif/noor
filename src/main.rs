@@ -1,5 +1,9 @@
 use noor::{
-    codegen, ir, lexer, load_program_from_file_with_options, module::LoadOptions, typecheck,
+    codegen,
+    diag::{Diagnostic, ErrorFormat},
+    ir, lexer, load_program_from_file_with_options,
+    module::LoadOptions,
+    typecheck,
 };
 
 use std::env;
@@ -21,6 +25,7 @@ enum Mode {
     Ast,
     Build {
         release: bool,
+        debug: bool,
         no_restrict: bool,
         allocator: Allocator,
         cc: Option<String>,
@@ -28,6 +33,7 @@ enum Mode {
     },
     Run {
         release: bool,
+        debug: bool,
         no_restrict: bool,
         allocator: Allocator,
         cc: Option<String>,
@@ -37,19 +43,38 @@ enum Mode {
 }
 
 fn main() -> ExitCode {
-    match run_cli() {
+    let args: Vec<String> = env::args().collect();
+    let error_format = args
+        .windows(2)
+        .find_map(|w| (w[0] == "--error-format").then_some(w[1].as_str()))
+        .and_then(|v| match v {
+            "json" => Some(ErrorFormat::Json),
+            "text" => Some(ErrorFormat::Text),
+            _ => None,
+        })
+        .unwrap_or(ErrorFormat::Text);
+
+    match run_cli(&args, error_format) {
         Ok(code) => ExitCode::from(code),
-        Err(message) => {
-            eprintln!("noorc error: {message}");
+        Err(diag) => {
+            if error_format == ErrorFormat::Json {
+                eprintln!("{}", diag.render_json());
+            } else {
+                let src = diag
+                    .file
+                    .as_deref()
+                    .and_then(|p| fs::read_to_string(p).ok());
+                eprintln!("{}", diag.render(src.as_deref()));
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String> {
+fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, String), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]\n  {0} build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>\n  {0} [--tokens | --ast] [--stdlib <dir>] <file.noor>",
+            "Usage:\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]\n  {0} build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
             args[0]
         )
     };
@@ -67,7 +92,9 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String>
 
     let mut inspect_mode: Option<&str> = None;
     let mut release = false;
+    let mut debug = false;
     let mut no_restrict = false;
+    let mut error_format = ErrorFormat::Text;
     let mut allocator = Allocator::System;
     let mut cc: Option<String> = None;
     let mut stdlib_dir: Option<PathBuf> = None;
@@ -84,7 +111,23 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String>
             "--tokens" => inspect_mode = Some("tokens"),
             "--ast" => inspect_mode = Some("ast"),
             "--release" => release = true,
+            "--debug" | "-g" => debug = true,
             "--no-restrict" => no_restrict = true,
+            "--error-format" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected 'text' or 'json' after '--error-format'".to_string());
+                }
+                error_format = match args[idx].as_str() {
+                    "text" => ErrorFormat::Text,
+                    "json" => ErrorFormat::Json,
+                    other => {
+                        return Err(format!(
+                            "unknown error format '{other}' (expected 'text' or 'json')"
+                        ));
+                    }
+                };
+            }
             "--allocator" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -142,6 +185,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String>
         Some("ast") => Mode::Ast,
         _ if subcmd == "run" => Mode::Run {
             release,
+            debug,
             no_restrict,
             allocator,
             cc,
@@ -150,6 +194,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String>
         },
         _ => Mode::Build {
             release,
+            debug,
             no_restrict,
             allocator,
             cc,
@@ -157,18 +202,19 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, String), String>
         },
     };
 
-    Ok((mode, stdlib_dir, path))
+    Ok((mode, stdlib_dir, error_format, path))
 }
 
-fn run_cli() -> Result<u8, String> {
-    let args: Vec<String> = env::args().collect();
-    let (mode, stdlib_dir, input_path) = parse_cli(&args)?;
+fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic> {
+    let (mode, stdlib_dir, error_format, input_path) =
+        parse_cli(args).map_err(Diagnostic::error)?;
+    let wrap_err = |e: String| Diagnostic::from_compiler_message(&e, Some(&input_path));
 
     // Stage 1: Token inspection if requested
     if matches!(mode, Mode::Tokens) {
         let source = fs::read_to_string(&input_path)
-            .map_err(|e| format!("Could not read '{input_path}': {e}"))?;
-        let tokens = lexer::tokenize(&source)?;
+            .map_err(|e| Diagnostic::error(format!("Could not read '{input_path}': {e}")))?;
+        let tokens = lexer::tokenize(&source).map_err(wrap_err)?;
         for token in &tokens {
             println!("{:>3}:{:<3} {:?}", token.line, token.col, token.kind);
         }
@@ -179,53 +225,84 @@ fn run_cli() -> Result<u8, String> {
     let program = load_program_from_file_with_options(
         Path::new(&input_path),
         &LoadOptions { stdlib_dir },
-    )?;
+    )
+    .map_err(wrap_err)?;
     if matches!(mode, Mode::Ast) {
         println!("{program:#?}");
         return Ok(0);
     }
 
     // Stage 3: Type Checker (AST -> TypedProgram)
-    let typed = typecheck::check(&program)?;
+    let typed = typecheck::check(&program).map_err(wrap_err)?;
+    let entry_src = fs::read_to_string(&input_path).ok();
     for warning in &typed.warnings {
-        eprintln!("noorc warning: {warning}");
+        let diag = Diagnostic::warning_from_message(warning, Some(&input_path));
+        if error_format == ErrorFormat::Json {
+            eprintln!("{}", diag.render_json());
+        } else {
+            eprintln!("{}", diag.render(entry_src.as_deref()));
+        }
     }
 
     // Stage 4: Lowered Ownership IR & Drop Insertion
-    let ir = ir::lower_and_check(&typed)?;
+    let mut ir = ir::lower_and_check(&typed).map_err(wrap_err)?;
+    ir.source_file = Some(input_path.clone());
 
-    let (release, no_restrict, allocator, cc_override, links, prog_args, should_run) = match mode {
-        Mode::Build {
-            release,
-            no_restrict,
-            allocator,
-            cc,
-            links,
-        } => (release, no_restrict, allocator, cc, links, Vec::new(), false),
-        Mode::Run {
-            release,
-            no_restrict,
-            allocator,
-            cc,
-            links,
-            prog_args,
-        } => (release, no_restrict, allocator, cc, links, prog_args, true),
-        _ => unreachable!(),
-    };
+    let (release, debug, no_restrict, allocator, cc_override, links, prog_args, should_run) =
+        match mode {
+            Mode::Build {
+                release,
+                debug,
+                no_restrict,
+                allocator,
+                cc,
+                links,
+            } => (
+                release,
+                debug,
+                no_restrict,
+                allocator,
+                cc,
+                links,
+                Vec::new(),
+                false,
+            ),
+            Mode::Run {
+                release,
+                debug,
+                no_restrict,
+                allocator,
+                cc,
+                links,
+                prog_args,
+            } => (
+                release,
+                debug,
+                no_restrict,
+                allocator,
+                cc,
+                links,
+                prog_args,
+                true,
+            ),
+            _ => unreachable!(),
+        };
 
     // Stage 5: Codegen (IrProgram -> minimal C)
     let c_code = codegen::emit_program_with_options(
         &ir,
         codegen::CodegenOptions {
             emit_restrict: !no_restrict,
+            debug_info: debug,
         },
     );
 
     fs::create_dir_all("build")
-        .map_err(|e| format!("Could not create 'build' directory: {e}"))?;
+        .map_err(|e| Diagnostic::error(format!("Could not create 'build' directory: {e}")))?;
     let c_path = "build/out.c";
     let use_pthread = c_code.contains("<pthread.h>");
-    fs::write(c_path, c_code).map_err(|e| format!("Could not write '{c_path}': {e}"))?;
+    fs::write(c_path, c_code)
+        .map_err(|e| Diagnostic::error(format!("Could not write '{c_path}': {e}")))?;
 
     // Stage 5: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
@@ -234,18 +311,20 @@ fn run_cli() -> Result<u8, String> {
         c_path,
         &bin_path,
         release,
+        debug,
         should_run,
         use_pthread,
         allocator,
         cc_override.as_deref(),
         &links,
-    )?;
+    )
+    .map_err(Diagnostic::error)?;
 
     if should_run {
         let status = Command::new(&bin_path)
             .args(&prog_args)
             .status()
-            .map_err(|e| format!("Failed to run '{bin_path}': {e}"))?;
+            .map_err(|e| Diagnostic::error(format!("Failed to run '{bin_path}': {e}")))?;
         let code = status.code().unwrap_or(1).clamp(0, 255) as u8;
         return Ok(code);
     }
@@ -296,6 +375,7 @@ fn compile_c(
     c_path: &str,
     bin_path: &str,
     release: bool,
+    debug: bool,
     prefer_tcc: bool,
     use_pthread: bool,
     allocator: Allocator,
@@ -327,6 +407,9 @@ fn compile_c(
             } else {
                 cmd.arg(format!("-l{lib}"));
             }
+        }
+        if debug {
+            cmd.arg("-g");
         }
         if release && compiler != "tcc" {
             cmd.arg("-O3");

@@ -2,6 +2,7 @@ use std::path::Path;
 
 pub mod ast;
 pub mod codegen;
+pub mod diag;
 pub mod ir;
 pub mod lexer;
 pub mod module;
@@ -33,7 +34,13 @@ pub fn compile_program_to_c_with_options(
     let typed = typecheck::check(program)?;
     let ir = ir::lower_and_check(&typed)?;
     Ok((
-        codegen::emit_program_with_options(&ir, codegen::CodegenOptions { emit_restrict }),
+        codegen::emit_program_with_options(
+            &ir,
+            codegen::CodegenOptions {
+                emit_restrict,
+                debug_info: false,
+            },
+        ),
         typed.warnings,
     ))
 }
