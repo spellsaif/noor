@@ -105,7 +105,6 @@ mod imp {
         let res = (|| -> Result<(), String> {
             let lib_dir_c = cstr(&lib_dir.to_string_lossy())?;
             let inc_dir_c = cstr(&inc_dir.to_string_lossy())?;
-            let sys_inc = cstr("/usr/include")?;
             let out_c = cstr(&out_bin.to_string_lossy())?;
             let src_c = cstr(c_source)?;
 
@@ -120,7 +119,17 @@ mod imp {
                     return Err("tcc_set_output_type(TCC_OUTPUT_EXE) failed".to_string());
                 }
                 tcc_add_sysinclude_path(state, inc_dir_c.as_ptr());
-                tcc_add_sysinclude_path(state, sys_inc.as_ptr());
+                for inc_path in [
+                    "/usr/include/x86_64-linux-gnu",
+                    "/usr/include/aarch64-linux-gnu",
+                    "/usr/include",
+                    "/usr/local/include",
+                ] {
+                    if Path::new(inc_path).exists() {
+                        let p = cstr(inc_path)?;
+                        tcc_add_sysinclude_path(state, p.as_ptr());
+                    }
+                }
 
                 for lib_path in [
                     "/lib64",
