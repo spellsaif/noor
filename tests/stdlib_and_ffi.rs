@@ -703,3 +703,30 @@ fn asan_std_http_helpers() {
     assert_eq!(out.trim(), "true\nfalse\n204\n302\n1");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bundled_tcc_compiles_and_runs_noor_program() {
+    assert!(
+        noor::tcc::is_available(),
+        "bundled TinyCC should be available on Linux x86_64/aarch64"
+    );
+    let c_code = noor::compile_file_to_c(std::path::Path::new("examples/concurrency.noor"))
+        .expect("compile examples/concurrency.noor to C");
+    let use_pthread = c_code.contains("<pthread.h>");
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_bundled_tcc_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let bin_path = dir.join("conc_tcc_bin");
+    noor::tcc::compile_c_to_exe(&c_code, &bin_path, use_pthread, false, false, &[], &[])
+        .expect("bundled tcc compile");
+    let run = Command::new(&bin_path).output().expect("run tcc binary");
+    assert!(
+        run.status.success(),
+        "bundled tcc binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert!(out.contains("job-alpha-zero-copy-thread-transfer"));
+    assert!(out.contains("job-beta-zero-copy-thread-transfer"));
+    let _ = fs::remove_dir_all(&dir);
+}

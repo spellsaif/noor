@@ -1,3 +1,7 @@
+#ifdef __TINYC__
+#include <stdatomic.h>
+#define __builtin_unreachable() ((void)0)
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define NOOR_LIKELY(x) __builtin_expect(!!(x), 1)
 #define NOOR_UNLIKELY(x) __builtin_expect(!!(x), 0)

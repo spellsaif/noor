@@ -7,6 +7,7 @@ pub mod ir;
 pub mod lexer;
 pub mod module;
 pub mod parser;
+pub mod tcc;
 pub mod typecheck;
 
 pub fn compile_to_c(source: &str) -> Result<String, String> {

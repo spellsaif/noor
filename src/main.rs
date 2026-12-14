@@ -301,13 +301,14 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         .map_err(|e| Diagnostic::error(format!("Could not create 'build' directory: {e}")))?;
     let c_path = "build/out.c";
     let use_pthread = c_code.contains("<pthread.h>");
-    fs::write(c_path, c_code)
+    fs::write(c_path, &c_code)
         .map_err(|e| Diagnostic::error(format!("Could not write '{c_path}': {e}")))?;
 
     // Stage 5: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
 
     compile_c(
+        &c_code,
         c_path,
         &bin_path,
         release,
@@ -372,6 +373,7 @@ fn allocator_link_args(allocator: Allocator) -> Vec<String> {
 }
 
 fn compile_c(
+    c_source: &str,
     c_path: &str,
     bin_path: &str,
     release: bool,
@@ -392,6 +394,18 @@ fn compile_c(
     };
 
     for compiler in candidates {
+        if compiler == "tcc" && noor::tcc::is_available() {
+            return noor::tcc::compile_c_to_exe(
+                c_source,
+                Path::new(bin_path),
+                use_pthread,
+                allocator == Allocator::Mimalloc,
+                debug,
+                links,
+                &alloc_args,
+            );
+        }
+
         let mut cmd = Command::new(compiler);
         cmd.arg(c_path).args(["-o", bin_path]);
         if use_pthread {
