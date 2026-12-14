@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (Unit + ASan/UBSan + TSan + Bundled TCC)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full test suite
+        run: cargo test
+      - name: Smoke-test CLI (bundled TCC dev run & clang -O3 release build)
+        run: |
+          cargo run -- run examples/hello.noor
+          cargo run -- run examples/concurrency.noor
+          cargo run -- build --release examples/pool_graph.noor
+
+  macos:
+    name: macOS (Unit + ASan/UBSan + Clang Examples)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --lib
+      - name: Run ASan/UBSan ownership & container suites
+        run: |
+          cargo test --test ownership
+          cargo test --test containers
+      - name: Smoke-test CLI examples with Apple Clang
+        run: |
+          cargo run -- run --cc clang examples/hello.noor
+          cargo run -- run --cc clang examples/concurrency.noor
+          cargo run -- build --release --cc clang examples/pool_graph.noor
+
+  windows:
+    name: Windows (Unit + Win32 Threads + MinGW Examples)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run unit tests
+        run: cargo test --lib
+      - name: Smoke-test CLI examples (Win32 threads + MinGW gcc)
+        shell: bash
+        run: |
+          cargo run -- run --cc gcc examples/hello.noor
+          cargo run -- run --cc gcc examples/concurrency.noor
+          cargo run -- run --cc gcc examples/pool_graph.noor

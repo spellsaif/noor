@@ -1,6 +1,6 @@
 # Noor
 
-**Noor** is a statically typed systems programming language with **Scoped Ownership** that compiles to clean, minimal-header C (via `tcc` for instant runs, or `clang`/`gcc -O3` for release builds).
+**Noor** is a statically typed systems programming language with **Scoped Ownership** that compiles to clean, minimal-header C (via bundled TinyCC `libtcc` for instant `noor run`, or `clang`/`gcc -O3` for release builds) across **Linux, macOS, and Windows**.
 
 Its uniqueness comes from solving the systems-language triangle without compromises:
 - **Zero tracing GC pauses** — deterministic reverse-order `drop()` cleanup (even across `?` error returns and branches via drop flags).
@@ -99,20 +99,40 @@ fun main() {
 
 ---
 
-### 2. Generics, Enums, `Result`/`Option`, and `?` Propagation
+### 2. Generics, Traits (`impl Type: Trait`), Enums, `Result`/`Option`, and `?`
 
-Structs, `impl` blocks, and functions monomorphize cleanly with zero `void*` boxing. Postfix `?` propagates `Err` / `None` early while deterministically running reverse-order `drop()` calls for every live local.
+Structs, enums, `impl` blocks, and functions monomorphize cleanly with zero `void*` boxing. Define interfaces with `trait`, implement them with `impl Type: Trait`, and constrain generics with `<T: Trait1 + Trait2>` (including built-in bounds `Send`, `Copy`, `TrivialDrop`, `Eq`, `Clone`). Postfix `?` propagates `Err` / `None` early while deterministically running reverse-order `drop()` calls for every live local.
+
+`match` supports `|` OR-patterns (`case 1 | 2 | 3`) and `if` guards (`case Some(v) if v >= 100`), and `for` supports `a..b` ranges as well as custom `.next(mut self) Option<T>` iterators.
 
 ```noor
+trait Describable {
+    fun describe(in self) String;
+}
+
 enum Shape {
     Circle(Float),
     Rect(Float, Float),
 }
 
-fun area(s: Shape) Float {
-    match s {
-        case Shape.Circle(r) { return 3.14 * r * r; }
-        case Shape.Rect(w, h) { return w * h; }
+impl Shape: Describable {
+    fun describe(in self) String {
+        match self {
+            case Shape.Circle(_) { return "circle"; }
+            case Shape.Rect(_, _) { return "rect"; }
+        }
+    }
+}
+
+fun render<T: Describable + Send>(in item: T) {
+    println(item.describe());
+}
+
+fun classify(n: Int) String {
+    match n {
+        case 1 | 2 | 3 { return "small"; }
+        case x if x > 100 { return "huge"; }
+        case _ { return "other"; }
     }
 }
 
@@ -129,9 +149,11 @@ fun double_half(n: Int) Result<Int, String> {
 }
 
 fun main() {
-    println(area(Shape.Rect(4.0, 5.5))); // 22
+    render<Shape>(Shape.Rect(4.0, 5.5)); // rect
+    println(classify(2));                // small
+    for i in 0..3 { println(i); }        // 0, 1, 2
     match double_half(10) {
-        case Ok(v) { println(v); }   // 15
+        case Ok(v) { println(v); }        // 15
         case Err(e) { println(e); }
     }
 }
@@ -291,7 +313,7 @@ fun main() {
 
 ### 8. Standard Library (`std/net` & `std/http`)
 
-Noor's [`std/net`](./std/net.noor) and [`std/http`](./std/http.noor) are written directly in Noor (using `extern fun` inside `unsafe { ... }` only for POSIX `libc` sockets in `std/net`), with a built-in fallback compiled into `noor` so `import "std/http";` works from any directory.
+Noor's [`std/net`](./std/net.noor) and [`std/http`](./std/http.noor) work across Linux, macOS, and Windows (including `Request.has_header`, `Response.no_content()`, and `Response.redirect()`), with a built-in fallback compiled into `noor` so `import "std/http";` works from any directory. See [`docs/stdlib.md`](./docs/stdlib.md) for the full standard library reference.
 
 ```noor
 import "std/http";
@@ -343,7 +365,7 @@ See [`benches/RESULTS.md`](./benches/RESULTS.md) for all measurements and analys
 ### Prerequisites
 
 - **Rust** (`cargo`)
-- **C compiler:** `tcc`, `clang`, or `gcc` (with `-lpthread` for concurrent programs)
+- **C compiler:** Bundled TinyCC (`libtcc`) works out of the box for Linux `noor run`; `clang` or `gcc` is used for `--release` (`-O3`) builds (and on macOS/Windows).
 - **Optional allocators:** `jemalloc`, `tcmalloc_minimal`, or `mimalloc` (supports `MI_OVERRIDE=OFF` via `mi_malloc`/`mi_realloc`/`mi_free`)
 
 ### Usage
@@ -363,9 +385,9 @@ cargo run --release -- run --release --allocator jemalloc --link m examples/ffi_
 ```
 
 ```text
-noor run   [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]
-noor build [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>
-noor [--tokens | --ast] [--stdlib <dir>] <file.noor>
+noor run   [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]
+noor build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>
+noor [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>
 ```
 
 ---
@@ -374,27 +396,34 @@ noor [--tokens | --ast] [--stdlib <dir>] <file.noor>
 
 ```text
 noor/
+├── build.rs                   # Compiles bundled TinyCC (libtcc.a + libtcc1.a)
 ├── src/
 │   ├── lexer.rs               # Tokenizer & locations
 │   ├── ast.rs                 # AST definitions
 │   ├── parser.rs              # Recursive-descent parser & generic disambiguation
 │   ├── module.rs              # Namespaced `import` linker & `--stdlib`/embedded `std/` loader
+│   ├── diag.rs                # Structured text/JSON diagnostics
+│   ├── tcc.rs                 # Bundled TinyCC FFI wrapper
 │   ├── lib.rs                 # Public compilation & module loading APIs
-│   ├── typecheck/             # Monomorphization, place-aliasing, methods & Tarjan SCC checks
+│   ├── typecheck/             # Traits, bounds, monomorphization, aliasing & Tarjan SCC
 │   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
-│   ├── codegen/               # C codegen, verified restrict & `runtime/*.c` via `include_str!`
+│   ├── codegen/               # C codegen, Win32/POSIX shims, verified restrict & runtime/*.c
 │   └── main.rs                # CLI, allocator, `--stdlib` & linker driver
 ├── std/
-│   ├── net.noor               # POSIX TCP sockets (`TcpListener`, `TcpStream`) over C FFI
+│   ├── net.noor               # Cross-platform TCP sockets (`TcpListener`, `TcpStream`)
 │   └── http.noor              # HTTP/1.1 server (`Server`, `Request`, `Response`, `http.listen`)
+├── docs/
+│   └── stdlib.md              # Standard library & built-in API reference
+├── third_party/
+│   └── tinycc/                # Vendored TinyCC (LGPL-2.1) for zero-setup dev runs
 ├── tests/
 │   ├── common/mod.rs          # Shared ASan/UBSan/TSan compile-and-run helpers
-│   ├── ownership.rs           # Moves, drop flags, aliasing, callbacks & bounds panics
+│   ├── ownership.rs           # Moves, traits, iterators, match guards & aliasing
 │   ├── containers.rs          # Pool, Map, Arena/Span & `-O3 restrict` differential tests
 │   ├── concurrency.rs         # Shared/Weak, Mutex, RwLock, threads & Channel (TSan)
-│   └── stdlib_and_ffi.rs      # File I/O, FFI, modules, `std/net` & `std/http` loopback
-├── examples/           # Runnable .noor examples
-└── benches/            # Cross-language benchmark suite (run.sh & RESULTS.md)
+│   └── stdlib_and_ffi.rs      # File I/O, FFI, modules, bundled TinyCC & `std/http` loopback
+├── examples/                  # Runnable .noor examples
+└── benches/                   # Cross-language benchmark suite (run.sh & RESULTS.md)
 ```
 
 Run all compiler unit tests and ASan/UBSan/TSan safety checks:
