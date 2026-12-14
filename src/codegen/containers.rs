@@ -213,6 +213,16 @@ pub(super) fn emit_enum_drop_helper(out: &mut String, e: &MonoEnumDef, program: 
 }
 
 pub(super) fn emit_list_drop_helper(out: &mut String, l: &MonoListDef, program: &IrProgram) {
+    if let Some(canon) = canonical_list_for(l.id, program) {
+        writeln!(
+            out,
+            "#define noor_drop_{} noor_drop_{}",
+            l.c_name, program.lists[canon.0].c_name
+        )
+        .unwrap();
+        writeln!(out).unwrap();
+        return;
+    }
     writeln!(
         out,
         "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v) {{",
@@ -298,6 +308,16 @@ pub(super) fn emit_enum_clone_helper(out: &mut String, e: &MonoEnumDef, program:
 }
 
 pub(super) fn emit_list_clone_helper(out: &mut String, l: &MonoListDef, program: &IrProgram) {
+    if let Some(canon) = canonical_list_for(l.id, program) {
+        writeln!(
+            out,
+            "#define noor_clone_{} noor_clone_{}",
+            l.c_name, program.lists[canon.0].c_name
+        )
+        .unwrap();
+        writeln!(out).unwrap();
+        return;
+    }
     let elem_c = c_type(l.elem_ty, program);
     writeln!(
         out,
@@ -531,6 +551,39 @@ pub(super) fn emit_pool_clone_helper(out: &mut String, p: &MonoPoolDef, program:
 pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, program: &IrProgram) {
     let elem_c = c_type(l.elem_ty, program);
     let lc = &l.c_name;
+
+    if let Some(canon) = canonical_list_for(l.id, program) {
+        let canon_lc = &program.lists[canon.0].c_name;
+        writeln!(out, "#define noor_list_new_{lc} noor_list_new_{canon_lc}").unwrap();
+        writeln!(out, "#define noor_list_push_{lc} noor_list_push_{canon_lc}").unwrap();
+        writeln!(out, "#define noor_list_at_{lc} noor_list_at_{canon_lc}").unwrap();
+        writeln!(out, "#define noor_list_swap_{lc} noor_list_swap_{canon_lc}").unwrap();
+        writeln!(
+            out,
+            "#define noor_list_with_pair_mut_{lc} noor_list_with_pair_mut_{canon_lc}"
+        )
+        .unwrap();
+
+        let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
+        if let Some(opt_eid) = pop_opt {
+            let opt_c = &program.enums[opt_eid.0].c_name;
+            let none_c = emit_option_none_c(opt_eid, program);
+            let some_c = emit_option_some_c(opt_eid, "l->data[l->len]", program);
+            writeln!(
+                out,
+                "NOOR_UNUSED static inline noor_{opt_c} noor_list_pop_{lc}(noor_{lc} *l) {{"
+            )
+            .unwrap();
+            writeln!(out, "    if (l->len == 0LL) {{").unwrap();
+            writeln!(out, "        return {none_c};").unwrap();
+            writeln!(out, "    }}").unwrap();
+            writeln!(out, "    l->len--;").unwrap();
+            writeln!(out, "    return {some_c};").unwrap();
+            writeln!(out, "}}").unwrap();
+        }
+        writeln!(out).unwrap();
+        return;
+    }
 
     writeln!(
         out,

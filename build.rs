@@ -38,7 +38,6 @@ fn main() {
     let mut extra_tcc_defs: Vec<&'static str> = Vec::new();
     match target_os.as_str() {
         "linux" => {}
-        "macos" => extra_tcc_defs.push("-DTCC_TARGET_MACHO"),
         "windows" if target_env == "gnu" => extra_tcc_defs.push("-DTCC_TARGET_PE"),
         _ => return,
     }

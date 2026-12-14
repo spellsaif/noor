@@ -179,27 +179,40 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "typedef struct noor_{0} noor_{0};", e.c_name).unwrap();
     }
     for l in &program.lists {
-        writeln!(out, "typedef struct noor_{0} noor_{0};", l.c_name).unwrap();
+        if let Some(canon) = canonical_list_for(l.id, program) {
+            writeln!(
+                out,
+                "typedef noor_{} noor_{};",
+                program.lists[canon.0].c_name, l.c_name
+            )
+            .unwrap();
+        } else {
+            writeln!(out, "typedef struct noor_{0} noor_{0};", l.c_name).unwrap();
+        }
     }
     for m in &program.maps {
         writeln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", m.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0} noor_{0};", m.c_name).unwrap();
     }
-    for ar in &program.arena_refs {
+    if !program.arena_refs.is_empty() {
         writeln!(
             out,
-            "typedef struct {{ unsigned long long gen; unsigned int chunk; unsigned int off; }} noor_{};",
-            ar.c_name
+            "typedef struct {{ unsigned long long gen; unsigned int chunk; unsigned int off; }} noor_ArenaRef_raw;"
         )
         .unwrap();
+        for ar in &program.arena_refs {
+            writeln!(out, "typedef noor_ArenaRef_raw noor_{};", ar.c_name).unwrap();
+        }
     }
-    for h in &program.handles {
+    if !program.handles.is_empty() {
         writeln!(
             out,
-            "typedef struct {{ unsigned int idx; unsigned int gen; }} noor_{};",
-            h.c_name
+            "typedef struct {{ unsigned int idx; unsigned int gen; }} noor_Handle_raw;"
         )
         .unwrap();
+        for h in &program.handles {
+            writeln!(out, "typedef noor_Handle_raw noor_{};", h.c_name).unwrap();
+        }
     }
     for p in &program.pools {
         writeln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", p.c_name).unwrap();
@@ -270,14 +283,16 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                 emit_enum_def(&mut out, e, program);
             }
             TypeDecl::List(lid) => {
-                let l = &program.lists[lid.0];
-                let elem_c = c_type(l.elem_ty, program);
-                writeln!(out, "struct noor_{} {{", l.c_name).unwrap();
-                writeln!(out, "    {elem_c} *data;").unwrap();
-                writeln!(out, "    long long len;").unwrap();
-                writeln!(out, "    long long cap;").unwrap();
-                writeln!(out, "}};").unwrap();
-                writeln!(out).unwrap();
+                if canonical_list_for(*lid, program).is_none() {
+                    let l = &program.lists[lid.0];
+                    let elem_c = c_type(l.elem_ty, program);
+                    writeln!(out, "struct noor_{} {{", l.c_name).unwrap();
+                    writeln!(out, "    {elem_c} *data;").unwrap();
+                    writeln!(out, "    long long len;").unwrap();
+                    writeln!(out, "    long long cap;").unwrap();
+                    writeln!(out, "}};").unwrap();
+                    writeln!(out).unwrap();
+                }
             }
             TypeDecl::Map(mid) => {
                 let m = &program.maps[mid.0];
@@ -736,6 +751,29 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     out
 }
 
+
+pub(super) fn canonical_list_for(lid: ListId, program: &IrProgram) -> Option<ListId> {
+    let key = match program.lists[lid.0].elem_ty {
+        Type::Handle(_) => 1u8,
+        Type::ArenaRef(_) => 2u8,
+        Type::Ptr => 3u8,
+        _ => return None,
+    };
+    for decl in &program.decl_order {
+        if let TypeDecl::List(other_id) = *decl {
+            let other_key = match program.lists[other_id.0].elem_ty {
+                Type::Handle(_) => 1u8,
+                Type::ArenaRef(_) => 2u8,
+                Type::Ptr => 3u8,
+                _ => continue,
+            };
+            if other_key == key {
+                return if other_id == lid { None } else { Some(other_id) };
+            }
+        }
+    }
+    None
+}
 
 pub(super) fn c_type(ty: Type, program: &IrProgram) -> String {
     match ty {

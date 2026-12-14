@@ -605,3 +605,34 @@ fn differential_o3_restrict_vs_no_restrict_and_niche_handle_layout() {
     assert_eq!(run_asan_ok(src), expected);
 }
 
+#[test]
+fn asan_layout_deduplication_shares_handle_and_list_codegen() {
+    let src = r#"
+        struct Alpha { a: Int }
+        struct Beta { b: String }
+
+        fun main() {
+            mut pa: Pool<Alpha> = Pool.new();
+            mut pb: Pool<Beta> = Pool.new();
+            let ha = pa.insert(Alpha { a: 42 });
+            let hb = pb.insert(Beta { b: "ok" });
+
+            mut la: List<Handle<Alpha>> = List.new();
+            mut lb: List<Handle<Beta>> = List.new();
+            la.push(ha);
+            lb.push(hb);
+
+            let la_clone = la.clone();
+            println(pa[la_clone[0]].a);
+            println(pb[lb[0]].b);
+        }
+    "#;
+    let c_code = noor::compile_to_c(src).expect("compile layout dedup test");
+    assert!(c_code.contains("noor_Handle_raw"));
+    assert!(c_code.contains("typedef noor_Handle_raw noor_Handle__Alpha;"));
+    assert!(c_code.contains("typedef noor_Handle_raw noor_Handle__Beta;"));
+    assert!(c_code.contains("#define noor_list_push_List__Handle__Beta noor_list_push_List__Handle__Alpha")
+        || c_code.contains("#define noor_list_push_List__Handle__Alpha noor_list_push_List__Handle__Beta"));
+    assert_eq!(run_asan_ok(src), "42\nok\n");
+}
+
