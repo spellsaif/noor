@@ -1,0 +1,907 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum ReturnTarget {
+    Fixed(Type),
+    Infer(Option<Type>),
+}
+
+pub(super) struct FuncChecker<'a, 'b> {
+    pub(super) mono: &'a mut MonoCtx<'b>,
+    pub(super) sig: &'a FuncSig,
+    pub(super) type_env: &'a HashMap<String, Type>,
+    pub(super) scopes: Vec<HashMap<String, BindingInfo>>,
+    pub(super) loop_depth: usize,
+    pub(super) unsafe_depth: usize,
+    pub(super) return_targets: Vec<ReturnTarget>,
+    pub(super) capture_frames: Vec<CaptureFrame>,
+    pub(super) in_with_init: bool,
+}
+
+impl<'a, 'b> FuncChecker<'a, 'b> {
+    pub(super) fn check_function(
+        mono: &'a mut MonoCtx<'b>,
+        func: &Function,
+        sig: &'a FuncSig,
+        type_env: &'a HashMap<String, Type>,
+    ) -> Result<Vec<TypedStmt>, String> {
+        let mut root_scope = HashMap::new();
+        for p in &sig.params {
+            match p {
+                FuncParamSig::Value { mode, name, ty } => {
+                    let is_mut = *mode == ParamMode::Mut;
+                    root_scope.insert(
+                        name.clone(),
+                        BindingInfo::Value {
+                            ty: *ty,
+                            mutable: is_mut,
+                            is_mut_param: is_mut,
+                        },
+                    );
+                }
+                FuncParamSig::Callback { name, sig } => {
+                    root_scope.insert(name.clone(), BindingInfo::Callback { sig: sig.clone() });
+                }
+            }
+        }
+
+        let mut checker = Self {
+            mono,
+            sig,
+            type_env,
+            scopes: vec![root_scope],
+            loop_depth: 0,
+            unsafe_depth: 0,
+            return_targets: vec![ReturnTarget::Fixed(sig.return_type)],
+            capture_frames: Vec::new(),
+            in_with_init: false,
+        };
+
+        let (body, definitely_returns) = checker.check_block(&func.body, false)?;
+        if sig.return_type != Type::Void && !definitely_returns {
+            return Err(err(
+                func.span,
+                &format!(
+                    "function '{}' returns {} but not all control paths return a value",
+                    func.name,
+                    checker.mono.format_type(sig.return_type)
+                ),
+            ));
+        }
+        Ok(body)
+    }
+
+    pub(super) fn lookup_binding(&self, name: &str) -> Option<(usize, &BindingInfo)> {
+        for (idx, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(info) = scope.get(name) {
+                return Some((idx, info));
+            }
+        }
+        None
+    }
+
+    pub(super) fn lookup_value_var(&self, name: &str, span: Span) -> Result<(usize, Type, bool, bool), String> {
+        let (idx, info) = self
+            .lookup_binding(name)
+            .ok_or_else(|| err(span, &format!("undefined variable '{name}'")))?;
+        match info {
+            BindingInfo::Value {
+                ty,
+                mutable,
+                is_mut_param,
+            } => Ok((idx, *ty, *mutable, *is_mut_param)),
+            BindingInfo::Callback { .. } => Err(err(
+                span,
+                &format!(
+                    "scoped callback parameter '{name}' cannot be used as a value; call it or pass it as a callback argument"
+                ),
+            )),
+        }
+    }
+
+    pub(super) fn record_var_capture(&mut self, scope_idx: usize, spec: CaptureSpec) {
+        for frame in &mut self.capture_frames {
+            if scope_idx < frame.scope_boundary {
+                if let Some(existing) = frame.vars.iter_mut().find(|c| c.name == spec.name) {
+                    existing.is_mut |= spec.is_mut;
+                } else {
+                    frame.vars.push(spec.clone());
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_place_capture(
+        &mut self,
+        scope_idx: usize,
+        place: PlacePath,
+        is_mut: bool,
+        span: Span,
+        label: String,
+    ) {
+        for frame in &mut self.capture_frames {
+            if scope_idx < frame.scope_boundary {
+                frame.places.push(PlaceArg {
+                    group: 0,
+                    is_mut,
+                    place: Some(place.clone()),
+                    span,
+                    label: label.clone(),
+                });
+                if is_mut {
+                    if let Some(existing) = frame.vars.iter_mut().find(|c| c.name == place.root) {
+                        existing.is_mut = true;
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_place_access(
+        &mut self,
+        place: &PlacePath,
+        is_mut: bool,
+        span: Span,
+        label: String,
+    ) -> Result<(), String> {
+        let (scope_idx, ty, _, _) = self.lookup_value_var(&place.root, span)?;
+        self.record_var_capture(
+            scope_idx,
+            CaptureSpec {
+                name: place.root.clone(),
+                ty: Some(ty),
+                callback_sig: None,
+                is_mut,
+            },
+        );
+        self.record_place_capture(scope_idx, place.clone(), is_mut, span, label);
+        Ok(())
+    }
+
+    pub(super) fn insert_var(&mut self, name: String, info: BindingInfo) {
+        self.scopes
+            .last_mut()
+            .expect("at least one scope")
+            .insert(name, info);
+    }
+
+    pub(super) fn check_block(
+        &mut self,
+        block: &Block,
+        new_scope: bool,
+    ) -> Result<(Vec<TypedStmt>, bool), String> {
+        if new_scope {
+            self.scopes.push(HashMap::new());
+        }
+
+        let mut typed = Vec::with_capacity(block.statements.len());
+        let mut definitely_returns = false;
+
+        for stmt in &block.statements {
+            let (ts, returns) = self.check_stmt(stmt)?;
+            if returns {
+                definitely_returns = true;
+            }
+            typed.push(ts);
+        }
+
+        if new_scope {
+            self.scopes.pop();
+        }
+
+        Ok((typed, definitely_returns))
+    }
+
+    pub(super) fn check_stmt(&mut self, stmt: &Stmt) -> Result<(TypedStmt, bool), String> {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                let expected = match ty {
+                    Some(t) => Some(self.mono.resolve_type_ref(t, self.type_env)?),
+                    None => None,
+                };
+                let typed_val = self.check_expr(value, expected)?;
+                if typed_val.ty == Type::Void {
+                    return Err(err(*span, "cannot bind a Void expression to a variable"));
+                }
+                if let Some(exp) = expected {
+                    if exp != typed_val.ty {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "type mismatch for '{}': expected {}, found {}",
+                                name,
+                                self.mono.format_type(exp),
+                                self.mono.format_type(typed_val.ty)
+                            ),
+                        ));
+                    }
+                }
+                let var_ty = typed_val.ty;
+                if var_ty == Type::Arena {
+                    return Err(err(
+                        *span,
+                        "scoped `Arena` cannot be bound with `let`; use `with arena = Arena.new() { ... }`",
+                    ));
+                }
+                self.insert_var(
+                    name.clone(),
+                    BindingInfo::Value {
+                        ty: var_ty,
+                        mutable: *mutable,
+                        is_mut_param: false,
+                    },
+                );
+                Ok((
+                    TypedStmt::Let {
+                        name: name.clone(),
+                        ty: var_ty,
+                        value: typed_val,
+                    },
+                    false,
+                ))
+            }
+
+            Stmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                let place = extract_place(target).ok_or_else(|| {
+                    err(
+                        *span,
+                        "invalid assignment target (expected variable or field path)",
+                    )
+                })?;
+                let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, *span)?;
+                if !root_mutable {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "cannot assign to immutable binding '{}' (declare with `mut`)",
+                            place.root
+                        ),
+                    ));
+                }
+                self.record_place_access(
+                    &place,
+                    true,
+                    target.span,
+                    format_place_or_expr(target),
+                )?;
+
+                let typed_target = self.check_expr(target, None)?;
+                let typed_val = self.check_expr(value, Some(typed_target.ty))?;
+                if typed_val.ty != typed_target.ty {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "cannot assign {} to place of type {}",
+                            self.mono.format_type(typed_val.ty),
+                            self.mono.format_type(typed_target.ty)
+                        ),
+                    ));
+                }
+
+                match op {
+                    AssignOp::Assign => {}
+                    AssignOp::AddAssign
+                    | AssignOp::SubAssign
+                    | AssignOp::MulAssign
+                    | AssignOp::DivAssign => {
+                        if !matches!(typed_target.ty, Type::Int | Type::Float) {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "compound arithmetic assignment requires Int or Float, found {}",
+                                    self.mono.format_type(typed_target.ty)
+                                ),
+                            ));
+                        }
+                    }
+                    AssignOp::ModAssign => {
+                        if typed_target.ty != Type::Int {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "%= requires Int, found {}",
+                                    self.mono.format_type(typed_target.ty)
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                Ok((
+                    TypedStmt::Assign {
+                        target: typed_target,
+                        op: *op,
+                        value: typed_val,
+                    },
+                    false,
+                ))
+            }
+
+            Stmt::Return { value, span } => {
+                let target = *self
+                    .return_targets
+                    .last()
+                    .unwrap_or(&ReturnTarget::Fixed(self.sig.return_type));
+                match (target, value) {
+                    (ReturnTarget::Fixed(Type::Void), None)
+                    | (ReturnTarget::Infer(Some(Type::Void)), None) => {
+                        Ok((TypedStmt::Return { value: None }, true))
+                    }
+                    (ReturnTarget::Infer(None), None) => {
+                        if let Some(ReturnTarget::Infer(slot)) = self.return_targets.last_mut() {
+                            *slot = Some(Type::Void);
+                        }
+                        Ok((TypedStmt::Return { value: None }, true))
+                    }
+                    (ReturnTarget::Fixed(Type::Void), Some(_))
+                    | (ReturnTarget::Infer(Some(Type::Void)), Some(_)) => {
+                        Err(err(*span, "cannot return a value from a Void function"))
+                    }
+                    (ReturnTarget::Fixed(expected), None)
+                    | (ReturnTarget::Infer(Some(expected)), None) => Err(err(
+                        *span,
+                        &format!(
+                            "expected return value of type {}",
+                            self.mono.format_type(expected)
+                        ),
+                    )),
+                    (ReturnTarget::Fixed(expected), Some(expr))
+                    | (ReturnTarget::Infer(Some(expected)), Some(expr)) => {
+                        let typed_val = self.check_expr(expr, Some(expected))?;
+                        if typed_val.ty != expected {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "return type mismatch: expected {}, found {}",
+                                    self.mono.format_type(expected),
+                                    self.mono.format_type(typed_val.ty)
+                                ),
+                            ));
+                        }
+                        Ok((
+                            TypedStmt::Return {
+                                value: Some(typed_val),
+                            },
+                            true,
+                        ))
+                    }
+                    (ReturnTarget::Infer(None), Some(expr)) => {
+                        let typed_val = self.check_expr(expr, None)?;
+                        if let Some(ReturnTarget::Infer(slot)) = self.return_targets.last_mut() {
+                            *slot = Some(typed_val.ty);
+                        }
+                        Ok((
+                            TypedStmt::Return {
+                                value: Some(typed_val),
+                            },
+                            true,
+                        ))
+                    }
+                }
+            }
+
+            Stmt::If {
+                cond,
+                then_block,
+                else_block,
+                span,
+            } => {
+                let typed_cond = self.check_expr(cond, Some(Type::Bool))?;
+                if typed_cond.ty != Type::Bool {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "`if` condition must be Bool, found {}",
+                            self.mono.format_type(typed_cond.ty)
+                        ),
+                    ));
+                }
+
+                let (then_body, then_returns) = self.check_block(then_block, true)?;
+                let (else_body, else_returns) = match else_block {
+                    Some(eb) => {
+                        let (body, ret) = self.check_block(eb, true)?;
+                        (Some(body), ret)
+                    }
+                    None => (None, false),
+                };
+
+                Ok((
+                    TypedStmt::If {
+                        cond: typed_cond,
+                        then_body,
+                        else_body,
+                    },
+                    then_returns && else_returns,
+                ))
+            }
+
+            Stmt::While { cond, body, span } => {
+                let typed_cond = self.check_expr(cond, Some(Type::Bool))?;
+                if typed_cond.ty != Type::Bool {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "`while` condition must be Bool, found {}",
+                            self.mono.format_type(typed_cond.ty)
+                        ),
+                    ));
+                }
+
+                self.loop_depth += 1;
+                let (typed_body, _) = self.check_block(body, true)?;
+                self.loop_depth -= 1;
+
+                Ok((
+                    TypedStmt::While {
+                        cond: typed_cond,
+                        body: typed_body,
+                    },
+                    false,
+                ))
+            }
+
+            Stmt::For {
+                mutable,
+                var_name,
+                iter,
+                body,
+                span,
+            } => {
+                let typed_iter = self.check_expr(iter, None)?;
+                let elem_ty = match typed_iter.ty {
+                    Type::List(lid) => self.mono.mono_lists[lid.0].elem_ty,
+                    Type::Pool(pid) => self.mono.mono_pools[pid.0].elem_ty,
+                    _ => {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "`for` loop requires List<T> or Pool<T>, found {}",
+                                self.mono.format_type(typed_iter.ty)
+                            ),
+                        ));
+                    }
+                };
+                if *mutable {
+                    let place = extract_place(iter).ok_or_else(|| {
+                        err(*span, "`for mut` requires a mutable List or Pool place expression")
+                    })?;
+                    let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, *span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "cannot iterate `for mut` over immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        iter.span,
+                        format_place_or_expr(iter),
+                    )?;
+                }
+
+                self.scopes.push(HashMap::new());
+                self.insert_var(
+                    var_name.clone(),
+                    BindingInfo::Value {
+                        ty: elem_ty,
+                        mutable: *mutable,
+                        is_mut_param: *mutable,
+                    },
+                );
+                self.loop_depth += 1;
+                let (typed_body, _) = self.check_block(body, false)?;
+                self.loop_depth -= 1;
+                self.scopes.pop();
+
+                Ok((
+                    TypedStmt::For {
+                        mutable: *mutable,
+                        var_name: var_name.clone(),
+                        elem_ty,
+                        iter: typed_iter,
+                        body: typed_body,
+                    },
+                    false,
+                ))
+            }
+
+            Stmt::Match { expr, arms, span } => self.check_match(expr, arms, *span),
+
+            Stmt::With {
+                init,
+                var_name,
+                body,
+                span,
+            } => {
+                let prev = self.in_with_init;
+                self.in_with_init = true;
+                let typed_init_res = self.check_expr(init, Some(Type::Arena));
+                self.in_with_init = prev;
+                let typed_init = typed_init_res?;
+                if typed_init.ty != Type::Arena {
+                    return Err(err(
+                        *span,
+                        &format!(
+                            "`with` initializer must have type `Arena` (`Arena.new()`), found {}",
+                            self.mono.format_type(typed_init.ty)
+                        ),
+                    ));
+                }
+
+                self.scopes.push(HashMap::new());
+                self.insert_var(
+                    var_name.clone(),
+                    BindingInfo::Value {
+                        ty: Type::Arena,
+                        mutable: false,
+                        is_mut_param: false,
+                    },
+                );
+                let (typed_body, definitely_returns) = self.check_block(body, false)?;
+                self.scopes.pop();
+
+                Ok((
+                    TypedStmt::With {
+                        var_name: var_name.clone(),
+                        init: typed_init,
+                        body: typed_body,
+                    },
+                    definitely_returns,
+                ))
+            }
+
+            Stmt::Unsafe { body, span: _ } => {
+                self.unsafe_depth += 1;
+                let res = self.check_block(body, true);
+                self.unsafe_depth -= 1;
+                let (typed_body, definitely_returns) = res?;
+                Ok((TypedStmt::Unsafe { body: typed_body }, definitely_returns))
+            }
+
+            Stmt::Break { span } => {
+                if self.loop_depth == 0 {
+                    return Err(err(*span, "`break` can only be used inside a loop"));
+                }
+                Ok((TypedStmt::Break, false))
+            }
+
+            Stmt::Continue { span } => {
+                if self.loop_depth == 0 {
+                    return Err(err(*span, "`continue` can only be used inside a loop"));
+                }
+                Ok((TypedStmt::Continue, false))
+            }
+
+            Stmt::Expr { expr, .. } => {
+                let typed_expr = self.check_expr(expr, None)?;
+                Ok((TypedStmt::Expr(typed_expr), false))
+            }
+        }
+    }
+
+    pub(super) fn check_match(
+        &mut self,
+        expr: &Expr,
+        arms: &[ast::MatchArm],
+        span: Span,
+    ) -> Result<(TypedStmt, bool), String> {
+        if arms.is_empty() {
+            return Err(err(span, "`match` must have at least one arm"));
+        }
+
+        let typed_expr = self.check_expr(expr, None)?;
+        let scrutinee_ty = typed_expr.ty;
+        if scrutinee_ty == Type::Void {
+            return Err(err(span, "cannot `match` on Void"));
+        }
+
+        let mut covered_variants = match scrutinee_ty {
+            Type::Enum(eid) => vec![false; self.mono.mono_enums[eid.0].variants.len()],
+            _ => Vec::new(),
+        };
+        let mut seen_true = false;
+        let mut seen_false = false;
+        let mut covered_all = false;
+
+        let mut typed_arms = Vec::with_capacity(arms.len());
+        let mut all_arms_return = true;
+
+        for arm in arms {
+            if covered_all {
+                return Err(err(arm.span, "unreachable match arm after wildcard/catch-all"));
+            }
+
+            self.scopes.push(HashMap::new());
+            let typed_pat = self.check_pattern(&arm.pattern, scrutinee_ty)?;
+
+            // Track coverage for exhaustiveness.
+            match (&typed_pat, scrutinee_ty) {
+                (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
+                    covered_all = true;
+                }
+                (TypedPattern::Bool(true), Type::Bool) => {
+                    if seen_true {
+                        return Err(err(arm.span, "duplicate `true` match arm"));
+                    }
+                    seen_true = true;
+                    if seen_false {
+                        covered_all = true;
+                    }
+                }
+                (TypedPattern::Bool(false), Type::Bool) => {
+                    if seen_false {
+                        return Err(err(arm.span, "duplicate `false` match arm"));
+                    }
+                    seen_false = true;
+                    if seen_true {
+                        covered_all = true;
+                    }
+                }
+                (
+                    TypedPattern::Variant {
+                        variant_idx,
+                        bindings,
+                        ..
+                    },
+                    Type::Enum(_),
+                ) => {
+                    if bindings.iter().all(pattern_is_irrefutable) {
+                        if covered_variants[*variant_idx] {
+                            return Err(err(arm.span, "duplicate match arm for enum variant"));
+                        }
+                        covered_variants[*variant_idx] = true;
+                        if covered_variants.iter().all(|&c| c) {
+                            covered_all = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            let (arm_body, arm_returns) = self.check_block(&arm.body, false)?;
+            self.scopes.pop();
+
+            if !arm_returns {
+                all_arms_return = false;
+            }
+            typed_arms.push(TypedMatchArm {
+                pattern: typed_pat,
+                body: arm_body,
+            });
+        }
+
+        if !covered_all {
+            match scrutinee_ty {
+                Type::Enum(eid) => {
+                    let ed = &self.mono.mono_enums[eid.0];
+                    let missing: Vec<&str> = ed
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !covered_variants[*idx])
+                        .map(|(_, v)| v.name.as_str())
+                        .collect();
+                    return Err(err(
+                        span,
+                        &format!(
+                            "non-exhaustive `match` on '{}': missing variant(s) {}",
+                            ed.display_name,
+                            missing.join(", ")
+                        ),
+                    ));
+                }
+                Type::Bool => {
+                    return Err(err(
+                        span,
+                        "non-exhaustive `match` on Bool: cover both `true` and `false` or add `_`",
+                    ));
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "non-exhaustive `match` on {}: add a `_` wildcard arm",
+                            self.mono.format_type(scrutinee_ty)
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok((
+            TypedStmt::Match {
+                expr: typed_expr,
+                arms: typed_arms,
+            },
+            all_arms_return,
+        ))
+    }
+
+    pub(super) fn check_pattern(&mut self, pat: &Pattern, expected: Type) -> Result<TypedPattern, String> {
+        match &pat.kind {
+            PatternKind::Wildcard => Ok(TypedPattern::Wildcard),
+            PatternKind::Int(n) => {
+                if expected != Type::Int {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "integer pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                Ok(TypedPattern::Int(*n))
+            }
+            PatternKind::Bool(b) => {
+                if expected != Type::Bool {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "boolean pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                Ok(TypedPattern::Bool(*b))
+            }
+            PatternKind::String(s) => {
+                if expected != Type::String {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "string pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                Ok(TypedPattern::String(s.clone()))
+            }
+            PatternKind::Binding { mutable, name } => {
+                // Allow shorthand unit enum variants like `None` or `Active` when matching an enum.
+                if !*mutable {
+                    if let Type::Enum(eid) = expected {
+                        if let Some((v_idx, v)) = self.mono.mono_enums[eid.0]
+                            .variants
+                            .iter()
+                            .enumerate()
+                            .find(|(_, v)| v.name == *name)
+                        {
+                            if !v.fields.is_empty() {
+                                return Err(err(
+                                    pat.span,
+                                    &format!(
+                                        "variant '{}' expects {} field pattern(s)",
+                                        v.name,
+                                        v.fields.len()
+                                    ),
+                                ));
+                            }
+                            return Ok(TypedPattern::Variant {
+                                enum_id: eid,
+                                variant_idx: v_idx,
+                                bindings: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                self.insert_var(
+                    name.clone(),
+                    BindingInfo::Value {
+                        ty: expected,
+                        mutable: *mutable,
+                        is_mut_param: false,
+                    },
+                );
+                Ok(TypedPattern::Binding {
+                    name: name.clone(),
+                    ty: expected,
+                })
+            }
+            PatternKind::Variant {
+                enum_name,
+                type_args,
+                variant,
+                bindings,
+            } => {
+                let Type::Enum(eid) = expected else {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "enum variant pattern cannot match non-enum type {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                };
+
+                if let Some(en) = enum_name {
+                    let expected_raw = self
+                        .mono
+                        .enum_cache
+                        .iter()
+                        .find_map(|((n, _), &id)| (id == eid).then(|| n.as_str()))
+                        .expect("enum in cache");
+                    if en != expected_raw {
+                        return Err(err(
+                            pat.span,
+                            &format!(
+                                "mismatched enum in pattern: expected {}, found '{en}'",
+                                self.mono.mono_enums[eid.0].display_name
+                            ),
+                        ));
+                    }
+                    if !type_args.is_empty() {
+                        let mut resolved = Vec::with_capacity(type_args.len());
+                        for ta in type_args {
+                            resolved.push(self.mono.resolve_type_ref(ta, self.type_env)?);
+                        }
+                        let explicit_eid = self.mono.instantiate_enum(en, &resolved, pat.span)?;
+                        if explicit_eid != eid {
+                            return Err(err(
+                                pat.span,
+                                &format!(
+                                    "mismatched type arguments in pattern: expected {}",
+                                    self.mono.mono_enums[eid.0].display_name
+                                ),
+                            ));
+                        }
+                    }
+                }
+
+                let (v_idx, field_types) = {
+                    let ed = &self.mono.mono_enums[eid.0];
+                    ed.variants
+                        .iter()
+                        .enumerate()
+                        .find(|(_, v)| v.name == *variant)
+                        .map(|(idx, v)| (idx, v.fields.clone()))
+                        .ok_or_else(|| {
+                            err(
+                                pat.span,
+                                &format!("enum '{}' has no variant '{variant}'", ed.display_name),
+                            )
+                        })?
+                };
+
+                if bindings.len() != field_types.len() {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "variant '{variant}' has {} field(s), pattern has {}",
+                            field_types.len(),
+                            bindings.len()
+                        ),
+                    ));
+                }
+
+                let mut typed_bindings = Vec::with_capacity(bindings.len());
+                for (sub_pat, field_ty) in bindings.iter().zip(field_types.iter()) {
+                    typed_bindings.push(self.check_pattern(sub_pat, *field_ty)?);
+                }
+
+                Ok(TypedPattern::Variant {
+                    enum_id: eid,
+                    variant_idx: v_idx,
+                    bindings: typed_bindings,
+                })
+            }
+        }
+    }
+
+
+}
