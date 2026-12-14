@@ -301,6 +301,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         .map_err(|e| Diagnostic::error(format!("Could not create 'build' directory: {e}")))?;
     let c_path = "build/out.c";
     let use_pthread = c_code.contains("<pthread.h>");
+    let use_winsock = c_code.contains("<winsock2.h>");
     fs::write(c_path, &c_code)
         .map_err(|e| Diagnostic::error(format!("Could not write '{c_path}': {e}")))?;
 
@@ -315,6 +316,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         debug,
         should_run,
         use_pthread,
+        use_winsock,
         allocator,
         cc_override.as_deref(),
         &links,
@@ -356,18 +358,23 @@ fn allocator_link_args(allocator: Allocator) -> Vec<String> {
             "/usr/lib/libmimalloc.so",
         ],
     };
+    let no_as_needed = !cfg!(any(target_os = "macos", target_os = "windows"));
+    let push_lib = |flag: &str| -> Vec<String> {
+        if no_as_needed {
+            vec!["-Wl,--no-as-needed".to_string(), flag.to_string()]
+        } else {
+            vec![flag.to_string()]
+        }
+    };
     for path in candidates {
         if std::path::Path::new(path).exists() {
-            return vec!["-Wl,--no-as-needed".to_string(), (*path).to_string()];
+            return push_lib(path);
         }
     }
     match allocator {
-        Allocator::Jemalloc => vec!["-Wl,--no-as-needed".to_string(), "-ljemalloc".to_string()],
-        Allocator::Tcmalloc => vec![
-            "-Wl,--no-as-needed".to_string(),
-            "-ltcmalloc_minimal".to_string(),
-        ],
-        Allocator::Mimalloc => vec!["-Wl,--no-as-needed".to_string(), "-lmimalloc".to_string()],
+        Allocator::Jemalloc => push_lib("-ljemalloc"),
+        Allocator::Tcmalloc => push_lib("-ltcmalloc_minimal"),
+        Allocator::Mimalloc => push_lib("-lmimalloc"),
         Allocator::System => Vec::new(),
     }
 }
@@ -380,6 +387,7 @@ fn compile_c(
     debug: bool,
     prefer_tcc: bool,
     use_pthread: bool,
+    use_winsock: bool,
     allocator: Allocator,
     cc_override: Option<&str>,
     links: &[String],
@@ -399,6 +407,7 @@ fn compile_c(
                 c_source,
                 Path::new(bin_path),
                 use_pthread,
+                use_winsock,
                 allocator == Allocator::Mimalloc,
                 debug,
                 links,
@@ -408,8 +417,11 @@ fn compile_c(
 
         let mut cmd = Command::new(compiler);
         cmd.arg(c_path).args(["-o", bin_path]);
-        if use_pthread {
+        if use_pthread && !cfg!(target_os = "windows") {
             cmd.arg("-lpthread");
+        }
+        if use_winsock && cfg!(target_os = "windows") {
+            cmd.arg("-lws2_32");
         }
         if allocator == Allocator::Mimalloc {
             cmd.arg("-DNOOR_USE_MIMALLOC");

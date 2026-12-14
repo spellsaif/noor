@@ -717,7 +717,7 @@ fn bundled_tcc_compiles_and_runs_noor_program() {
     let dir = std::env::temp_dir().join(format!("noor_bundled_tcc_{}_{id}", std::process::id()));
     fs::create_dir_all(&dir).expect("create temp dir");
     let bin_path = dir.join("conc_tcc_bin");
-    noor::tcc::compile_c_to_exe(&c_code, &bin_path, use_pthread, false, false, &[], &[])
+    noor::tcc::compile_c_to_exe(&c_code, &bin_path, use_pthread, false, false, false, &[], &[])
         .expect("bundled tcc compile");
     let run = Command::new(&bin_path).output().expect("run tcc binary");
     assert!(

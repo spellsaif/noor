@@ -34,8 +34,13 @@ fn main() {
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if target_os != "linux" {
-        return;
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let mut extra_tcc_defs: Vec<&'static str> = Vec::new();
+    match target_os.as_str() {
+        "linux" => {}
+        "macos" => extra_tcc_defs.push("-DTCC_TARGET_MACHO"),
+        "windows" if target_env == "gnu" => extra_tcc_defs.push("-DTCC_TARGET_PE"),
+        _ => return,
     }
 
     let arch_define = match target_arch.as_str() {
@@ -78,17 +83,20 @@ fn main() {
 
     // 1. Build libtcc.a (single translation unit via ONE_SOURCE=1)
     let libtcc_o = out_dir.join("libtcc.o");
-    run_ok(
-        Command::new(&cc)
-            .args(["-c", "-O2", "-fPIC", "-DONE_SOURCE=1"])
-            .arg(format!("-D{arch_define}"))
-            .arg(format!("-I{}", cfg_dir.display()))
-            .arg(format!("-I{}", tcc_dir.display()))
-            .arg(tcc_dir.join("libtcc.c"))
-            .arg("-o")
-            .arg(&libtcc_o),
-        "compile libtcc.c",
-    );
+    let mut libtcc_cmd = Command::new(&cc);
+    libtcc_cmd
+        .args(["-c", "-O2", "-fPIC", "-DONE_SOURCE=1"])
+        .arg(format!("-D{arch_define}"));
+    for d in &extra_tcc_defs {
+        libtcc_cmd.arg(d);
+    }
+    libtcc_cmd
+        .arg(format!("-I{}", cfg_dir.display()))
+        .arg(format!("-I{}", tcc_dir.display()))
+        .arg(tcc_dir.join("libtcc.c"))
+        .arg("-o")
+        .arg(&libtcc_o);
+    run_ok(&mut libtcc_cmd, "compile libtcc.c");
 
     let libtcc_a = out_dir.join("libtcc.a");
     if libtcc_a.exists() {
@@ -106,8 +114,10 @@ fn main() {
         ("atomic.S", "atomic.o"),
         ("builtin.c", "builtin.o"),
         ("alloca.S", "alloca.o"),
-        ("dsohandle.c", "dsohandle.o"),
     ];
+    if target_os == "linux" {
+        sources.push(("dsohandle.c", "dsohandle.o"));
+    }
     if target_arch == "aarch64" {
         sources.push(("lib-arm64.c", "lib-arm64.o"));
     } else {
@@ -142,8 +152,10 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=tcc");
-    println!("cargo:rustc-link-lib=dl");
-    println!("cargo:rustc-link-lib=pthread");
-    println!("cargo:rustc-link-lib=m");
+    if target_os == "linux" {
+        println!("cargo:rustc-link-lib=dl");
+        println!("cargo:rustc-link-lib=pthread");
+        println!("cargo:rustc-link-lib=m");
+    }
     println!("cargo:rustc-cfg=noor_bundled_tcc");
 }

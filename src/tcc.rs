@@ -87,6 +87,7 @@ mod imp {
         c_source: &str,
         out_bin: &Path,
         use_pthread: bool,
+        use_winsock: bool,
         use_mimalloc: bool,
         debug: bool,
         links: &[String],
@@ -145,9 +146,13 @@ mod imp {
                     let opt = cstr("-g")?;
                     tcc_set_options(state, opt.as_ptr());
                 }
-                if use_pthread {
+                if use_pthread && !cfg!(target_os = "windows") {
                     let pth = cstr("pthread")?;
                     tcc_add_library(state, pth.as_ptr());
+                }
+                if use_winsock && cfg!(target_os = "windows") {
+                    let ws = cstr("ws2_32")?;
+                    tcc_add_library(state, ws.as_ptr());
                 }
 
                 for arg in extra_link_args {
@@ -202,6 +207,7 @@ pub fn compile_c_to_exe(
     c_source: &str,
     out_bin: &Path,
     use_pthread: bool,
+    use_winsock: bool,
     use_mimalloc: bool,
     debug: bool,
     links: &[String],
@@ -213,6 +219,7 @@ pub fn compile_c_to_exe(
             c_source,
             out_bin,
             use_pthread,
+            use_winsock,
             use_mimalloc,
             debug,
             links,
@@ -225,6 +232,7 @@ pub fn compile_c_to_exe(
             c_source,
             out_bin,
             use_pthread,
+            use_winsock,
             use_mimalloc,
             debug,
             links,

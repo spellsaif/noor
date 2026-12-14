@@ -39,7 +39,38 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     let mut out = String::new();
 
     if uses_pthread(program) {
+        writeln!(out, "#ifdef _WIN32").unwrap();
+        writeln!(out, "#ifndef WIN32_LEAN_AND_MEAN").unwrap();
+        writeln!(out, "#define WIN32_LEAN_AND_MEAN").unwrap();
+        writeln!(out, "#endif").unwrap();
+        writeln!(out, "#include <windows.h>").unwrap();
+        writeln!(out, "#include <process.h>").unwrap();
+        writeln!(out, "#include <stdlib.h>").unwrap();
+        writeln!(out, "typedef CRITICAL_SECTION pthread_mutex_t;").unwrap();
+        writeln!(out, "typedef struct {{ SRWLOCK lock; int writer; }} pthread_rwlock_t;").unwrap();
+        writeln!(out, "typedef CONDITION_VARIABLE pthread_cond_t;").unwrap();
+        writeln!(out, "typedef HANDLE pthread_t;").unwrap();
+        writeln!(out, "static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a) {{ (void)a; InitializeCriticalSection(m); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_mutex_destroy(pthread_mutex_t *m) {{ DeleteCriticalSection(m); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_mutex_lock(pthread_mutex_t *m) {{ EnterCriticalSection(m); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_mutex_unlock(pthread_mutex_t *m) {{ LeaveCriticalSection(m); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_rwlock_init(pthread_rwlock_t *rw, const void *a) {{ (void)a; InitializeSRWLock(&rw->lock); rw->writer = 0; return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_rwlock_destroy(pthread_rwlock_t *rw) {{ (void)rw; return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_rwlock_rdlock(pthread_rwlock_t *rw) {{ AcquireSRWLockShared(&rw->lock); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_rwlock_wrlock(pthread_rwlock_t *rw) {{ AcquireSRWLockExclusive(&rw->lock); rw->writer = 1; return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_rwlock_unlock(pthread_rwlock_t *rw) {{ if (rw->writer) {{ rw->writer = 0; ReleaseSRWLockExclusive(&rw->lock); }} else {{ ReleaseSRWLockShared(&rw->lock); }} return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_cond_init(pthread_cond_t *c, const void *a) {{ (void)a; InitializeConditionVariable(c); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_cond_destroy(pthread_cond_t *c) {{ (void)c; return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {{ SleepConditionVariableCS(c, m, INFINITE); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_cond_signal(pthread_cond_t *c) {{ WakeConditionVariable(c); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_cond_broadcast(pthread_cond_t *c) {{ WakeAllConditionVariable(c); return 0; }}").unwrap();
+        writeln!(out, "typedef struct {{ void *(*fn)(void *); void *arg; }} __noor_win_th_arg;").unwrap();
+        writeln!(out, "static unsigned __stdcall __noor_win_th_entry(void *p) {{ __noor_win_th_arg a = *(__noor_win_th_arg *)p; free(p); a.fn(a.arg); return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_create(pthread_t *t, const void *a, void *(*fn)(void *), void *arg) {{ (void)a; __noor_win_th_arg *p = (__noor_win_th_arg *)malloc(sizeof(__noor_win_th_arg)); if (!p) return -1; p->fn = fn; p->arg = arg; uintptr_t h = _beginthreadex(0, 0, __noor_win_th_entry, p, 0, 0); if (!h) {{ free(p); return -1; }} *t = (HANDLE)h; return 0; }}").unwrap();
+        writeln!(out, "static inline int pthread_join(pthread_t t, void **ret) {{ (void)ret; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 0; }}").unwrap();
+        writeln!(out, "#else").unwrap();
         writeln!(out, "#include <pthread.h>").unwrap();
+        writeln!(out, "#endif").unwrap();
     }
     let has_file = uses_file(program);
     if has_file {
@@ -110,6 +141,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
             };
             writeln!(out, "extern {ret_c} {}({params_c});", ext.name).unwrap();
         }
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_net_")) {
+        emit_net_runtime(&mut out);
     }
     writeln!(out).unwrap();
 

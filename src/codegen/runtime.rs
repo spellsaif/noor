@@ -470,6 +470,159 @@ pub(super) fn emit_args_runtime_helpers(out: &mut String, program: &IrProgram) {
     writeln!(out).unwrap();
 }
 
+pub(super) fn emit_net_runtime(out: &mut String) {
+    out.push_str(
+        r#"#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+static void __noor_net_wsa_init(void) {
+    static int done = 0;
+    if (!done) {
+        WSADATA wsa;
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) done = 1;
+    }
+}
+int noor_net_tcp_connect(const char *host, int port) {
+    __noor_net_wsa_init();
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return -1;
+    if (connect(fd, (const struct sockaddr *)&sa, (int)sizeof(sa)) != 0) {
+        closesocket(fd);
+        return -1;
+    }
+    return (int)fd;
+}
+int noor_net_tcp_bind(const char *host, int port) {
+    __noor_net_wsa_init();
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return -1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&opt, (int)sizeof(opt));
+    if (bind(fd, (const struct sockaddr *)&sa, (int)sizeof(sa)) != 0) {
+        closesocket(fd);
+        return -1;
+    }
+    if (listen(fd, 128) != 0) {
+        closesocket(fd);
+        return -1;
+    }
+    return (int)fd;
+}
+int noor_net_tcp_local_port(int fd) {
+    struct sockaddr_in sa;
+    int len = (int)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname((SOCKET)fd, (struct sockaddr *)&sa, &len) != 0) return -1;
+    return (int)ntohs(sa.sin_port);
+}
+int noor_net_tcp_accept(int fd) {
+    SOCKET c = accept((SOCKET)fd, 0, 0);
+    return (c == INVALID_SOCKET) ? -1 : (int)c;
+}
+long long noor_net_tcp_recv(int fd, void *buf, noor_usize len) {
+    return (long long)recv((SOCKET)fd, (char *)buf, (int)len, 0);
+}
+long long noor_net_tcp_send(int fd, void *buf, noor_usize len) {
+    return (long long)send((SOCKET)fd, (const char *)buf, (int)len, 0);
+}
+int noor_net_tcp_close(int fd) {
+    return closesocket((SOCKET)fd);
+}
+#else
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <unistd.h>
+int noor_net_tcp_connect(const char *host, int port) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, (socklen_t)sizeof(nosig));
+#endif
+    if (connect(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+int noor_net_tcp_bind(const char *host, int port) {
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons((unsigned short)port);
+    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1) return -1;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, (socklen_t)sizeof(opt));
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, (socklen_t)sizeof(nosig));
+#endif
+    if (bind(fd, (const struct sockaddr *)&sa, (socklen_t)sizeof(sa)) < 0) {
+        close(fd);
+        return -1;
+    }
+    if (listen(fd, 128) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+int noor_net_tcp_local_port(int fd) {
+    struct sockaddr_in sa;
+    socklen_t len = (socklen_t)sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
+    if (getsockname(fd, (struct sockaddr *)&sa, &len) < 0) return -1;
+    return (int)ntohs(sa.sin_port);
+}
+int noor_net_tcp_accept(int fd) {
+    int c = accept(fd, 0, 0);
+#ifdef SO_NOSIGPIPE
+    if (c >= 0) {
+        int nosig = 1;
+        setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, (socklen_t)sizeof(nosig));
+    }
+#endif
+    return c;
+}
+long long noor_net_tcp_recv(int fd, void *buf, noor_usize len) {
+    return (long long)recv(fd, buf, len, 0);
+}
+long long noor_net_tcp_send(int fd, void *buf, noor_usize len) {
+#ifdef MSG_NOSIGNAL
+    return (long long)send(fd, buf, len, MSG_NOSIGNAL);
+#else
+    return (long long)send(fd, buf, len, 0);
+#endif
+}
+int noor_net_tcp_close(int fd) {
+    return close(fd);
+}
+#endif
+"#,
+    );
+}
+
 pub(super) fn uses_pthread(program: &IrProgram) -> bool {
     !program.mutexes.is_empty()
         || !program.rwlocks.is_empty()
