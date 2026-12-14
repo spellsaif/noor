@@ -584,3 +584,55 @@ fn asan_std_http_server_and_net_client_loopback() {
     assert!(stdout.contains("Content-Length: 9\r\n"), "stdout:\n{stdout}");
     assert!(stdout.contains("\r\n\r\nnoor-body"), "stdout:\n{stdout}");
 }
+
+#[test]
+fn diagnostics_debug_line_ir_verify_and_deterministic_builds() {
+    // 1. IR move error carries `line X, col Y:` and Diagnostic renders source caret + JSON.
+    let bad_src = "fun take(move s: String) {}\nfun main() {\n    let s = \"hello\";\n    take(move s);\n    println(s);\n}\n";
+    let err = noor::compile_to_c(bad_src).expect_err("use after move must fail");
+    assert!(err.starts_with("line 5, col 5:"), "unexpected err: {err}");
+    let diag = noor::diag::Diagnostic::from_compiler_message(&err, Some("demo.noor"));
+    let rendered = diag.render(Some(bad_src));
+    assert!(rendered.contains("error[demo.noor:5:5]:"), "rendered:\n{rendered}");
+    assert!(rendered.contains("5 |     println(s);"), "rendered:\n{rendered}");
+    assert!(rendered.contains("^"), "rendered:\n{rendered}");
+    let json = diag.render_json();
+    assert!(json.contains("\"severity\":\"error\""), "json: {json}");
+    assert!(json.contains("\"line\":5"), "json: {json}");
+    assert!(json.contains("\"col\":5"), "json: {json}");
+
+    // 2. `#line` directives emit cleanly when `debug_info: true` and compile with `clang -g`.
+    let ok_src = "fun main() {\n    let x = 40 + 2;\n    println(x);\n}\n";
+    let tokens = noor::lexer::tokenize(ok_src).unwrap();
+    let program = noor::parser::parse(tokens).unwrap();
+    let typed = noor::typecheck::check(&program).unwrap();
+    let mut ir = noor::ir::lower_and_check(&typed).unwrap();
+    ir.source_file = Some("hello_dbg.noor".to_string());
+    let dbg_c = noor::codegen::emit_program_with_options(
+        &ir,
+        noor::codegen::CodegenOptions {
+            emit_restrict: true,
+            debug_info: true,
+        },
+    );
+    assert!(dbg_c.contains("#line 2 \"hello_dbg.noor\""), "dbg_c:\n{dbg_c}");
+    assert!(dbg_c.contains("#line 3 \"hello_dbg.noor\""), "dbg_c:\n{dbg_c}");
+
+    // 3. IR verifier rejects corrupt IR (undeclared drop flag / invalid callback id).
+    let mut bad_ir = ir.clone();
+    bad_ir.functions[0].body.push(noor::ir::IrStmt::SetDropFlag {
+        flag_name: "__nonexistent_flag".to_string(),
+        active: false,
+    });
+    assert!(
+        noor::ir::verify::verify(&bad_ir)
+            .expect_err("verifier must reject undeclared flag")
+            .contains("undeclared drop flag")
+    );
+
+    // 4. Deterministic builds: compiling `examples/http_server.noor` twice produces identical C.
+    let http_ex = std::path::Path::new("examples/http_server.noor");
+    let c1 = noor::compile_file_to_c(http_ex).expect("first build");
+    let c2 = noor::compile_file_to_c(http_ex).expect("second build");
+    assert_eq!(c1, c2, "C codegen output must be deterministic");
+}
