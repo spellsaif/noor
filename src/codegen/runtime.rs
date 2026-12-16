@@ -723,7 +723,11 @@ long long noor_time_now_ms(void) {
     return (long long)((t - 116444736000000000ULL) / 10000ULL);
 }
 long long noor_time_monotonic_ms(void) {
-    return (long long)GetTickCount64();
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (long long)((now.QuadPart / freq.QuadPart) * 1000LL
+        + ((now.QuadPart % freq.QuadPart) * 1000LL) / freq.QuadPart);
 }
 void noor_time_sleep_ms(long long ms) {
     if (ms > 0) Sleep((DWORD)ms);
