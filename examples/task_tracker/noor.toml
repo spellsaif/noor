@@ -1,0 +1,9 @@
+[package]
+name = "task_tracker"
+version = "0.1.0"
+entry = "src/main.noor"
+
+[build]
+release = false
+
+[dependencies]

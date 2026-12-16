@@ -18,10 +18,10 @@ All binaries were verified to produce identical checksums before timing. Each nu
 
 | Workload | Noor (`-O3`) | C++ (`clang++ -O3`) | Rust (`-O`) | Go (`1.26`) | Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
-| [`01_pool_graph`](./noor/01_pool_graph.noor) | **1195.22 ms** (1.00x) | 1220.98 ms (1.02x) | 1361.13 ms (1.14x) | 1394.06 ms (1.17x) | 400k `Node` inserts, 80k swap-removes, 40k reuses, 300 packed linear mutation passes |
-| [`02_flat_map`](./noor/02_flat_map.noor) | **144.66 ms** (1.00x) | 187.76 ms (1.30x) | 210.63 ms (1.46x) | 240.61 ms (1.66x) | 200k inserts + 2M upserts + 200k lookups |
-| [`03_arena_span`](./noor/03_arena_span.noor) | **31.77 ms** (1.00x) | 59.72 ms (1.88x) | 31.89 ms (1.00x) | 172.56 ms (5.43x) | 4,000 request scratch arenas × 200 string spans & token records |
-| [`04_channel_pipeline`](./noor/04_channel_pipeline.noor) | **174.21 ms** (1.00x) | 266.93 ms (1.53x) | 107.70 ms (0.62x) | 74.53 ms (0.43x) | 2 OS producer threads → bounded(64) channel → consumer (400k ints) |
+| [`01_pool_graph`](./noor/01_pool_graph.noor) | 1191.64 ms (1.00x) | 1215.61 ms (1.02x) | **1179.00 ms** (0.99x) | 1241.92 ms (1.04x) | 400k `Node` inserts, 80k swap-removes, 40k reuses, 300 packed linear mutation passes |
+| [`02_flat_map`](./noor/02_flat_map.noor) | **109.70 ms** (1.00x) | 142.13 ms (1.30x) | 161.11 ms (1.47x) | 193.09 ms (1.76x) | 200k inserts + 2M upserts + 200k lookups |
+| [`03_arena_span`](./noor/03_arena_span.noor) | 31.98 ms (1.00x) | 37.28 ms (1.17x) | **24.28 ms** (0.76x) | 153.16 ms (4.79x) | 4,000 request scratch arenas × 200 string spans & token records |
+| [`04_channel_pipeline`](./noor/04_channel_pipeline.noor) | 158.16 ms (1.00x) | 270.94 ms (1.71x) | 108.63 ms (0.69x) | **72.68 ms** (0.46x) | 2 OS producer threads → bounded(64) channel → consumer (400k ints) |
 
 ### Key Takeaways
 
@@ -35,9 +35,9 @@ All binaries were verified to produce identical checksums before timing. Each nu
 
 | Workload | `system` (glibc) | `jemalloc` | `tcmalloc` | `mimalloc` | Best |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `01_pool_graph` (large contiguous arrays) | 1259.24 ms | **1230.35 ms** | 1233.29 ms | 1241.98 ms | `jemalloc` / `system` (within ~2% noise) |
-| `03_arena_span` (bulk bump teardown) | **34.35 ms** | 35.90 ms | 39.81 ms | 39.79 ms | `system` |
-| [`05_alloc_churn`](./noor/05_alloc_churn.noor) (300k cross-thread heap `String`s) | 207.06 ms | **108.13 ms** | 133.70 ms | 227.90 ms | **`jemalloc` (1.91x faster than `system`, 2.11x faster than `mimalloc`)** |
+| `01_pool_graph` (large contiguous arrays) | **1180.53 ms** | 1211.35 ms | 1207.44 ms | 1194.46 ms | `system` / `mimalloc` (within ~2% noise) |
+| `03_arena_span` (bulk bump teardown) | **29.40 ms** | 33.80 ms | 35.06 ms | 36.59 ms | `system` |
+| [`05_alloc_churn`](./noor/05_alloc_churn.noor) (300k cross-thread heap `String`s) | 201.03 ms | **109.48 ms** | 139.81 ms | 249.74 ms | **`jemalloc` (1.84x faster than `system`, 2.28x faster than `mimalloc`)** |
 
 ### Allocator Recommendation
 

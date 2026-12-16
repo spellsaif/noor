@@ -1,0 +1,31 @@
+import "std/path";
+import "std/json";
+
+test "path helpers and sized numerics" {
+    let p = path.join("examples/task_tracker", "src/main.noor");
+    assert_eq(path.file_name(p), "main.noor");
+    assert_eq(path.extension(p), "noor");
+    assert_eq(path.stem(p), "main");
+
+    let a: UInt8 = 10;
+    let b: Int16 = -5;
+    assert_eq((a as Int) + (b as Int), 5);
+}
+
+test "json parse roundtrip" {
+    match json.parse("{\"count\": 7, \"ok\": true}") {
+        case Ok(doc) {
+            mut count = 0;
+            doc.with_field("count", fun(v) {
+                match v.as_int() {
+                    case Some(n) { count = n; }
+                    case None {}
+                }
+            });
+            assert_eq(count, 7);
+        }
+        case Err(_) {
+            assert(false);
+        }
+    }
+}

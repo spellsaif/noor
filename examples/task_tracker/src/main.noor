@@ -1,0 +1,102 @@
+import "std/fs";
+import "std/path";
+import "std/time";
+import "std/time" { Instant };
+import "std/json";
+import "std/json" { JsonValue };
+
+struct JobItem {
+    id: UInt32,
+    priority: UInt8,
+    title: String,
+    done: Bool,
+}
+
+task fun compute_batch(batch_id: UInt8, move tx: Sender<Int32>) {
+    wait Task.yield_now();
+    tx.send((batch_id as Int32) * 100);
+}
+
+task fun run_jobs(move tx: Sender<Int32>) Int {
+    let tx2 = tx.clone();
+    Task.spawn(compute_batch(1, move tx));
+    Task.spawn(compute_batch(2, move tx2));
+    let w = wait Task.select(Task.yield_now(), Task.sleep_ms(50));
+    wait Task.sleep_ms(5);
+    return w;
+}
+
+fun summarize_json(in raw: String) Result<Int, String> {
+    let doc = json.parse(raw)?;
+    mut score = 0;
+    doc.with_field("count", fun(v) {
+        match v.as_int() {
+            case Some(n) { score = n; }
+            case None {}
+        }
+    });
+    return Ok(score);
+}
+
+fun main() {
+    let timer = Instant.now();
+    mut pool: Pool<JobItem> = Pool.new();
+    let h1 = pool.insert(JobItem {
+        id: 1,
+        priority: 3,
+        title: "audit-compiler",
+        done: false,
+    });
+    let h2 = pool.insert(JobItem {
+        id: 2,
+        priority: 5,
+        title: "run-benchmarks",
+        done: true,
+    });
+
+    mut total_prio: Int = 0;
+    for item in pool {
+        total_prio += item.priority as Int;
+    }
+
+    let ch: Channel<Int32> = Channel.new();
+    let tx = ch.sender();
+    let rx = ch.receiver();
+    let sel = Task.run(run_jobs(move tx));
+    mut async_sum: Int32 = 0;
+    for _ in 0..2 {
+        match rx.recv() {
+            case Some(v) { async_sum += v; }
+            case None {}
+        }
+    }
+
+    let tmp_dir = "task_tracker_tmp";
+    if !fs.is_dir(tmp_dir) {
+        let _ = fs.create_dir(tmp_dir);
+    }
+    let state_path = path.join(tmp_dir, "state.json");
+    let _ = write_file(state_path, "{\"ok\": true, \"count\": 42}");
+
+    mut parsed_count = 0;
+    match read_file(state_path) {
+        case Ok(raw) {
+            match summarize_json(raw) {
+                case Ok(c) { parsed_count = c; }
+                case Err(e) { println("json-err:" + e); }
+            }
+        }
+        case Err(e) { println("read-err:" + e); }
+    }
+
+    let _ = fs.remove_file(state_path);
+    let _ = fs.remove_dir(tmp_dir);
+
+    println(pool.contains(h1));
+    println(pool.contains(h2));
+    println(total_prio);
+    println(sel);
+    println(async_sum);
+    println(parsed_count);
+    println(timer.elapsed_ms() >= 0);
+}
