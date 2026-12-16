@@ -72,9 +72,21 @@ fun main() {
 ### 1. Functions, Mutability, and Field-Disjoint Borrowing
 
 - Bindings are immutable (`let x = ...;`) or mutable (`mut x = ...;`). Statements end with `;`.
-- **Numeric types:** `Int` (`Int64`) and `Float` (`Float64`) are the defaults; sized types (`Int32`, `Int16`, `Int8`, `UInt64`, `UInt32`, `UInt16`, `UInt8`, `Float32`) support contextual literals (`let port: UInt16 = 8080;`) and explicit `as` casts (`(b as Int) + 1`).
 - Parameters default to `in` (read-only borrow). Use `mut` for exclusive mutable borrows (emitted as `restrict`) and `move` for ownership transfer.
 - Struct fields separate with `,`. Passing disjoint fields of the same struct (`mut user.profile.age, mut user.settings.level`) compiles; overlapping paths are rejected.
+
+#### Numeric Types (Signed, Unsigned, Float) & `as` Casts
+
+`Int` (`Int64`) and `Float` (`Float64`) are the defaults for everyday code (`len()`, indexing, `0..n`), while sized types give compact layouts in `struct`s, `List<T>`, `Map<K, V>`, and `Arena`s. All numeric types are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
+
+| Category | Types | Default / Alias | Range / Notes |
+| :--- | :--- | :--- | :--- |
+| **Signed Int** | `Int8`, `Int16`, `Int32`, `Int64` | `Int` (`Int64`) | `[-128..127]`, `[-32768..32767]`, `[-2^31..2^31-1]`, `[-2^63..2^63-1]` |
+| **Unsigned Int** | `UInt8`, `UInt16`, `UInt32`, `UInt64` | — | `[0..255]`, `[0..65535]`, `[0..2^32-1]`, `[0..2^64-1]` (unary `-` rejected) |
+| **Float** | `Float32`, `Float64` | `Float` (`Float64`) | IEEE-754 32-bit (`float`) & 64-bit (`double`) |
+
+- **Contextual literals:** `let port: UInt16 = 8080;` and `let delta: Int8 = -5;` typecheck directly (range-checked at compile time).
+- **Explicit `as` casts:** Implicit cross-width or signed/unsigned mixing is rejected; convert explicitly with `as` (`(b as Int) + 1`, `ratio as Float32`). `as` is numeric-only (`"Saif" as Int` is rejected at compile time).
 
 ```noor
 struct Profile {
