@@ -79,3 +79,40 @@ Zero-dependency JSON parser and serializer using `Span` slicing.
 ### Functions
 - `json.parse(in input: String) Result<JsonValue, String>`
 - `json.stringify(in val: JsonValue) String`
+
+---
+
+## `import "std/path";`
+
+Cross-platform path utilities supporting `/` and `\` separators.
+
+- `path.is_absolute(in p: String) Bool`
+- `path.join(in a: String, in b: String) String`
+- `path.parent(in p: String) String`
+- `path.file_name(in p: String) String`
+- `path.extension(in p: String) String`
+- `path.stem(in p: String) String`
+
+---
+
+## `import "std/time";`
+
+Cross-platform wall-clock and monotonic timing.
+
+- `time.now_ms() Int` — Unix epoch milliseconds.
+- `time.monotonic_ms() Int` — Monotonic clock milliseconds.
+- `time.sleep_ms(ms: Int)` — Sleeps the current OS thread for `ms` milliseconds.
+- `Instant.now() Instant` / `inst.elapsed_ms(in self) Int` — Monotonic stopwatch.
+
+---
+
+## `import "std/fs";`
+
+Cross-platform filesystem queries and directory/file management.
+
+- `fs.exists(in path: String) Bool`
+- `fs.is_file(in path: String) Bool`
+- `fs.is_dir(in path: String) Bool`
+- `fs.create_dir(in path: String) Result<Bool, String>`
+- `fs.remove_file(in path: String) Result<Bool, String>`
+- `fs.remove_dir(in path: String) Result<Bool, String>`
