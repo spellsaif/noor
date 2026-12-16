@@ -21,6 +21,9 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("net", include_str!("../std/net.noor")),
     ("http", include_str!("../std/http.noor")),
     ("json", include_str!("../std/json.noor")),
+    ("path", include_str!("../std/path.noor")),
+    ("time", include_str!("../std/time.noor")),
+    ("fs", include_str!("../std/fs.noor")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

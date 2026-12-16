@@ -147,6 +147,12 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     if program.externs.iter().any(|e| e.name.starts_with("noor_net_")) {
         emit_net_runtime(&mut out);
     }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_time_")) {
+        emit_time_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_fs_")) {
+        emit_fs_runtime(&mut out);
+    }
     writeln!(out).unwrap();
 
     if uses_string(program) || has_file || has_ptr_ops || has_args || has_with_cstr {

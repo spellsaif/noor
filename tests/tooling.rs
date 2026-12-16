@@ -184,3 +184,103 @@ test "c_helper multiplies via declarative c_deps" {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn git_dependency_and_lockfile_tamper_rejection() {
+    let root = temp_dir("git_dep_lock");
+    let pkg_cache = root.join("pkg_cache");
+    let remote_repo = root.join("remote_lib");
+    let app_dir = root.join("app");
+    fs::create_dir_all(remote_repo.join("src")).expect("create remote_lib/src");
+    fs::create_dir_all(app_dir.join("src")).expect("create app/src");
+
+    fs::write(
+        remote_repo.join("noor.toml"),
+        "[package]\nname = \"remote_lib\"\nversion = \"0.1.0\"\nentry = \"src/lib.noor\"\n",
+    )
+    .expect("write remote noor.toml");
+    fs::write(
+        remote_repo.join("src/lib.noor"),
+        "fun magic() Int {\n    return 99;\n}\n",
+    )
+    .expect("write remote lib.noor");
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&remote_repo)
+            .output()
+            .expect("invoke git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@noor.local"]);
+    run_git(&["config", "user.name", "Noor Test"]);
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+    run_git(&["tag", "v0.1.0"]);
+
+    let repo_url = format!("file://{}", remote_repo.display());
+    fs::write(
+        app_dir.join("noor.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\nentry = \"src/main.noor\"\n\n[dependencies]\nremote_lib = {{ git = \"{repo_url}\", tag = \"v0.1.0\" }}\n"
+        ),
+    )
+    .expect("write app noor.toml");
+    fs::write(
+        app_dir.join("src/main.noor"),
+        "import \"remote_lib\";\n\nfun main() {\n    println(remote_lib.magic());\n}\n",
+    )
+    .expect("write app main.noor");
+
+    let run1 = Command::new(noor_bin())
+        .arg("run")
+        .env("NOOR_PKG_DIR", &pkg_cache)
+        .current_dir(&app_dir)
+        .output()
+        .expect("run noor with git dep");
+    assert!(
+        run1.status.success(),
+        "noor run failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "99");
+
+    let lock_text = fs::read_to_string(app_dir.join("noor.lock")).expect("read noor.lock");
+    assert!(lock_text.contains("sha256 = "));
+    assert!(lock_text.contains("rev = "));
+
+    // Tamper with the cached package and verify `noor run` rejects the tampered hash.
+    let cached_dir = fs::read_dir(&pkg_cache)
+        .expect("read pkg_cache")
+        .next()
+        .expect("cached entry")
+        .expect("dir entry")
+        .path();
+    fs::write(
+        cached_dir.join("src/lib.noor"),
+        "fun magic() Int {\n    return 666;\n}\n",
+    )
+    .expect("tamper cached lib.noor");
+
+    let run2 = Command::new(noor_bin())
+        .arg("run")
+        .env("NOOR_PKG_DIR", &pkg_cache)
+        .current_dir(&app_dir)
+        .output()
+        .expect("run tampered noor");
+    assert!(!run2.status.success(), "tampered git dep should fail");
+    let stderr2 = String::from_utf8_lossy(&run2.stderr);
+    assert!(
+        stderr2.contains("integrity check failed"),
+        "expected integrity check error, got: {stderr2}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

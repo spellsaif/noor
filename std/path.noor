@@ -1,0 +1,113 @@
+fun is_sep(b: Int) Bool {
+    return b == 47 || b == 92;
+}
+
+fun is_absolute(in p: String) Bool {
+    let n = p.len();
+    if n == 0 {
+        return false;
+    }
+    if is_sep(p.byte_at(0)) {
+        return true;
+    }
+    if n >= 3 && p.byte_at(1) == 58 && is_sep(p.byte_at(2)) {
+        return true;
+    }
+    return false;
+}
+
+fun join(in a: String, in b: String) String {
+    if a.len() == 0 {
+        return b.clone();
+    }
+    if b.len() == 0 {
+        return a.clone();
+    }
+    if is_absolute(b) {
+        return b.clone();
+    }
+    let last = a.byte_at(a.len() - 1);
+    if is_sep(last) {
+        return a + b;
+    }
+    return a + "/" + b;
+}
+
+fun trim_trailing_seps(in p: String) Int {
+    mut end = p.len();
+    while end > 1 && is_sep(p.byte_at(end - 1)) {
+        end -= 1;
+    }
+    return end;
+}
+
+fun parent(in p: String) String {
+    let end = trim_trailing_seps(p);
+    if end == 0 {
+        return "";
+    }
+    if end == 1 && is_sep(p.byte_at(0)) {
+        return "/";
+    }
+    mut i = end - 1;
+    while i >= 0 {
+        if is_sep(p.byte_at(i)) {
+            if i == 0 {
+                return "/";
+            }
+            return p.slice(Span.new(0, i));
+        }
+        i -= 1;
+    }
+    return "";
+}
+
+fun file_name(in p: String) String {
+    let end = trim_trailing_seps(p);
+    if end == 0 {
+        return "";
+    }
+    if end == 1 && is_sep(p.byte_at(0)) {
+        return "";
+    }
+    mut i = end - 1;
+    while i >= 0 {
+        if is_sep(p.byte_at(i)) {
+            return p.slice(Span.new(i + 1, end - (i + 1)));
+        }
+        i -= 1;
+    }
+    return p.slice(Span.new(0, end));
+}
+
+fun extension(in p: String) String {
+    let name = file_name(p);
+    let n = name.len();
+    if n == 0 {
+        return "";
+    }
+    mut i = n - 1;
+    while i > 0 {
+        if name.byte_at(i) == 46 {
+            return name.slice(Span.new(i + 1, n - (i + 1)));
+        }
+        i -= 1;
+    }
+    return "";
+}
+
+fun stem(in p: String) String {
+    let name = file_name(p);
+    let n = name.len();
+    if n == 0 {
+        return "";
+    }
+    mut i = n - 1;
+    while i > 0 {
+        if name.byte_at(i) == 46 {
+            return name.slice(Span.new(0, i));
+        }
+        i -= 1;
+    }
+    return name;
+}

@@ -206,9 +206,9 @@ task fun run_async(move tx: Sender<String>) Int {
 
 ---
 
-## Standard Library (`std/net`, `std/http`, `std/json`)
+## Standard Library (`std/net`, `std/http`, `std/json`, `std/path`, `std/time`, `std/fs`)
 
-Noor bundles [`std/net`](./std/net.noor) (blocking `TcpListener`/`TcpStream` and non-blocking `AsyncTcpListener`/`AsyncTcpStream` with `async_accept`, `async_read`, `async_write`), [`std/http`](./std/http.noor) (HTTP/1.1 server with `Request.has_header`, `Response.html/json/text/no_content/redirect`, `http.listen`), and [`std/json`](./std/json.noor) (`json.parse`, `json.stringify`) into the compiler binary. See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
+Noor bundles [`std/net`](./std/net.noor) (blocking `TcpListener`/`TcpStream` and non-blocking `AsyncTcpListener`/`AsyncTcpStream` with `async_accept`, `async_read`, `async_write`), [`std/http`](./std/http.noor) (HTTP/1.1 server with `Request.has_header`, `Response.html/json/text/no_content/redirect`, `http.listen`), [`std/json`](./std/json.noor) (`json.parse`, `json.stringify`), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor) (`now_ms`, `monotonic_ms`, `sleep_ms`, `Instant`), and [`std/fs`](./std/fs.noor) (`exists`, `is_file`, `is_dir`, `create_dir`, `remove_file`, `remove_dir`) into the compiler binary. See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
 
 ---
 
@@ -250,7 +250,7 @@ noor/
 │   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
 │   ├── codegen/               # C codegen, async state machines, Win32/POSIX shims & restrict
 │   └── main.rs                # CLI (`init`, `run`, `build`, `test`, `--tokens`, `--ast`)
-├── std/                       # Bundled standard library (`net.noor`, `http.noor`, `json.noor`)
+├── std/                       # Bundled stdlib (`net`, `http`, `json`, `path`, `time`, `fs`)
 ├── docs/                      # `spec.md`, `ownership.md`, `stdlib.md`
 ├── third_party/tinycc/        # Vendored TinyCC (LGPL-2.1) for Linux dev runs
 ├── tests/                     # Compiler unit, ASan/UBSan, TSan & CLI tooling tests

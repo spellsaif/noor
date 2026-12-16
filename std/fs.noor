@@ -1,0 +1,75 @@
+extern fun noor_fs_exists(path: CStr) CInt;
+extern fun noor_fs_is_file(path: CStr) CInt;
+extern fun noor_fs_is_dir(path: CStr) CInt;
+extern fun noor_fs_mkdir(path: CStr) CInt;
+extern fun noor_fs_remove_file(path: CStr) CInt;
+extern fun noor_fs_remove_dir(path: CStr) CInt;
+
+fun exists(in path: String) Bool {
+    mut ok = 0;
+    path.with_cstr(fun(p) {
+        unsafe {
+            ok = noor_fs_exists(p);
+        }
+    });
+    return ok != 0;
+}
+
+fun is_file(in path: String) Bool {
+    mut ok = 0;
+    path.with_cstr(fun(p) {
+        unsafe {
+            ok = noor_fs_is_file(p);
+        }
+    });
+    return ok != 0;
+}
+
+fun is_dir(in path: String) Bool {
+    mut ok = 0;
+    path.with_cstr(fun(p) {
+        unsafe {
+            ok = noor_fs_is_dir(p);
+        }
+    });
+    return ok != 0;
+}
+
+fun create_dir(in path: String) Result<Bool, String> {
+    mut rc = -1;
+    path.with_cstr(fun(p) {
+        unsafe {
+            rc = noor_fs_mkdir(p);
+        }
+    });
+    if rc != 0 {
+        return Err("mkdir failed for '" + path.clone() + "'");
+    }
+    return Ok(true);
+}
+
+fun remove_file(in path: String) Result<Bool, String> {
+    mut rc = -1;
+    path.with_cstr(fun(p) {
+        unsafe {
+            rc = noor_fs_remove_file(p);
+        }
+    });
+    if rc != 0 {
+        return Err("remove_file failed for '" + path.clone() + "'");
+    }
+    return Ok(true);
+}
+
+fun remove_dir(in path: String) Result<Bool, String> {
+    mut rc = -1;
+    path.with_cstr(fun(p) {
+        unsafe {
+            rc = noor_fs_remove_dir(p);
+        }
+    });
+    if rc != 0 {
+        return Err("remove_dir failed for '" + path.clone() + "'");
+    }
+    return Ok(true);
+}

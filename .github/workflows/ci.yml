@@ -63,3 +63,35 @@ jobs:
           cargo run -- run --cc gcc examples/concurrency.noor
           cargo run -- run --cc gcc examples/async_net.noor
           cargo run -- build --release --cc gcc examples/pool_graph.noor
+      - name: Smoke-test noor init, noor test, and std/path, std/time, std/fs on Windows
+        shell: bash
+        run: |
+          cargo run -- init /tmp/noor_win_smoke
+          cat <<'EOF' > /tmp/noor_win_smoke/tests/basic.noor
+          import "std/path";
+          import "std/time";
+          import "std/time" { Instant };
+          import "std/fs";
+
+          test "windows std path, time, and fs" {
+              assert(path.is_absolute("C:\\foo\\bar"));
+              assert_eq(path.file_name("C:\\foo\\bar.noor"), "bar.noor");
+              assert_eq(path.extension("bar.noor"), "noor");
+
+              let inst = Instant.now();
+              time.sleep_ms(10);
+              assert(inst.elapsed_ms() >= 5);
+              assert(time.now_ms() > 1000000000000);
+
+              let d = "noor_ci_fs_dir";
+              let _ = fs.create_dir(d);
+              assert(fs.is_dir(d));
+              let f = path.join(d, "hi.txt");
+              let _ = write_file(f, "win-ok");
+              assert(fs.is_file(f));
+              let _ = fs.remove_file(f);
+              let _ = fs.remove_dir(d);
+              assert(!fs.exists(d));
+          }
+          EOF
+          (cd /tmp/noor_win_smoke && "$OLDPWD/target/debug/noor.exe" test --cc gcc)
