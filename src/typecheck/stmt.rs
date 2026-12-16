@@ -918,11 +918,32 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             PatternKind::Wildcard => Ok(TypedPattern::Wildcard),
             PatternKind::Int(n) => {
-                if expected != Type::Int {
+                if !expected.is_int() {
                     return Err(err(
                         pat.span,
                         &format!(
                             "integer pattern cannot match {}",
+                            self.mono.format_type(expected)
+                        ),
+                    ));
+                }
+                let fits = match expected {
+                    Type::Int => true,
+                    Type::Int32 => *n >= i32::MIN as i64 && *n <= i32::MAX as i64,
+                    Type::Int16 => *n >= i16::MIN as i64 && *n <= i16::MAX as i64,
+                    Type::Int8 => *n >= i8::MIN as i64 && *n <= i8::MAX as i64,
+                    Type::UInt64 => *n >= 0,
+                    Type::UInt32 => *n >= 0 && *n <= u32::MAX as i64,
+                    Type::UInt16 => *n >= 0 && *n <= u16::MAX as i64,
+                    Type::UInt8 => *n >= 0 && *n <= u8::MAX as i64,
+                    _ => false,
+                };
+                if !fits {
+                    return Err(err(
+                        pat.span,
+                        &format!(
+                            "integer pattern {} is out of range for {}",
+                            n,
                             self.mono.format_type(expected)
                         ),
                     ));

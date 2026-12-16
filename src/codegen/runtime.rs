@@ -542,6 +542,12 @@ long long noor_net_tcp_send(int fd, void *buf, noor_usize len) {
 int noor_net_tcp_close(int fd) {
     return closesocket((SOCKET)fd);
 }
+void noor_net_tcp_set_nonblocking(int fd) {
+    if (fd >= 0) {
+        u_long mode = 1;
+        ioctlsocket((SOCKET)fd, FIONBIO, &mode);
+    }
+}
 int noor_net_tcp_bind_nb(const char *host, int port) {
     int fd = noor_net_tcp_bind(host, port);
     if (fd >= 0) {
@@ -647,6 +653,12 @@ long long noor_net_tcp_send(int fd, void *buf, noor_usize len) {
 }
 int noor_net_tcp_close(int fd) {
     return close(fd);
+}
+void noor_net_tcp_set_nonblocking(int fd) {
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
 }
 int noor_net_tcp_bind_nb(const char *host, int port) {
     int fd = noor_net_tcp_bind(host, port);

@@ -10,6 +10,7 @@ extern fun noor_net_tcp_accept(fd: CInt) CInt;
 extern fun noor_net_tcp_recv(fd: CInt, buf: Ptr, len: CUsize) Int;
 extern fun noor_net_tcp_send(fd: CInt, buf: Ptr, len: CUsize) Int;
 extern fun noor_net_tcp_close(fd: CInt) CInt;
+extern fun noor_net_tcp_set_nonblocking(fd: CInt) Void;
 extern fun noor_net_tcp_bind_nb(host: CStr, port: CInt) CInt;
 extern fun noor_net_tcp_accept_nb(fd: CInt) CInt;
 extern fun noor_net_tcp_recv_nb(fd: CInt, buf: Ptr, len: CUsize) Int;
@@ -180,6 +181,9 @@ impl AsyncTcpStream {
         });
         if fd < 0 {
             return Err("connect() failed");
+        }
+        unsafe {
+            noor_net_tcp_set_nonblocking(fd);
         }
         return Ok(AsyncTcpStream { fd: fd });
     }

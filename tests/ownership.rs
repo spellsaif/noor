@@ -1413,5 +1413,72 @@ fn rejects_invalid_sized_numerics() {
     );
 }
 
+#[test]
+fn asan_audit_async_try_match_and_sized_containers() {
+    let out = compile_and_run_asan(
+        r#"
+            task fun step_result(tag: UInt8, fail: Bool) Result<Int16, String> {
+                let owned = "async-step-owned-payload-over-twenty-three-bytes!";
+                wait Task.yield_now();
+                if fail {
+                    return Err("failed-with:" + owned.len().to_string());
+                }
+                return Ok((tag as Int16) + 10);
+            }
+
+            task fun run_pipeline(tag: UInt8, fail: Bool) Result<Int16, String> {
+                let buf = ["keep-alive-heap-string-over-twenty-three-bytes!"];
+                let val = wait step_result(tag, fail)?;
+                match val {
+                    case 15 {
+                        wait Task.sleep_ms(5);
+                        return Ok(val + (buf.len() as Int16));
+                    }
+                    case _ {
+                        return Ok(val);
+                    }
+                }
+            }
+
+            fun main() {
+                match Task.run(run_pipeline(5, false)) {
+                    case Ok(v) { println(v); }
+                    case Err(e) { println(e); }
+                }
+                match Task.run(run_pipeline(5, true)) {
+                    case Ok(v) { println(v); }
+                    case Err(e) { println(e); }
+                }
+
+                let ch: Channel<UInt8> = Channel.new();
+                ch.send(200);
+                match ch.recv() {
+                    case Some(b) { println(b); }
+                    case None {}
+                }
+
+                let sh: Shared<Int32> = Shared.new(77);
+                sh.with(fun(v) { println(v); });
+
+                mut pool: Pool<Float32> = Pool.new();
+                let h = pool.insert(1.25);
+                for mut x in pool {
+                    x += 0.75;
+                }
+                println(pool[h] as Float);
+            }
+        "#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "16\nfailed-with:49\n200\n77\n2"
+    );
+}
+
 
 
