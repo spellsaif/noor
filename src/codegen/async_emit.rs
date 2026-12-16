@@ -578,7 +578,7 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                 writeln!(out, "}}").unwrap();
                 writeln!(
                     out,
-                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f, long long *__out) {{"
+                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f, long long *__noor_out) {{"
                 )
                 .unwrap();
                 writeln!(out, "    if (__f->__state < 0) return 1;").unwrap();
@@ -586,7 +586,7 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                 if f1_fut.out_ty == Type::Void {
                     writeln!(
                         out,
-                        "    if (noor_poll_{f1c}(&__f->s1)) {{ __f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__out = 0LL; return 1; }}"
+                        "    if (noor_poll_{f1c}(&__f->s1)) {{ __f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__noor_out = 0LL; return 1; }}"
                     )
                     .unwrap();
                 } else {
@@ -598,14 +598,14 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                     };
                     writeln!(
                         out,
-                        "    {{ {o1c} __r1; if (noor_poll_{f1c}(&__f->s1, &__r1)) {{ {drop_r1}__f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__out = 0LL; return 1; }} }}"
+                        "    {{ {o1c} __r1; if (noor_poll_{f1c}(&__f->s1, &__r1)) {{ {drop_r1}__f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__noor_out = 0LL; return 1; }} }}"
                     )
                     .unwrap();
                 }
                 if f2_fut.out_ty == Type::Void {
                     writeln!(
                         out,
-                        "    if (noor_poll_{f2c}(&__f->s2)) {{ __f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__out = 1LL; return 1; }}"
+                        "    if (noor_poll_{f2c}(&__f->s2)) {{ __f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__noor_out = 1LL; return 1; }}"
                     )
                     .unwrap();
                 } else {
@@ -617,7 +617,7 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                     };
                     writeln!(
                         out,
-                        "    {{ {o2c} __r2; if (noor_poll_{f2c}(&__f->s2, &__r2)) {{ {drop_r2}__f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__out = 1LL; return 1; }} }}"
+                        "    {{ {o2c} __r2; if (noor_poll_{f2c}(&__f->s2, &__r2)) {{ {drop_r2}__f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__noor_out = 1LL; return 1; }} }}"
                     )
                     .unwrap();
                 }
@@ -755,7 +755,7 @@ fn emit_async_drop_and_poll_decl(out: &mut String, info: &AsyncFrameInfo, progra
     let out_param = if info.out_ty == Type::Void {
         String::new()
     } else {
-        format!(", {} *__out", c_type(info.out_ty, program))
+        format!(", {} *__noor_out", c_type(info.out_ty, program))
     };
     writeln!(
         out,
@@ -1214,7 +1214,7 @@ impl<'a> PollEmitter<'a> {
                 IrStmt::Return { value, drops } => {
                     if let Some((v, _)) = value {
                         let val_c = self.emit_expr_hoisting_awaits(out, v, &pad);
-                        writeln!(out, "{pad}*__out = {val_c};").unwrap();
+                        writeln!(out, "{pad}*__noor_out = {val_c};").unwrap();
                     }
                     self.emit_stmts(out, drops, indent);
                     writeln!(out, "{pad}__f->__state = -1;").unwrap();
@@ -1494,7 +1494,7 @@ pub(super) fn emit_async_function(
     let out_param = if info.out_ty == Type::Void {
         String::new()
     } else {
-        format!(", {} *__out", c_type(info.out_ty, program))
+        format!(", {} *__noor_out", c_type(info.out_ty, program))
     };
     writeln!(
         out,

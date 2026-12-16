@@ -35,11 +35,16 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
-    let mut extra_tcc_defs: Vec<&'static str> = Vec::new();
-    match target_os.as_str() {
-        "linux" => {}
-        "windows" if target_env == "gnu" => extra_tcc_defs.push("-DTCC_TARGET_PE"),
-        _ => return,
+    if target_os == "windows" {
+        if target_env == "msvc" {
+            println!("cargo:rustc-link-arg=/STACK:8388608");
+        } else if target_env == "gnu" {
+            println!("cargo:rustc-link-arg=-Wl,--stack,8388608");
+        }
+        return;
+    }
+    if target_os != "linux" {
+        return;
     }
 
     let arch_define = match target_arch.as_str() {
@@ -85,11 +90,7 @@ fn main() {
     let mut libtcc_cmd = Command::new(&cc);
     libtcc_cmd
         .args(["-c", "-O2", "-fPIC", "-DONE_SOURCE=1"])
-        .arg(format!("-D{arch_define}"));
-    for d in &extra_tcc_defs {
-        libtcc_cmd.arg(d);
-    }
-    libtcc_cmd
+        .arg(format!("-D{arch_define}"))
         .arg(format!("-I{}", cfg_dir.display()))
         .arg(format!("-I{}", tcc_dir.display()))
         .arg(tcc_dir.join("libtcc.c"))

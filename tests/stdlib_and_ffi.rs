@@ -704,6 +704,7 @@ fn asan_std_http_helpers() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn bundled_tcc_compiles_and_runs_noor_program() {
     assert!(
