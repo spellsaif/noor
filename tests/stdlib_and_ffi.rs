@@ -812,3 +812,121 @@ fn asan_std_json_parse_and_stringify() {
     assert_eq!(out.trim(), "5\n1\ntrue\ntrue\nbad-err");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asan_async_net_loopback() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_async_net_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("async_net_test.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/net";
+
+            task fun client_task(port: Int, move tx: Sender<String>) {
+                wait Task.yield_now();
+                match net.AsyncTcpStream.connect("127.0.0.1", port) {
+                    case Ok(mut conn) {
+                        let _ = wait net.async_write(conn.fd, "ping");
+                        match wait net.async_read(conn.fd, 64) {
+                            case Ok(reply) {
+                                tx.send(move reply);
+                            }
+                            case Err(e) {
+                                tx.send("client-read-err:" + e);
+                            }
+                        }
+                        conn.close();
+                    }
+                    case Err(e) {
+                        tx.send("connect-err:" + e);
+                    }
+                }
+            }
+
+            task fun server_task(listen_fd: Int, port: Int, move tx: Sender<String>) String {
+                Task.spawn(client_task(port, move tx));
+                match wait net.async_accept(listen_fd) {
+                    case Ok(mut peer) {
+                        match wait net.async_read(peer.fd, 64) {
+                            case Ok(req) {
+                                let _ = wait net.async_write(peer.fd, "pong:" + req);
+                                peer.close();
+                                wait Task.sleep_ms(25);
+                                return req;
+                            }
+                            case Err(e) {
+                                peer.close();
+                                return "accept-read-err:" + e;
+                            }
+                        }
+                    }
+                    case Err(e) {
+                        return "accept-err:" + e;
+                    }
+                }
+            }
+
+            fun main() {
+                match net.AsyncTcpListener.bind("127.0.0.1", 0) {
+                    case Ok(mut listener) {
+                        match listener.local_port() {
+                            case Ok(port) {
+                                let ch: Channel<String> = Channel.new();
+                                let tx = ch.sender();
+                                let rx = ch.receiver();
+                                let srv_msg = Task.run(server_task(listener.fd, port, move tx));
+                                println(srv_msg);
+                                match rx.recv() {
+                                    case Some(cli_msg) { println(cli_msg); }
+                                    case None { println("no-client-msg"); }
+                                }
+                            }
+                            case Err(e) { println("port-err:" + e); }
+                        }
+                        listener.close();
+                    }
+                    case Err(e) { println("bind-err:" + e); }
+                }
+            }
+        "#,
+    )
+    .expect("write async_net_test.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile async std/net test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, c_code).expect("write out.c");
+
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            "-pthread",
+            c_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke clang");
+    assert!(
+        cc.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path)
+        .output()
+        .expect("run async net binary");
+    assert!(
+        run.status.success(),
+        "async net binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(out.trim(), "ping\npong:ping");
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -541,11 +541,40 @@ long long noor_net_tcp_send(int fd, void *buf, noor_usize len) {
 int noor_net_tcp_close(int fd) {
     return closesocket((SOCKET)fd);
 }
+int noor_net_tcp_bind_nb(const char *host, int port) {
+    int fd = noor_net_tcp_bind(host, port);
+    if (fd >= 0) {
+        u_long mode = 1;
+        ioctlsocket((SOCKET)fd, FIONBIO, &mode);
+    }
+    return fd;
+}
+int noor_net_tcp_accept_nb(int fd) {
+    SOCKET c = accept((SOCKET)fd, 0, 0);
+    if (c == INVALID_SOCKET) {
+        return (WSAGetLastError() == WSAEWOULDBLOCK) ? -2 : -1;
+    }
+    u_long mode = 1;
+    ioctlsocket(c, FIONBIO, &mode);
+    return (int)c;
+}
+long long noor_net_tcp_recv_nb(int fd, void *buf, noor_usize len) {
+    int n = recv((SOCKET)fd, (char *)buf, (int)len, 0);
+    if (n < 0) return (WSAGetLastError() == WSAEWOULDBLOCK) ? -2LL : -1LL;
+    return (long long)n;
+}
+long long noor_net_tcp_send_nb(int fd, void *buf, noor_usize len) {
+    int n = send((SOCKET)fd, (const char *)buf, (int)len, 0);
+    if (n < 0) return (WSAGetLastError() == WSAEWOULDBLOCK) ? -2LL : -1LL;
+    return (long long)n;
+}
 #else
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <errno.h>
 int noor_net_tcp_connect(const char *host, int port) {
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -617,6 +646,49 @@ long long noor_net_tcp_send(int fd, void *buf, noor_usize len) {
 }
 int noor_net_tcp_close(int fd) {
     return close(fd);
+}
+int noor_net_tcp_bind_nb(const char *host, int port) {
+    int fd = noor_net_tcp_bind(host, port);
+    if (fd >= 0) {
+        int fl = fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    return fd;
+}
+int noor_net_tcp_accept_nb(int fd) {
+    int c = accept(fd, 0, 0);
+    if (c < 0) {
+        return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : -1;
+    }
+    int fl = fcntl(c, F_GETFL, 0);
+    if (fl >= 0) fcntl(c, F_SETFL, fl | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+    int nosig = 1;
+    setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &nosig, (socklen_t)sizeof(nosig));
+#endif
+    return c;
+}
+long long noor_net_tcp_recv_nb(int fd, void *buf, noor_usize len) {
+#ifdef MSG_DONTWAIT
+    long long n = (long long)recv(fd, buf, len, MSG_DONTWAIT);
+#else
+    long long n = (long long)recv(fd, buf, len, 0);
+#endif
+    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2LL : -1LL;
+    return n;
+}
+long long noor_net_tcp_send_nb(int fd, void *buf, noor_usize len) {
+#if defined(MSG_NOSIGNAL) && defined(MSG_DONTWAIT)
+    long long n = (long long)send(fd, buf, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+#elif defined(MSG_DONTWAIT)
+    long long n = (long long)send(fd, buf, len, MSG_DONTWAIT);
+#elif defined(MSG_NOSIGNAL)
+    long long n = (long long)send(fd, buf, len, MSG_NOSIGNAL);
+#else
+    long long n = (long long)send(fd, buf, len, 0);
+#endif
+    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? -2LL : -1LL;
+    return n;
 }
 #endif
 "#,
@@ -1142,8 +1214,10 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
             IrExprKind::ListPop { list, .. }
             | IrExprKind::Await { future: list, .. }
             | IrExprKind::BlockOn { future: list, .. }
+            | IrExprKind::SpawnTask { future: list, .. }
             | IrExprKind::SleepMs { ms: list, .. } => scan_expr(list, program, set),
-            IrExprKind::JoinFutures { f1, f2, .. } => {
+            IrExprKind::JoinFutures { f1, f2, .. }
+            | IrExprKind::SelectFutures { f1, f2, .. } => {
                 scan_expr(f1, program, set);
                 scan_expr(f2, program, set);
             }
