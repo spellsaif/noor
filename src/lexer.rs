@@ -6,6 +6,8 @@ pub enum TokenKind {
     Ident(String),
 
     Fun,
+    Task,
+    Wait,
     Struct,
     Enum,
     Trait,
@@ -363,6 +365,8 @@ impl Lexer {
 
         match text.as_str() {
             "fun" => TokenKind::Fun,
+            "task" => TokenKind::Task,
+            "wait" => TokenKind::Wait,
             "struct" => TokenKind::Struct,
             "enum" => TokenKind::Enum,
             "trait" => TokenKind::Trait,

@@ -95,7 +95,7 @@ impl Parser {
                 TokenKind::Struct => structs.push(self.parse_struct_def()?),
                 TokenKind::Enum => enums.push(self.parse_enum_def()?),
                 TokenKind::Impl => impls.push(self.parse_impl_block()?),
-                TokenKind::Fun => functions.push(self.parse_function()?),
+                TokenKind::Fun | TokenKind::Task => functions.push(self.parse_function()?),
                 ref other => {
                     let tok = self.peek();
                     return Err(format!(
@@ -422,6 +422,12 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<Function, String> {
+        let is_async = if self.peek().kind == TokenKind::Task {
+            self.advance();
+            true
+        } else {
+            false
+        };
         let fn_tok = self.expect(&TokenKind::Fun, "'fun'")?;
         let span = Span {
             line: fn_tok.line,
@@ -456,6 +462,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(Function {
             name,
+            is_async,
             generic_params,
             params,
             return_type,
@@ -1220,14 +1227,40 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
-        let (mut expr, mut pending_recv_type_args) = self.parse_primary(allow_struct_lit)?;
+        if self.peek().kind == TokenKind::Wait {
+            let wt = self.advance();
+            let inner = self.parse_postfix_inner(allow_struct_lit, false)?;
+            let expr = Expr {
+                kind: ExprKind::Await {
+                    expr: Box::new(inner),
+                },
+                span: Span {
+                    line: wt.line,
+                    col: wt.col,
+                },
+            };
+            return self.continue_postfix(expr, Vec::new(), allow_struct_lit, true);
+        }
+        self.parse_postfix_inner(allow_struct_lit, true)
+    }
 
-        while matches!(
-            self.peek().kind,
-            TokenKind::Dot | TokenKind::LBracket | TokenKind::Question
-        ) {
+    fn parse_postfix_inner(&mut self, allow_struct_lit: bool, allow_try: bool) -> Result<Expr, String> {
+        let (expr, pending_recv_type_args) = self.parse_primary(allow_struct_lit)?;
+        self.continue_postfix(expr, pending_recv_type_args, allow_struct_lit, allow_try)
+    }
+
+    fn continue_postfix(
+        &mut self,
+        mut expr: Expr,
+        mut pending_recv_type_args: Vec<TypeRef>,
+        allow_struct_lit: bool,
+        allow_try: bool,
+    ) -> Result<Expr, String> {
+        while matches!(self.peek().kind, TokenKind::Dot | TokenKind::LBracket)
+            || (allow_try && self.peek().kind == TokenKind::Question)
+        {
             let span = expr.span;
-            if self.peek().kind == TokenKind::Question {
+            if allow_try && self.peek().kind == TokenKind::Question {
                 pending_recv_type_args.clear();
                 self.advance();
                 expr = Expr {

@@ -10,6 +10,11 @@ extern fun noor_net_tcp_accept(fd: CInt) CInt;
 extern fun noor_net_tcp_recv(fd: CInt, buf: Ptr, len: CUsize) Int;
 extern fun noor_net_tcp_send(fd: CInt, buf: Ptr, len: CUsize) Int;
 extern fun noor_net_tcp_close(fd: CInt) CInt;
+extern fun noor_net_tcp_bind_nb(host: CStr, port: CInt) CInt;
+extern fun noor_net_tcp_accept_nb(fd: CInt) CInt;
+extern fun noor_net_tcp_recv_nb(fd: CInt, buf: Ptr, len: CUsize) Int;
+extern fun noor_net_tcp_send_nb(fd: CInt, buf: Ptr, len: CUsize) Int;
+extern fun noor_reactor_watch_fd(fd: CInt, write_mode: CInt) Void;
 
 struct TcpStream {
     fd: Int,
@@ -155,4 +160,173 @@ impl TcpListener {
             }
         }
     }
+}
+
+struct AsyncTcpStream {
+    fd: Int,
+}
+
+struct AsyncTcpListener {
+    fd: Int,
+}
+
+impl AsyncTcpStream {
+    fun connect(in host: String, port: Int) Result<AsyncTcpStream, String> {
+        mut fd = -1;
+        host.with_cstr(fun(c_host) {
+            unsafe {
+                fd = noor_net_tcp_connect(c_host, port);
+            }
+        });
+        if fd < 0 {
+            return Err("connect() failed");
+        }
+        return Ok(AsyncTcpStream { fd: fd });
+    }
+
+    fun close(mut self) {
+        if self.fd >= 0 {
+            let fd = self.fd;
+            self.fd = -1;
+            unsafe {
+                noor_net_tcp_close(fd);
+            }
+        }
+    }
+}
+
+impl AsyncTcpListener {
+    fun bind(in host: String, port: Int) Result<AsyncTcpListener, String> {
+        mut fd = -1;
+        host.with_cstr(fun(c_host) {
+            unsafe {
+                fd = noor_net_tcp_bind_nb(c_host, port);
+            }
+        });
+        if fd < 0 {
+            return Err("bind() failed");
+        }
+        return Ok(AsyncTcpListener { fd: fd });
+    }
+
+    fun local_port(in self) Result<Int, String> {
+        if self.fd < 0 {
+            return Err("AsyncTcpListener is closed");
+        }
+        mut port = -1;
+        unsafe {
+            port = noor_net_tcp_local_port(self.fd);
+        }
+        if port < 0 {
+            return Err("getsockname() failed");
+        }
+        return Ok(port);
+    }
+
+    fun close(mut self) {
+        if self.fd >= 0 {
+            let fd = self.fd;
+            self.fd = -1;
+            unsafe {
+                noor_net_tcp_close(fd);
+            }
+        }
+    }
+}
+
+task fun async_accept(fd: Int) Result<AsyncTcpStream, String> {
+    if fd < 0 {
+        return Err("AsyncTcpListener is closed");
+    }
+    while true {
+        mut cfd = -1;
+        unsafe {
+            cfd = noor_net_tcp_accept_nb(fd);
+        }
+        if cfd == -2 {
+            unsafe {
+                noor_reactor_watch_fd(fd, 0);
+            }
+            wait Task.yield_now();
+        } else {
+            if cfd < 0 {
+                return Err("accept() failed");
+            }
+            return Ok(AsyncTcpStream { fd: cfd });
+        }
+    }
+    return Err("accept() failed");
+}
+
+task fun async_read(fd: Int, max_bytes: Int) Result<String, String> {
+    if fd < 0 {
+        return Err("AsyncTcpStream is closed");
+    }
+    mut cap = 4096;
+    if max_bytes > 0 {
+        cap = max_bytes;
+    }
+    while true {
+        mut n = -1;
+        mut out = "";
+        mut oom = false;
+        unsafe {
+            let buf = malloc(cap);
+            if buf.is_null() {
+                oom = true;
+            } else {
+                n = noor_net_tcp_recv_nb(fd, buf, cap);
+                if n >= 0 {
+                    out = buf.to_string_len(n);
+                }
+                free(buf);
+            }
+        }
+        if oom {
+            return Err("out of memory allocating recv buffer");
+        }
+        if n == -2 {
+            unsafe {
+                noor_reactor_watch_fd(fd, 0);
+            }
+            wait Task.yield_now();
+        } else {
+            if n < 0 {
+                return Err("recv() failed");
+            }
+            return Ok(out);
+        }
+    }
+    return Err("recv() failed");
+}
+
+task fun async_write(fd: Int, move data: String) Result<Int, String> {
+    if fd < 0 {
+        return Err("AsyncTcpStream is closed");
+    }
+    let total = data.len();
+    if total == 0 {
+        return Ok(0);
+    }
+    mut sent = 0;
+    while sent < total {
+        mut n = 0;
+        data.with_cstr(fun(ptr) {
+            unsafe {
+                n = noor_net_tcp_send_nb(fd, ptr.offset(sent), total - sent);
+            }
+        });
+        if n == -2 {
+            unsafe {
+                noor_reactor_watch_fd(fd, 1);
+            }
+            wait Task.yield_now();
+        } else {
+            if n <= 0 {
+                return Err("send() failed");
+            }
+            sent += n;
+        }
+    }
+    return Ok(sent);
 }

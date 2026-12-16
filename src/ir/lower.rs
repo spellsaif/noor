@@ -37,6 +37,7 @@ impl<'a> LowerCtx<'a> {
             | Type::Channel(_)
             | Type::Sender(_)
             | Type::Receiver(_)
+            | Type::Future(_)
             | Type::Arena
             | Type::File => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
@@ -2594,6 +2595,86 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ProgramArgs { list_id } => {
                 is_owned_rvalue = true;
                 IrExprKind::ProgramArgs { list_id: *list_id }
+            }
+
+            TypedExprKind::Await { future, future_id } => {
+                let ir_fut = self.lower_expr(future, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = self.type_needs_drop(expr.ty);
+                IrExprKind::Await {
+                    future: Box::new(ir_fut),
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::BlockOn { future, future_id } => {
+                let ir_fut = self.lower_expr(future, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = self.type_needs_drop(expr.ty);
+                IrExprKind::BlockOn {
+                    future: Box::new(ir_fut),
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::YieldNow { future_id } => {
+                is_owned_rvalue = true;
+                IrExprKind::YieldNow {
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::SleepMs { ms, future_id } => {
+                let ir_ms = self.lower_expr(ms, false, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::SleepMs {
+                    ms: Box::new(ir_ms),
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::JoinFutures {
+                f1,
+                f2,
+                f1_id,
+                f2_id,
+                future_id,
+            } => {
+                let ir_f1 = self.lower_expr(f1, true, pre, post_writes, temp_drops)?;
+                let ir_f2 = self.lower_expr(f2, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::JoinFutures {
+                    f1: Box::new(ir_f1),
+                    f2: Box::new(ir_f2),
+                    f1_id: *f1_id,
+                    f2_id: *f2_id,
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::SelectFutures {
+                f1,
+                f2,
+                f1_id,
+                f2_id,
+                future_id,
+            } => {
+                let ir_f1 = self.lower_expr(f1, true, pre, post_writes, temp_drops)?;
+                let ir_f2 = self.lower_expr(f2, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::SelectFutures {
+                    f1: Box::new(ir_f1),
+                    f2: Box::new(ir_f2),
+                    f1_id: *f1_id,
+                    f2_id: *f2_id,
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::SpawnTask { future, future_id } => {
+                let ir_fut = self.lower_expr(future, true, pre, post_writes, temp_drops)?;
+                IrExprKind::SpawnTask {
+                    future: Box::new(ir_fut),
+                    future_id: *future_id,
+                }
             }
 
             TypedExprKind::TryResult {

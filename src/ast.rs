@@ -151,6 +151,7 @@ pub struct Param {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Function {
     pub name: String,
+    pub is_async: bool,
     pub generic_params: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeRef>,
@@ -356,6 +357,9 @@ pub enum ExprKind {
         body: Block,
     },
     Try {
+        expr: Box<Expr>,
+    },
+    Await {
         expr: Box<Expr>,
     },
     Range {

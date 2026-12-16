@@ -384,4 +384,56 @@ fn asan_and_tsan_multi_hop_thread_ownership_transfer() {
     assert_eq!(run_tsan_ok(src), "42\n47\n");
 }
 
+#[test]
+fn asan_and_tsan_parallel_thread_task_run() {
+    let src = r#"
+        task fun bg_inc(move tx: Sender<Int>, val: Int) {
+            wait Task.yield_now();
+            tx.send(val);
+        }
+
+        task fun fast_branch() {
+            wait Task.yield_now();
+        }
+
+        task fun slow_branch() {
+            wait Task.sleep_ms(100);
+        }
+
+        task fun worker_root(base: Int, move tx: Sender<Int>) Int {
+            let tx2 = tx.clone();
+            Task.spawn(bg_inc(move tx, base + 1));
+            Task.spawn(bg_inc(move tx2, base + 2));
+            let w = wait Task.select(fast_branch(), slow_branch());
+            wait Task.sleep_ms(10);
+            return base + w;
+        }
+
+        fun run_on_thread(base: Int) Int {
+            let ch: Channel<Int> = Channel.new();
+            let tx = ch.sender();
+            let rx = ch.receiver();
+            let r = Task.run(worker_root(base, move tx));
+            mut sum = r;
+            for _ in 0..2 {
+                match rx.recv() {
+                    case Some(v) { sum += v; }
+                    case None {}
+                }
+            }
+            return sum;
+        }
+
+        fun main() {
+            let t1 = spawn_thread(fun() { return run_on_thread(10); });
+            let t2 = spawn_thread(fun() { return run_on_thread(20); });
+            println(t1.join());
+            println(t2.join());
+        }
+    "#;
+    // t1: 10 + 11 + 12 = 33, t2: 20 + 21 + 22 = 63
+    assert_eq!(run_asan_ok(src), "33\n63\n");
+    assert_eq!(run_tsan_ok(src), "33\n63\n");
+}
+
 

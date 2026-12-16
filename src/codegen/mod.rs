@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
+mod async_emit;
 mod concurrency;
 mod containers;
 mod emit;
@@ -81,6 +82,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     let has_args = uses_args(program);
     let has_with_cstr = uses_with_cstr(program);
     let uses_alloc = uses_string_or_list(program)
+        || !program.futures.is_empty()
         || has_file
         || has_ptr_ops
         || has_args
@@ -224,6 +226,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Ctrl *ctrl; }} noor_{0};", s.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0} {{ noor_{1}_Ctrl *ctrl; }} noor_{0};", w.c_name, s.c_name).unwrap();
     }
+    for f in &program.futures {
+        writeln!(out, "typedef struct noor_{0} noor_{0};", f.c_name).unwrap();
+    }
     for m in &program.mutexes {
         writeln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", m.c_name).unwrap();
         writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", m.c_name).unwrap();
@@ -330,7 +335,8 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
             | TypeDecl::Thread(_)
             | TypeDecl::Channel(_)
             | TypeDecl::Sender(_)
-            | TypeDecl::Receiver(_) => {}
+            | TypeDecl::Receiver(_)
+            | TypeDecl::Future(_) => {}
         }
     }
 
@@ -355,6 +361,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "    {elem_c} val;").unwrap();
         writeln!(out, "}};").unwrap();
         writeln!(out).unwrap();
+    }
+    for f in &program.futures {
+        writeln!(out, "typedef struct noor_{0} noor_{0};", f.c_name).unwrap();
     }
     for m in &program.mutexes {
         let elem_c = c_type(m.elem_ty, program);
@@ -574,6 +583,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                 let r = &program.receivers[rid.0];
                 emit_receiver_drop_helper(&mut out, r, program);
             }
+            TypeDecl::Future(_) => {}
         }
     }
 
@@ -684,6 +694,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
 
     // Mutex<T>, RwLock<T>, Thread<T>, Channel/Sender/Receiver runtime helpers.
+    for f in &program.futures {
+        writeln!(out, "typedef struct noor_{0} noor_{0};", f.c_name).unwrap();
+    }
     for m in &program.mutexes {
         emit_mutex_runtime_helpers(&mut out, m, program);
     }
@@ -712,6 +725,10 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         emit_args_runtime_helpers(&mut out, program);
     }
 
+    if !program.futures.is_empty() {
+        async_emit::emit_all_async_frames_and_decls(&mut out, program);
+    }
+
     // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.
     for cb in &program.callbacks {
         emit_callback_def(&mut out, cb, program, opts);
@@ -724,7 +741,11 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
 
     // Function and method definitions.
     for func in &program.functions {
-        emit_function(&mut out, func, program, opts);
+        if func.is_async {
+            async_emit::emit_async_function(&mut out, func, program, opts);
+        } else {
+            emit_function(&mut out, func, program, opts);
+        }
         writeln!(out).unwrap();
     }
 
@@ -804,6 +825,7 @@ pub(super) fn c_type(ty: Type, program: &IrProgram) -> String {
         Type::Channel(id) => format!("noor_{}", program.channels[id.0].c_name),
         Type::Sender(id) => format!("noor_{}", program.senders[id.0].c_name),
         Type::Receiver(id) => format!("noor_{}", program.receivers[id.0].c_name),
+        Type::Future(id) => format!("noor_{}", program.futures[id.0].c_name),
     }
 }
 

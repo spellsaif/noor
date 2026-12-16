@@ -9,10 +9,11 @@ use lower::*;
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, Span, UnaryOp};
 use crate::typecheck::{
-    ArenaRefId, CallbackSig, ChannelId, EnumId, ExternAbiType, HandleId, ListId, MapId,
-    MonoArenaRefDef, MonoChannelDef, MonoEnumDef, MonoHandleDef, MonoListDef, MonoMapDef,
-    MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoSharedDef,
-    MonoStructDef, MonoThreadDef, MonoWeakDef, MutexId, PoolId, ReceiverId, RwLockId, SenderId,
+    ArenaRefId, CallbackSig, ChannelId, EnumId, ExternAbiType, FutureId, HandleId, ListId, MapId,
+    MonoArenaRefDef, MonoChannelDef, MonoEnumDef, MonoFutureDef, MonoHandleDef, MonoListDef,
+    MonoMapDef, MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef,
+    MonoSharedDef, MonoStructDef, MonoThreadDef, MonoWeakDef, MutexId, PoolId, ReceiverId,
+    RwLockId, SenderId,
     SharedId, StructId, ThreadId, Type, TypeDecl, TypedCallArg, TypedExpr, TypedExprKind,
     TypedExternFunc, TypedFieldInit, TypedFunction, TypedMatchArm, TypedParam, TypedPattern,
     TypedProgram, TypedStmt, WeakId,
@@ -46,6 +47,7 @@ pub struct IrProgram {
     pub channels: Vec<MonoChannelDef>,
     pub senders: Vec<MonoSenderDef>,
     pub receivers: Vec<MonoReceiverDef>,
+    pub futures: Vec<MonoFutureDef>,
     pub decl_order: Vec<TypeDecl>,
     pub callbacks: Vec<IrLiftedCallback>,
     pub lifted_threads: Vec<IrLiftedThread>,
@@ -101,6 +103,8 @@ pub struct IrLiftedCallback {
 pub struct IrFunction {
     pub name: String,
     pub c_name: String,
+    pub is_async: bool,
+    pub future_id: Option<FutureId>,
     pub params: Vec<IrParam>,
     pub return_type: Type,
     pub body: Vec<IrStmt>,
@@ -658,6 +662,39 @@ pub enum IrExprKind {
         variant_idx: usize,
         field_idx: usize,
     },
+    Await {
+        future: Box<IrExpr>,
+        future_id: FutureId,
+    },
+    BlockOn {
+        future: Box<IrExpr>,
+        future_id: FutureId,
+    },
+    YieldNow {
+        future_id: FutureId,
+    },
+    SleepMs {
+        ms: Box<IrExpr>,
+        future_id: FutureId,
+    },
+    JoinFutures {
+        f1: Box<IrExpr>,
+        f2: Box<IrExpr>,
+        f1_id: FutureId,
+        f2_id: FutureId,
+        future_id: FutureId,
+    },
+    SelectFutures {
+        f1: Box<IrExpr>,
+        f2: Box<IrExpr>,
+        f1_id: FutureId,
+        f2_id: FutureId,
+        future_id: FutureId,
+    },
+    SpawnTask {
+        future: Box<IrExpr>,
+        future_id: FutureId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -728,6 +765,7 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
         channels: program.channels.clone(),
         senders: program.senders.clone(),
         receivers: program.receivers.clone(),
+        futures: program.futures.clone(),
         decl_order: program.decl_order.clone(),
         callbacks,
         lifted_threads,
@@ -830,6 +868,8 @@ pub(super) fn lower_function(
     Ok(IrFunction {
         name: func.name.clone(),
         c_name: func.c_name.clone(),
+        is_async: func.is_async,
+        future_id: func.future_id,
         params: ir_params,
         return_type: func.return_type,
         body,

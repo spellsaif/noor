@@ -45,6 +45,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
+        let return_target_ty = sig.async_out_ty.unwrap_or(sig.return_type);
         let mut checker = Self {
             mono,
             sig,
@@ -52,19 +53,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             scopes: vec![root_scope],
             loop_depth: 0,
             unsafe_depth: 0,
-            return_targets: vec![ReturnTarget::Fixed(sig.return_type)],
+            return_targets: vec![ReturnTarget::Fixed(return_target_ty)],
             capture_frames: Vec::new(),
             in_with_init: false,
         };
 
         let (body, definitely_returns) = checker.check_block(&func.body, false)?;
-        if sig.return_type != Type::Void && !definitely_returns {
+        if return_target_ty != Type::Void && !definitely_returns {
             return Err(err(
                 func.span,
                 &format!(
                     "function '{}' returns {} but not all control paths return a value",
                     func.name,
-                    checker.mono.format_type(sig.return_type)
+                    checker.mono.format_type(return_target_ty)
                 ),
             ));
         }

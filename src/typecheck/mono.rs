@@ -29,6 +29,7 @@ pub(super) struct MonoCtx<'a> {
     pub(super) mono_channels: Vec<MonoChannelDef>,
     pub(super) mono_senders: Vec<MonoSenderDef>,
     pub(super) mono_receivers: Vec<MonoReceiverDef>,
+    pub(super) mono_futures: Vec<MonoFutureDef>,
     pub(super) mono_functions: Vec<TypedFunction>,
 
     pub(super) struct_cache: HashMap<(String, Vec<Type>), StructId>,
@@ -52,6 +53,82 @@ pub(super) struct MonoCtx<'a> {
 }
 
 impl<'a> MonoCtx<'a> {
+    pub(super) fn ensure_yield_future(&mut self) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Yield)
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: "Async_builtin_yield".to_string(),
+            display_name: "Task<Void>".to_string(),
+            out_ty: Type::Void,
+            kind: FutureKind::Yield,
+        });
+        id
+    }
+
+    pub(super) fn ensure_sleep_future(&mut self) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Sleep)
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: "Async_builtin_sleep".to_string(),
+            display_name: "Task<Void>".to_string(),
+            out_ty: Type::Void,
+            kind: FutureKind::Sleep,
+        });
+        id
+    }
+
+    pub(super) fn ensure_join_future(&mut self, f1: FutureId, f2: FutureId) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Join(f1, f2))
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: format!("Async_join_{}_{}", f1.0, f2.0),
+            display_name: "Task<Void>".to_string(),
+            out_ty: Type::Void,
+            kind: FutureKind::Join(f1, f2),
+        });
+        id
+    }
+
+    pub(super) fn ensure_select_future(&mut self, f1: FutureId, f2: FutureId) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Select(f1, f2))
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: format!("Async_select_{}_{}", f1.0, f2.0),
+            display_name: "Task<Int>".to_string(),
+            out_ty: Type::Int,
+            kind: FutureKind::Select(f1, f2),
+        });
+        id
+    }
+
     pub(super) fn format_type(&self, ty: Type) -> String {
         match ty {
             Type::Int => "Int".to_string(),
@@ -78,6 +155,7 @@ impl<'a> MonoCtx<'a> {
             Type::Channel(id) => self.mono_channels[id.0].display_name.clone(),
             Type::Sender(id) => self.mono_senders[id.0].display_name.clone(),
             Type::Receiver(id) => self.mono_receivers[id.0].display_name.clone(),
+            Type::Future(id) => self.mono_futures[id.0].display_name.clone(),
         }
     }
 
@@ -112,6 +190,7 @@ impl<'a> MonoCtx<'a> {
                     Type::Channel(id) => self.mono_channels[id.0].c_name.clone(),
                     Type::Sender(id) => self.mono_senders[id.0].c_name.clone(),
                     Type::Receiver(id) => self.mono_receivers[id.0].c_name.clone(),
+                    Type::Future(id) => self.mono_futures[id.0].c_name.clone(),
                 })
                 .collect::<Vec<_>>()
                 .join("_");
@@ -683,6 +762,7 @@ impl<'a> MonoCtx<'a> {
                 Type::Channel(cc) => check(ctx, ctx.mono_channels[cc.0].elem_ty, visiting),
                 Type::Sender(sc) => check(ctx, ctx.mono_senders[sc.0].elem_ty, visiting),
                 Type::Receiver(rc) => check(ctx, ctx.mono_receivers[rc.0].elem_ty, visiting),
+                Type::Future(_) => false,
             }
         }
         let mut visiting = HashSet::new();
@@ -698,6 +778,7 @@ impl<'a> MonoCtx<'a> {
                 Type::Mutex(_) => Some("cannot clone `Mutex`; wrap it in `Shared<Mutex<T>>` instead"),
                 Type::RwLock(_) => Some("cannot clone `RwLock`; wrap it in `Shared<RwLock<T>>` instead"),
                 Type::Thread(_) => Some("cannot clone `Thread` join handle"),
+                Type::Future(_) => Some("cannot clone `Task` state machine"),
                 Type::Shared(_) | Type::Weak(_) | Type::Channel(_) | Type::Sender(_) | Type::Receiver(_) => {
                     // Cloning the smart handle increments refcount without cloning inner `T`.
                     None
@@ -904,6 +985,7 @@ impl<'a> MonoCtx<'a> {
             | Type::Channel(_)
             | Type::Sender(_)
             | Type::Receiver(_)
+            | Type::Future(_)
             | Type::Arena
             | Type::Void => {
                 Ok(false)
@@ -1253,6 +1335,8 @@ impl<'a> MonoCtx<'a> {
         self.mono_functions.push(TypedFunction {
             name: func.name.clone(),
             c_name: sig.c_name.clone(),
+            is_async: sig.is_async,
+            future_id: sig.future_id,
             params: sig
                 .params
                 .iter()
@@ -1407,6 +1491,8 @@ impl<'a> MonoCtx<'a> {
         self.mono_functions.push(TypedFunction {
             name: method.name.clone(),
             c_name: sig.c_name.clone(),
+            is_async: sig.is_async,
+            future_id: sig.future_id,
             params: sig
                 .params
                 .iter()
@@ -1575,12 +1661,55 @@ impl<'a> MonoCtx<'a> {
             None => Type::Void,
         };
 
+        let mut future_id = None;
+        let mut async_out_ty = None;
+        let final_return_type = if func.is_async {
+            for p in &params {
+                match p {
+                    FuncParamSig::Callback { name, .. } => {
+                        return Err(err(
+                            func.span,
+                            &format!("task fun cannot take scoped callback parameter '{name}'"),
+                        ));
+                    }
+                    FuncParamSig::Value { mode, name, ty } => {
+                        if *mode == ParamMode::Mut || (*mode == ParamMode::In && !ty.is_copy()) {
+                            return Err(err(
+                                func.span,
+                                &format!(
+                                    "task fun parameter '{name}' cannot be borrowed across `wait` (use 'move' or a Copy type)"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            let fid = FutureId(self.mono_futures.len());
+            let fut_c = format!("Async_{c_name}");
+            let disp = format!("Task<{}>", self.format_type(return_type));
+            self.mono_futures.push(MonoFutureDef {
+                id: fid,
+                c_name: fut_c,
+                display_name: disp,
+                out_ty: return_type,
+                kind: FutureKind::User,
+            });
+            future_id = Some(fid);
+            async_out_ty = Some(return_type);
+            Type::Future(fid)
+        } else {
+            return_type
+        };
+
         Ok(FuncSig {
             c_name,
             has_self,
             self_mode,
             params,
-            return_type,
+            return_type: final_return_type,
+            is_async: func.is_async,
+            future_id,
+            async_out_ty,
         })
     }
 
@@ -1607,6 +1736,7 @@ impl<'a> MonoCtx<'a> {
             Channel(usize),
             Sender(usize),
             Receiver(usize),
+            Future(usize),
         }
 
         fn dfs(
@@ -1633,6 +1763,7 @@ impl<'a> MonoCtx<'a> {
                         Node::Channel(_) => "Channel",
                         Node::Sender(_) => "Sender",
                         Node::Receiver(_) => "Receiver",
+                        Node::Future(_) => "Task",
                     };
                     return Err(format!(
                         "recursive type definition '{name}' has infinite size by value"
@@ -1659,6 +1790,7 @@ impl<'a> MonoCtx<'a> {
                             Type::Channel(cc) => dfs(Node::Channel(cc.0), structs, enums, state, order)?,
                             Type::Sender(sc) => dfs(Node::Sender(sc.0), structs, enums, state, order)?,
                             Type::Receiver(rc) => dfs(Node::Receiver(rc.0), structs, enums, state, order)?,
+                            Type::Future(fc) => dfs(Node::Future(fc.0), structs, enums, state, order)?,
                             _ => {}
                         }
                     }
@@ -1707,6 +1839,9 @@ impl<'a> MonoCtx<'a> {
                                 }
                                 Type::Receiver(rc) => {
                                     dfs(Node::Receiver(rc.0), structs, enums, state, order)?
+                                }
+                                Type::Future(fc) => {
+                                    dfs(Node::Future(fc.0), structs, enums, state, order)?
                                 }
                                 _ => {}
                             }
@@ -1763,6 +1898,10 @@ impl<'a> MonoCtx<'a> {
                 Node::Receiver(i) => {
                     state.insert(node, Visit::Done);
                     order.push(TypeDecl::Receiver(ReceiverId(i)));
+                }
+                Node::Future(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::Future(FutureId(i)));
                 }
             }
             Ok(())

@@ -1509,6 +1509,7 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 | Type::Channel(_)
                 | Type::Sender(_)
                 | Type::Receiver(_)
+                | Type::Future(_)
                 | Type::ArenaRef(_) => {
                     unreachable!("typecheck rejects unsupported types in println")
                 }
@@ -1688,6 +1689,64 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 let vname = &e.variants[*variant_idx].name;
                 format!("(({expr_c}).payload.v_{vname}.f{field_idx})")
             }
+        }
+        IrExprKind::Await { .. } => {
+            unreachable!("`.await` is lowered inside async_emit")
+        }
+        IrExprKind::BlockOn { future, future_id } => {
+            let fut_c = emit_expr(future, program);
+            let fut = &program.futures[future_id.0];
+            let fc = &fut.c_name;
+            if fut.out_ty == Type::Void {
+                format!(
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); __noor_next_wake_ms = -1LL; while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf)) break; __noor_reactor_wait(); }} __noor_reactor_drain_tasks(); }}))"
+                )
+            } else {
+                let out_c = c_type(fut.out_ty, program);
+                format!(
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); {out_c} __bout; __noor_next_wake_ms = -1LL; while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf, &__bout)) break; __noor_reactor_wait(); }} __noor_reactor_drain_tasks(); __bout; }}))"
+                )
+            }
+        }
+        IrExprKind::YieldNow { future_id } => {
+            let fc = &program.futures[future_id.0].c_name;
+            format!("((noor_{fc}){{ .__state = 0 }})")
+        }
+        IrExprKind::SleepMs { ms, future_id } => {
+            let fc = &program.futures[future_id.0].c_name;
+            let ms_c = emit_expr(ms, program);
+            format!("((noor_{fc}){{ .__state = 0, .ms = ({ms_c}), .deadline_ms = 0LL }})")
+        }
+        IrExprKind::JoinFutures {
+            f1,
+            f2,
+            future_id,
+            ..
+        } => {
+            let fc = &program.futures[future_id.0].c_name;
+            let f1_c = emit_expr(f1, program);
+            let f2_c = emit_expr(f2, program);
+            format!(
+                "((noor_{fc}){{ .__state = 0, .d1 = 0, .d2 = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
+            )
+        }
+        IrExprKind::SelectFutures {
+            f1,
+            f2,
+            future_id,
+            ..
+        } => {
+            let fc = &program.futures[future_id.0].c_name;
+            let f1_c = emit_expr(f1, program);
+            let f2_c = emit_expr(f2, program);
+            format!(
+                "((noor_{fc}){{ .__state = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
+            )
+        }
+        IrExprKind::SpawnTask { future, future_id } => {
+            let fc = &program.futures[future_id.0].c_name;
+            let fut_c = emit_expr(future, program);
+            format!("__noor_spawn_{fc}({fut_c})")
         }
     }
 }

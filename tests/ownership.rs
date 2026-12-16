@@ -1051,4 +1051,227 @@ fn asan_or_patterns_and_match_guards() {
     );
 }
 
+#[test]
+fn asan_async_await_and_cancellation_drops() {
+    let out = run_asan_ok(
+        r#"
+            task fun add_ten(x: Int) Int {
+                return x + 10;
+            }
+
+            task fun checked_step(n: Int) Result<Int, String> {
+                if n < 0 {
+                    return Err("neg");
+                }
+                let v = wait add_ten(n);
+                return Ok(v * 2);
+            }
+
+            task fun pipeline(move prefix: String, n: Int) Result<String, String> {
+                let first = wait checked_step(n)?;
+                mut sum = 0;
+                for i in 0..3 {
+                    sum += i;
+                }
+                return Ok(prefix + ":" + (first + sum).to_string());
+            }
+
+            task fun cancel_me(move payload: String) Int {
+                let extra = payload + "-extra";
+                let v = wait add_ten(extra.len());
+                return v;
+            }
+
+            fun main() {
+                match Task.run(pipeline("res", 5)) {
+                    case Ok(s) { println(s); }
+                    case Err(e) { println("ERR:" + e); }
+                }
+                match Task.run(pipeline("bad", -1)) {
+                    case Ok(s) { println(s); }
+                    case Err(e) { println("ERR:" + e); }
+                }
+                // Drop unawaited future with owned String param to verify cancellation cleanup.
+                let _unused = cancel_me("heap-owned-data");
+                println("done");
+            }
+        "#,
+    );
+    assert_eq!(out.trim(), "res:33\nERR:neg\ndone");
+}
+
+#[test]
+fn rejects_invalid_async_await() {
+    assert_compile_fails(
+        "await_outside_async_fun",
+        r#"
+            task fun f() Int { return 1; }
+            fun main() {
+                let _ = wait f();
+            }
+        "#,
+        "task fun",
+    );
+
+    assert_compile_fails(
+        "await_non_future",
+        r#"
+            task fun main_async() Int {
+                return wait 42;
+            }
+            fun main() {}
+        "#,
+        "Task",
+    );
+
+    assert_compile_fails(
+        "async_fun_borrowed_non_copy_param",
+        r#"
+            task fun bad(in s: String) Int {
+                return s.len();
+            }
+            fun main() {}
+        "#,
+        "cannot be borrowed across `wait`",
+    );
+}
+
+#[test]
+fn asan_async_yield_sleep_join_for_and_methods() {
+    let out = run_asan_ok(
+        r#"
+            struct Pair { a: Int, b: Int }
+            struct Worker { id: Int }
+
+            impl Worker {
+                task fun step(move self, delta: Int) Int {
+                    wait Task.yield_now();
+                    return self.id + delta;
+                }
+            }
+
+            task fun task_one(move tx: Sender<String>) {
+                tx.send("a1");
+                wait Task.yield_now();
+                tx.send("a2");
+            }
+
+            task fun task_two(move tx: Sender<String>) {
+                tx.send("b1");
+                wait Task.sleep_ms(5);
+                tx.send("b2");
+            }
+
+            task fun sum_list(move nums: List<Int>, move w: Worker) Int {
+                mut total = 0;
+                for n in nums {
+                    let s = wait w.clone().step(n);
+                    total += s;
+                }
+                let p = Pair { a: wait w.clone().step(1), b: total };
+                return p.a + p.b;
+            }
+
+            task fun orchestrate(move tx: Sender<String>) {
+                let t1 = tx.clone();
+                let t2 = move tx;
+                wait Task.join(task_one(move t1), task_two(move t2));
+            }
+
+            fun main() {
+                let ch = Channel<String>.bounded(8);
+                let tx = ch.sender();
+                let rx = ch.receiver();
+                Task.run(orchestrate(move tx));
+
+                mut got = "";
+                for _ in 0..4 {
+                    match rx.recv() {
+                        case Some(s) {
+                            if got.len() > 0 {
+                                got = got + ",";
+                            }
+                            got = got + s;
+                        }
+                        case None {}
+                    }
+                }
+                println(got);
+
+                let w = Worker { id: 10 };
+                let res = Task.run(sum_list([1, 2, 3], move w));
+                println(res);
+            }
+        "#,
+    );
+    // task_one sends a1, yields -> task_two sends b1, sleeps 5ms -> task_one resumes & sends a2 -> task_two wakes & sends b2
+    // sum_list: (10+1) + (10+2) + (10+3) + (10+1) = 11 + 12 + 13 + 11 = 47
+    assert_eq!(out.trim(), "a1,b1,a2,b2\n47");
+}
+
+#[test]
+fn asan_task_spawn_and_select() {
+    let out = compile_and_run_asan(
+        r#"
+            task fun bg_worker(move tx: Sender<String>, move label: String) {
+                wait Task.yield_now();
+                tx.send(label + ":done");
+            }
+
+            task fun fast_task() {
+                wait Task.yield_now();
+            }
+
+            task fun slow_task_owned(move payload: String) {
+                let kept = payload + "-kept";
+                wait Task.sleep_ms(200);
+                if kept.len() < 0 {
+                    println(kept);
+                }
+            }
+
+            task fun run_all(move tx: Sender<String>) Int {
+                let tx2 = tx.clone();
+                Task.spawn(bg_worker(move tx, "w1"));
+                Task.spawn(bg_worker(move tx2, "w2"));
+
+                let win1 = wait Task.select(fast_task(), slow_task_owned("drop-second"));
+                let win2 = wait Task.select(slow_task_owned("drop-first"), fast_task());
+
+                wait Task.sleep_ms(10);
+                return win1 * 10 + win2;
+            }
+
+            fun main() {
+                let ch: Channel<String> = Channel.new();
+                let tx = ch.sender();
+                let rx = ch.receiver();
+
+                let sel = Task.run(run_all(move tx));
+                println(sel);
+
+                mut count = 0;
+                for _ in 0..2 {
+                    match rx.recv() {
+                        case Some(s) {
+                            if s == "w1:done" || s == "w2:done" {
+                                count += 1;
+                            }
+                        }
+                        case None {}
+                    }
+                }
+                println(count);
+            }
+        "#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1\n2");
+}
+
+
 
