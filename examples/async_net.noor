@@ -1,0 +1,67 @@
+import "std/net";
+
+task fun client_task(port: Int, move tx: Sender<String>) {
+    wait Task.yield_now();
+    match net.AsyncTcpStream.connect("127.0.0.1", port) {
+        case Ok(mut conn) {
+            let _ = wait net.async_write(conn.fd, "ping");
+            match wait net.async_read(conn.fd, 64) {
+                case Ok(reply) { tx.send(move reply); }
+                case Err(e) { tx.send("client-read-err:" + e); }
+            }
+            conn.close();
+        }
+        case Err(e) {
+            tx.send("connect-err:" + e);
+        }
+    }
+}
+
+task fun server_task(listen_fd: Int, port: Int, move tx: Sender<String>) String {
+    Task.spawn(client_task(port, move tx));
+    match wait net.async_accept(listen_fd) {
+        case Ok(mut peer) {
+            match wait net.async_read(peer.fd, 64) {
+                case Ok(req) {
+                    let _ = wait net.async_write(peer.fd, "pong:" + req);
+                    peer.close();
+                    wait Task.sleep_ms(25);
+                    return req;
+                }
+                case Err(e) {
+                    peer.close();
+                    return "accept-read-err:" + e;
+                }
+            }
+        }
+        case Err(e) {
+            return "accept-err:" + e;
+        }
+    }
+}
+
+fun main() {
+    let tag: UInt8 = 7;
+    let scaled: Int16 = (tag as Int16) * 6;
+    println(scaled);
+
+    match net.AsyncTcpListener.bind("127.0.0.1", 0) {
+        case Ok(mut listener) {
+            match listener.local_port() {
+                case Ok(port) {
+                    let ch: Channel<String> = Channel.new();
+                    let tx = ch.sender();
+                    let rx = ch.receiver();
+                    println(Task.run(server_task(listener.fd, port, move tx)));
+                    match rx.recv() {
+                        case Some(msg) { println(msg); }
+                        case None { println("no-client-msg"); }
+                    }
+                }
+                case Err(e) { println("port-err:" + e); }
+            }
+            listener.close();
+        }
+        case Err(e) { println("bind-err:" + e); }
+    }
+}

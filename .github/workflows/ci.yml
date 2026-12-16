@@ -23,6 +23,7 @@ jobs:
         run: |
           cargo run -- run examples/hello.noor
           cargo run -- run examples/concurrency.noor
+          cargo run -- run examples/async_net.noor
           cargo run -- build --release examples/pool_graph.noor
 
   macos:
@@ -34,18 +35,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run unit tests
         run: cargo test --lib
-      - name: Run ASan/UBSan ownership & container suites
+      - name: Run ASan/UBSan ownership, container & stdlib suites
         run: |
           cargo test --test ownership
           cargo test --test containers
+          cargo test --test stdlib_and_ffi
       - name: Smoke-test CLI examples with Apple Clang
         run: |
           cargo run -- run --cc clang examples/hello.noor
           cargo run -- run --cc clang examples/concurrency.noor
+          cargo run -- run --cc clang examples/async_net.noor
           cargo run -- build --release --cc clang examples/pool_graph.noor
 
   windows:
-    name: Windows (Unit + Win32 Threads + MinGW Examples)
+    name: Windows (Unit + Win32 Threads + WSAPoll Async + MinGW)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -53,9 +56,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run unit tests
         run: cargo test --lib
-      - name: Smoke-test CLI examples (Win32 threads + MinGW gcc)
+      - name: Smoke-test CLI examples (Win32 threads, WSAPoll async & MinGW gcc)
         shell: bash
         run: |
           cargo run -- run --cc gcc examples/hello.noor
           cargo run -- run --cc gcc examples/concurrency.noor
-          cargo run -- run --cc gcc examples/pool_graph.noor
+          cargo run -- run --cc gcc examples/async_net.noor
+          cargo run -- build --release --cc gcc examples/pool_graph.noor
