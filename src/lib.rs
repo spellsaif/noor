@@ -5,6 +5,7 @@ pub mod codegen;
 pub mod diag;
 pub mod ir;
 pub mod lexer;
+pub mod manifest;
 pub mod module;
 pub mod parser;
 pub mod tcc;
@@ -61,4 +62,94 @@ pub fn load_program_from_file_with_options(
     opts: &module::LoadOptions,
 ) -> Result<ast::Program, String> {
     module::load_program_from_file_with_options(entry_path, opts)
+}
+
+/// Compiles all `test "name" { ... }` blocks in `program` into an executable test runner.
+pub fn compile_tests_to_c(
+    program: &ast::Program,
+    emit_restrict: bool,
+) -> Result<(String, usize), String> {
+    let mut test_prog = program.clone();
+    test_prog.functions.retain(|f| f.name != "main");
+    let count = test_prog.tests.len();
+    let mut main_stmts = Vec::new();
+    let sp = ast::Span { line: 0, col: 0 };
+
+    for (i, tb) in test_prog.tests.iter().enumerate() {
+        let fn_name = format!("__noor_test_{i}");
+        test_prog.functions.push(ast::Function {
+            name: fn_name.clone(),
+            is_async: false,
+            generic_params: Vec::new(),
+            params: Vec::new(),
+            return_type: None,
+            body: tb.body.clone(),
+            span: tb.span,
+        });
+        main_stmts.push(ast::Stmt::Expr {
+            expr: ast::Expr {
+                kind: ast::ExprKind::Call {
+                    callee: fn_name,
+                    type_args: Vec::new(),
+                    args: Vec::new(),
+                },
+                span: sp,
+            },
+            span: sp,
+        });
+        main_stmts.push(ast::Stmt::Expr {
+            expr: ast::Expr {
+                kind: ast::ExprKind::Call {
+                    callee: "println".to_string(),
+                    type_args: Vec::new(),
+                    args: vec![ast::CallArg {
+                        mode: ast::ArgMode::In,
+                        expr: ast::Expr {
+                            kind: ast::ExprKind::String(format!("test {} ... ok", tb.name)),
+                            span: sp,
+                        },
+                        span: sp,
+                    }],
+                },
+                span: sp,
+            },
+            span: sp,
+        });
+    }
+
+    main_stmts.push(ast::Stmt::Expr {
+        expr: ast::Expr {
+            kind: ast::ExprKind::Call {
+                callee: "println".to_string(),
+                type_args: Vec::new(),
+                args: vec![ast::CallArg {
+                    mode: ast::ArgMode::In,
+                    expr: ast::Expr {
+                        kind: ast::ExprKind::String(format!(
+                            "test result: ok. {count} passed; 0 failed"
+                        )),
+                        span: sp,
+                    },
+                    span: sp,
+                }],
+            },
+            span: sp,
+        },
+        span: sp,
+    });
+
+    test_prog.functions.push(ast::Function {
+        name: "main".to_string(),
+        is_async: false,
+        generic_params: Vec::new(),
+        params: Vec::new(),
+        return_type: None,
+        body: ast::Block {
+            statements: main_stmts,
+        },
+        span: sp,
+    });
+
+    let (c_code, _) = compile_program_to_c_with_options(&test_prog, emit_restrict)?;
+    Ok((c_code, count))
 }

@@ -54,6 +54,7 @@ pub(super) fn any_ir_expr_matches(expr: &IrExpr, pred: &dyn Fn(&IrExpr) -> bool)
         | IrExprKind::Cast { expr: base, .. }
         | IrExprKind::Clone { expr: base }
         | IrExprKind::Println { arg: base }
+        | IrExprKind::Assert { cond: base, .. }
         | IrExprKind::StringLen { expr: base }
         | IrExprKind::ListLen { expr: base }
         | IrExprKind::SpanStart { expr: base }
@@ -727,6 +728,7 @@ pub(super) fn uses_string_or_list(program: &IrProgram) -> bool {
         || !program.rwlocks.is_empty()
         || !program.threads.is_empty()
         || !program.channels.is_empty()
+        || program_has_expr(program, &|e| matches!(e.kind, IrExprKind::Assert { .. }))
         || !program.arena_refs.is_empty()
         || uses_span(program)
         || uses_arena(program)
@@ -747,6 +749,7 @@ pub(super) fn uses_span(program: &IrProgram) -> bool {
         | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
+        | IrExprKind::Assert { cond: base, .. }
             | IrExprKind::StringLen { expr: base }
             | IrExprKind::ListLen { expr: base }
             | IrExprKind::SpanStart { expr: base }
@@ -948,6 +951,7 @@ pub(super) fn uses_string(program: &IrProgram) -> bool {
         | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
+        | IrExprKind::Assert { cond: base, .. }
             | IrExprKind::StringLen { expr: base }
             | IrExprKind::ListLen { expr: base } => expr_has_str(base),
             IrExprKind::ListLit { items, .. } => items.iter().any(expr_has_str),
@@ -1190,6 +1194,7 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
             | IrExprKind::Unary { expr: base, .. }
         | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Println { arg: base }
+        | IrExprKind::Assert { cond: base, .. }
             | IrExprKind::StringLen { expr: base }
             | IrExprKind::ListLen { expr: base } => scan_expr(base, program, set),
             IrExprKind::ListLit { items, .. } => {

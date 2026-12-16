@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use crate::ast::{
     Block, CallArg, EnumDef, Expr, ExprKind, ExternFunc, FieldDef, Function, GenericParam,
     ImplBlock, ImportBinding, MatchArm, Param, Pattern, PatternKind, Program, Span, Stmt, StructDef,
-    StructFieldInit, TraitDef, TraitMethodSig, TypeRef, TypeRefKind, VariantDef,
+    StructFieldInit, TestBlock, TraitDef, TraitMethodSig, TypeRef, TypeRefKind, VariantDef,
 };
 use crate::{lexer, parser};
 
 #[derive(Debug, Clone, Default)]
 pub struct LoadOptions {
     pub stdlib_dir: Option<PathBuf>,
+    pub pkg_entries: HashMap<String, PathBuf>,
+    pub pkg_dirs: HashMap<String, PathBuf>,
 }
 
 const EMBEDDED_STD: &[(&str, &str)] = &[
@@ -156,6 +158,27 @@ fn normalize_std_name(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn resolve_package_import(raw: &str, opts: &LoadOptions) -> Option<PathBuf> {
+    if raw.ends_with(".noor") || raw.starts_with("./") || raw.starts_with("../") {
+        return None;
+    }
+    if let Some((pkg, rest)) = raw.split_once('/') {
+        let dir = opts.pkg_dirs.get(pkg)?;
+        let rel = rest.strip_suffix(".noor").unwrap_or(rest);
+        let in_src = dir.join("src").join(format!("{rel}.noor"));
+        if in_src.is_file() {
+            return Some(in_src);
+        }
+        let in_root = dir.join(format!("{rel}.noor"));
+        if in_root.is_file() {
+            return Some(in_root);
+        }
+        None
+    } else {
+        opts.pkg_entries.get(raw).cloned()
+    }
+}
+
 fn resolve_std_file_in_dir(dir: &Path, rel: &str, source_name: &str) -> Result<PathBuf, String> {
     let candidate = dir.join(format!("{rel}.noor"));
     if candidate.is_file() {
@@ -202,6 +225,8 @@ fn parse_and_recurse(
     for imp in &prog.imports {
         let dep_idx = if let Some(std_name) = imp.path.strip_prefix("std/") {
             load_std_module(std_name, opts, stack, index_by_id, modules)
+        } else if let Some(pkg_path) = resolve_package_import(&imp.path, opts) {
+            load_disk_module(&pkg_path, opts, stack, index_by_id, modules)
         } else if let Some(base) = &base_dir {
             let dep_path = base.join(&imp.path);
             load_disk_module(&dep_path, opts, stack, index_by_id, modules)
@@ -520,6 +545,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
         enums: Vec::new(),
         impls: Vec::new(),
         functions: Vec::new(),
+        tests: Vec::new(),
     };
     let mut seen_externs: HashMap<String, ExternFunc> = HashMap::new();
 
@@ -666,6 +692,19 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
             let new_name = mangle(&f.name);
             out.functions
                 .push(scope.rewrite_function(f, &empty, &new_name, &m.label)?);
+        }
+
+        if idx == entry_idx {
+            let empty = HashSet::new();
+            for tb in &m.program.tests {
+                let mut locals = HashSet::new();
+                let body = scope.rewrite_block(&tb.body, &empty, &mut locals, &m.label)?;
+                out.tests.push(TestBlock {
+                    name: tb.name.clone(),
+                    body,
+                    span: tb.span,
+                });
+            }
         }
     }
 

@@ -209,6 +209,7 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         | IrExprKind::Cast { expr: base, .. }
         | IrExprKind::Clone { expr: base }
         | IrExprKind::Println { arg: base }
+        | IrExprKind::Assert { cond: base, .. }
         | IrExprKind::StringLen { expr: base }
         | IrExprKind::IntToString { expr: base }
         | IrExprKind::ListLen { expr: base } => verify_expr(base, program, ctx)?,

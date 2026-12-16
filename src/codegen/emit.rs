@@ -1542,6 +1542,11 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
                 }
             }
         }
+        IrExprKind::Assert { cond, msg } => {
+            let cond_c = emit_expr(cond, program);
+            let msg_lit = emit_c_string_literal(msg);
+            format!("(__extension__ ({{ if (NOOR_UNLIKELY(!({cond_c}))) noor_panic({msg_lit}); }}))")
+        }
         IrExprKind::StringByteAt { s, index } => {
             let s_ptr = emit_place_or_temp_addr(s, program);
             let idx_c = emit_expr(index, program);

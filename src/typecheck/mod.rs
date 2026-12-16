@@ -873,6 +873,10 @@ pub enum TypedExprKind {
     Println {
         arg: Box<TypedExpr>,
     },
+    Assert {
+        cond: Box<TypedExpr>,
+        msg: String,
+    },
     StringByteAt {
         s: Box<TypedExpr>,
         index: Box<TypedExpr>,

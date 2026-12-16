@@ -86,6 +86,7 @@ impl Parser {
         let mut enums = Vec::new();
         let mut impls = Vec::new();
         let mut functions = Vec::new();
+        let mut tests = Vec::new();
 
         while self.peek().kind != TokenKind::Eof {
             match self.peek().kind {
@@ -96,10 +97,17 @@ impl Parser {
                 TokenKind::Enum => enums.push(self.parse_enum_def()?),
                 TokenKind::Impl => impls.push(self.parse_impl_block()?),
                 TokenKind::Fun | TokenKind::Task => functions.push(self.parse_function()?),
+                TokenKind::Ident(ref s)
+                    if s == "test"
+                        && self.pos + 1 < self.tokens.len()
+                        && matches!(self.tokens[self.pos + 1].kind, TokenKind::String(_)) =>
+                {
+                    tests.push(self.parse_test_block()?);
+                }
                 ref other => {
                     let tok = self.peek();
                     return Err(format!(
-                        "line {}, col {}: expected top-level 'import', 'extern', 'trait', 'struct', 'enum', 'impl', or 'fun', found {:?}",
+                        "line {}, col {}: expected top-level 'import', 'extern', 'trait', 'struct', 'enum', 'impl', 'fun', or 'test', found {:?}",
                         tok.line, tok.col, other
                     ));
                 }
@@ -114,7 +122,31 @@ impl Parser {
             enums,
             impls,
             functions,
+            tests,
         })
+    }
+
+    fn parse_test_block(&mut self) -> Result<crate::ast::TestBlock, String> {
+        let kw = self.advance(); // consume contextual 'test'
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        let name = match self.peek().kind.clone() {
+            TokenKind::String(s) => {
+                self.advance();
+                s
+            }
+            other => {
+                let tok = self.peek();
+                return Err(format!(
+                    "line {}, col {}: expected test name string literal, found {:?}",
+                    tok.line, tok.col, other
+                ));
+            }
+        };
+        let body = self.parse_block()?;
+        Ok(crate::ast::TestBlock { name, body, span })
     }
 
     fn parse_import_decl(&mut self) -> Result<ImportDecl, String> {
