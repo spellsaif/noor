@@ -183,6 +183,7 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
         | IrExprKind::Println { arg: e }
+        | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::StringLen { expr: e }
         | IrExprKind::IntToString { expr: e }
         | IrExprKind::ListLen { expr: e }
@@ -805,6 +806,7 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::Clone { expr: e }
             | IrExprKind::FieldAccess { base: e, .. }
             | IrExprKind::Println { arg: e }
+        | IrExprKind::Assert { cond: e, .. }
             | IrExprKind::StringLen { expr: e }
             | IrExprKind::IntToString { expr: e }
             | IrExprKind::ListLen { expr: e }
@@ -1430,6 +1432,7 @@ fn expr_has_await(expr: &IrExpr) -> bool {
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
         | IrExprKind::Println { arg: e }
+        | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::StringLen { expr: e }
         | IrExprKind::IntToString { expr: e }
         | IrExprKind::ListLen { expr: e }

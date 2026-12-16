@@ -539,7 +539,8 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::BlockOn { future: e, .. }
         | TypedExprKind::SpawnTask { future: e, .. }
         | TypedExprKind::SleepMs { ms: e, .. }
-        | TypedExprKind::Println { arg: e } => typed_expr_has_try(e),
+        | TypedExprKind::Println { arg: e }
+        | TypedExprKind::Assert { cond: e, .. } => typed_expr_has_try(e),
         TypedExprKind::StringByteAt { s: a, index: b }
         | TypedExprKind::StringWithCstr { s: a, callback: b }
         | TypedExprKind::PtrOffset { ptr: a, bytes: b }

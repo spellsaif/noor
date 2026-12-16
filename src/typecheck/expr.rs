@@ -1217,6 +1217,107 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
+        if callee == "assert" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`assert` does not take generic type arguments"));
+            }
+            if args.len() != 1 {
+                return Err(err(
+                    span,
+                    &format!("`assert` expects 1 argument, found {}", args.len()),
+                ));
+            }
+            if args[0].mode != ArgMode::In {
+                return Err(err(
+                    args[0].span,
+                    "`assert` takes an `in` argument, not `mut` or `move`",
+                ));
+            }
+            let typed_arg = self.check_expr(&args[0].expr, Some(Type::Bool))?;
+            if typed_arg.ty != Type::Bool {
+                return Err(err(
+                    args[0].span,
+                    &format!(
+                        "`assert` requires Bool, found {}",
+                        self.mono.format_type(typed_arg.ty)
+                    ),
+                ));
+            }
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Assert {
+                    cond: Box::new(typed_arg),
+                    msg: format!("assertion failed at line {}, col {}", span.line, span.col),
+                },
+                ty: Type::Void,
+            });
+        }
+
+        if callee == "assert_eq" {
+            if !type_args.is_empty() {
+                return Err(err(span, "`assert_eq` does not take generic type arguments"));
+            }
+            if args.len() != 2 {
+                return Err(err(
+                    span,
+                    &format!("`assert_eq` expects 2 arguments, found {}", args.len()),
+                ));
+            }
+            for a in args {
+                if a.mode != ArgMode::In {
+                    return Err(err(
+                        a.span,
+                        "`assert_eq` takes `in` arguments, not `mut` or `move`",
+                    ));
+                }
+            }
+            let tl = self.check_expr(&args[0].expr, None)?;
+            let tr = self.check_expr(&args[1].expr, Some(tl.ty))?;
+            if tl.ty != tr.ty {
+                return Err(err(
+                    span,
+                    &format!(
+                        "`assert_eq` type mismatch: {} vs {}",
+                        self.mono.format_type(tl.ty),
+                        self.mono.format_type(tr.ty)
+                    ),
+                ));
+            }
+            if !tl.ty.is_numeric()
+                && !matches!(
+                    tl.ty,
+                    Type::Bool
+                        | Type::String
+                        | Type::Span
+                        | Type::Ptr
+                        | Type::ArenaRef(_)
+                        | Type::Handle(_)
+                )
+            {
+                return Err(err(
+                    span,
+                    &format!(
+                        "`assert_eq` not supported for {}",
+                        self.mono.format_type(tl.ty)
+                    ),
+                ));
+            }
+            let eq_expr = TypedExpr {
+                kind: TypedExprKind::Binary {
+                    left: Box::new(tl),
+                    op: BinaryOp::Eq,
+                    right: Box::new(tr),
+                },
+                ty: Type::Bool,
+            };
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Assert {
+                    cond: Box::new(eq_expr),
+                    msg: format!("assert_eq failed at line {}, col {}", span.line, span.col),
+                },
+                ty: Type::Void,
+            });
+        }
+
         if callee == "read_file" {
             if !type_args.is_empty() {
                 return Err(err(span, "`read_file` does not take generic type arguments"));

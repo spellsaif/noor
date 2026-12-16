@@ -1089,6 +1089,7 @@ pub(super) fn find_map_remove_enum(map_id: MapId, program: &IrProgram) -> Option
             | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
+            | IrExprKind::Assert { cond: base, .. }
             | IrExprKind::StringLen { expr: base }
             | IrExprKind::ListLen { expr: base }
             | IrExprKind::MapLen { expr: base } => in_expr(base, map_id),
@@ -1365,6 +1366,7 @@ pub(super) fn find_pool_remove_enum(pool_id: PoolId, program: &IrProgram) -> Opt
             | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
+            | IrExprKind::Assert { cond: base, .. }
             | IrExprKind::StringLen { expr: base }
             | IrExprKind::ListLen { expr: base }
             | IrExprKind::MapLen { expr: base }

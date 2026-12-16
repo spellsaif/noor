@@ -573,6 +573,10 @@ pub enum IrExprKind {
     Println {
         arg: Box<IrExpr>,
     },
+    Assert {
+        cond: Box<IrExpr>,
+        msg: String,
+    },
     StringByteAt {
         s: Box<IrExpr>,
         index: Box<IrExpr>,

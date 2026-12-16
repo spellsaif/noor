@@ -2410,6 +2410,13 @@ impl<'a> LowerCtx<'a> {
                     arg: Box::new(ir_arg),
                 }
             }
+            TypedExprKind::Assert { cond, msg } => {
+                let ir_cond = self.lower_expr(cond, false, pre, post_writes, temp_drops)?;
+                IrExprKind::Assert {
+                    cond: Box::new(ir_cond),
+                    msg: msg.clone(),
+                }
+            }
 
             TypedExprKind::StringByteAt { s, index } => {
                 let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;

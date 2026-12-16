@@ -5,6 +5,13 @@ pub struct Span {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TestBlock {
+    pub name: String,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub externs: Vec<ExternFunc>,
@@ -13,6 +20,7 @@ pub struct Program {
     pub enums: Vec<EnumDef>,
     pub impls: Vec<ImplBlock>,
     pub functions: Vec<Function>,
+    pub tests: Vec<TestBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

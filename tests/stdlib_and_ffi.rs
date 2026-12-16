@@ -540,6 +540,7 @@ fn asan_std_http_server_and_net_client_loopback() {
         &entry_path,
         &noor::module::LoadOptions {
             stdlib_dir: Some(std::path::PathBuf::from("std")),
+            ..Default::default()
         },
     )
     .expect("load std/http via explicit stdlib_dir");

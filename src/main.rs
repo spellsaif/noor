@@ -1,7 +1,8 @@
 use noor::{
-    codegen,
+    codegen, compile_tests_to_c,
     diag::{Diagnostic, ErrorFormat},
     ir, lexer, load_program_from_file_with_options,
+    manifest::{ResolvedProject, find_manifest, resolve_project},
     module::LoadOptions,
     typecheck,
 };
@@ -21,8 +22,17 @@ enum Allocator {
 }
 
 enum Mode {
+    Init,
     Tokens,
     Ast,
+    Test {
+        release: bool,
+        asan: bool,
+        no_restrict: bool,
+        allocator: Allocator,
+        cc: Option<String>,
+        links: Vec<String>,
+    },
     Build {
         release: bool,
         debug: bool,
@@ -71,10 +81,10 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, String), String> {
+fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Option<String>), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor> [-- <args>...]\n  {0} build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... <file.noor>\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
+            "Usage:\n  {0} init [dir]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]\n  {0} build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} test [--asan] [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
             args[0]
         )
     };
@@ -85,7 +95,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Str
 
     let mut idx = 1;
     let mut subcmd = "build";
-    if matches!(args[idx].as_str(), "run" | "build") {
+    if matches!(args[idx].as_str(), "run" | "build" | "test" | "init") {
         subcmd = args[idx].as_str();
         idx += 1;
     }
@@ -93,6 +103,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Str
     let mut inspect_mode: Option<&str> = None;
     let mut release = false;
     let mut debug = false;
+    let mut asan = false;
     let mut no_restrict = false;
     let mut error_format = ErrorFormat::Text;
     let mut allocator = Allocator::System;
@@ -112,6 +123,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Str
             "--ast" => inspect_mode = Some("ast"),
             "--release" => release = true,
             "--debug" | "-g" => debug = true,
+            "--asan" => asan = true,
             "--no-restrict" => no_restrict = true,
             "--error-format" => {
                 idx += 1;
@@ -179,10 +191,23 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Str
         idx += 1;
     }
 
-    let path = input_path.ok_or_else(usage)?;
+    if subcmd == "init" {
+        return Ok((Mode::Init, stdlib_dir, error_format, input_path));
+    }
+    if inspect_mode.is_some() && input_path.is_none() {
+        return Err(usage());
+    }
     let mode = match inspect_mode {
         Some("tokens") => Mode::Tokens,
         Some("ast") => Mode::Ast,
+        _ if subcmd == "test" => Mode::Test {
+            release,
+            asan,
+            no_restrict,
+            allocator,
+            cc,
+            links,
+        },
         _ if subcmd == "run" => Mode::Run {
             release,
             debug,
@@ -202,12 +227,226 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Str
         },
     };
 
-    Ok((mode, stdlib_dir, error_format, path))
+    Ok((mode, stdlib_dir, error_format, input_path))
+}
+
+fn cmd_init(target_dir: Option<&str>) -> Result<u8, Diagnostic> {
+    let dir = PathBuf::from(target_dir.unwrap_or("."));
+    let src_dir = dir.join("src");
+    let tests_dir = dir.join("tests");
+    fs::create_dir_all(&src_dir)
+        .map_err(|e| Diagnostic::error(format!("failed to create '{}': {e}", src_dir.display())))?;
+    fs::create_dir_all(&tests_dir).map_err(|e| {
+        Diagnostic::error(format!("failed to create '{}': {e}", tests_dir.display()))
+    })?;
+
+    let pkg_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty() && *s != ".")
+        .unwrap_or("noor_app");
+
+    let manifest_path = dir.join("noor.toml");
+    if !manifest_path.exists() {
+        let toml = format!(
+            "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.noor\"\n\n[build]\nrelease = false\n\n[dependencies]\n"
+        );
+        fs::write(&manifest_path, toml)
+            .map_err(|e| Diagnostic::error(format!("failed to write noor.toml: {e}")))?;
+    }
+
+    let main_path = src_dir.join("main.noor");
+    if !main_path.exists() {
+        let main_src = "fun add(a: Int, b: Int) Int {\n    return a + b;\n}\n\nfun main() {\n    println(\"Hello from Noor!\");\n}\n";
+        fs::write(&main_path, main_src)
+            .map_err(|e| Diagnostic::error(format!("failed to write src/main.noor: {e}")))?;
+    }
+
+    let test_path = tests_dir.join("basic.noor");
+    if !test_path.exists() {
+        let test_src = "test \"basic arithmetic\" {\n    assert_eq(2 + 2, 4);\n    assert(10 > 3);\n}\n";
+        fs::write(&test_path, test_src)
+            .map_err(|e| Diagnostic::error(format!("failed to write tests/basic.noor: {e}")))?;
+    }
+
+    println!("Initialized Noor project in '{}'", dir.display());
+    Ok(0)
+}
+
+fn load_project_context(input_path: Option<&str>) -> Result<Option<ResolvedProject>, String> {
+    let start_dir = if let Some(p) = input_path {
+        let pb = PathBuf::from(p);
+        if pb.is_dir() {
+            pb
+        } else {
+            pb.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.to_path_buf())
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        }
+    } else {
+        env::current_dir().map_err(|e| format!("failed to read current directory: {e}"))?
+    };
+    if let Some(manifest_path) = find_manifest(&start_dir) {
+        Ok(Some(resolve_project(&manifest_path)?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic> {
-    let (mode, stdlib_dir, error_format, input_path) =
+    let (mode, stdlib_dir, error_format, input_opt) =
         parse_cli(args).map_err(Diagnostic::error)?;
+
+    if matches!(mode, Mode::Init) {
+        return cmd_init(input_opt.as_deref());
+    }
+
+    let project = load_project_context(input_opt.as_deref()).map_err(Diagnostic::error)?;
+    let mut load_opts = LoadOptions {
+        stdlib_dir,
+        pkg_entries: Default::default(),
+        pkg_dirs: Default::default(),
+    };
+    let mut extra_c_sources: Vec<PathBuf> = Vec::new();
+    let mut extra_c_includes: Vec<PathBuf> = Vec::new();
+    let mut manifest_links: Vec<String> = Vec::new();
+    let mut manifest_cc: Option<String> = None;
+    let mut manifest_release = false;
+    let mut manifest_alloc: Option<Allocator> = None;
+
+    if let Some(proj) = &project {
+        load_opts.pkg_entries = proj.pkg_entries.clone();
+        load_opts.pkg_dirs = proj.pkg_dirs.clone();
+        extra_c_sources = proj.c_sources.clone();
+        extra_c_includes = proj.c_includes.clone();
+        manifest_links = proj.links.clone();
+        if let Some(m) = &proj.manifest {
+            manifest_cc = m.build.cc.clone();
+            manifest_release = m.build.release;
+            if load_opts.stdlib_dir.is_none() {
+                load_opts.stdlib_dir = m.build.stdlib.clone();
+            }
+            if let Some(al) = m.build.allocator.as_deref() {
+                manifest_alloc = match al {
+                    "system" => Some(Allocator::System),
+                    "jemalloc" => Some(Allocator::Jemalloc),
+                    "tcmalloc" => Some(Allocator::Tcmalloc),
+                    "mimalloc" => Some(Allocator::Mimalloc),
+                    other => {
+                        return Err(Diagnostic::error(format!(
+                            "unknown allocator '{other}' in noor.toml"
+                        )));
+                    }
+                };
+            }
+        }
+    }
+
+    if let Mode::Test {
+        release,
+        asan,
+        no_restrict,
+        allocator,
+        cc,
+        links,
+    } = mode
+    {
+        let mut test_files: Vec<PathBuf> = Vec::new();
+        if let Some(p) = &input_opt {
+            test_files.push(PathBuf::from(p));
+        } else if let Some(proj) = &project {
+            if proj.entry_path.is_file() {
+                test_files.push(proj.entry_path.clone());
+            }
+            let tests_dir = proj.root_dir.join("tests");
+            if tests_dir.is_dir() {
+                let mut entries: Vec<PathBuf> = fs::read_dir(&tests_dir)
+                    .map_err(|e| Diagnostic::error(format!("failed to read tests/: {e}")))?
+                    .filter_map(|e| e.ok().map(|de| de.path()))
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("noor"))
+                    .collect();
+                entries.sort();
+                test_files.extend(entries);
+            }
+        } else {
+            return Err(Diagnostic::error(
+                "no test file given and no 'noor.toml' found in current directory".to_string(),
+            ));
+        }
+
+        let mut all_links = manifest_links;
+        all_links.extend(links);
+        let eff_cc = cc.or(manifest_cc);
+        let eff_alloc = if allocator == Allocator::System {
+            manifest_alloc.unwrap_or(Allocator::System)
+        } else {
+            allocator
+        };
+        let eff_release = release || manifest_release;
+
+        fs::create_dir_all("build")
+            .map_err(|e| Diagnostic::error(format!("Could not create 'build' directory: {e}")))?;
+
+        let mut total_tests = 0usize;
+        for (idx, tf) in test_files.iter().enumerate() {
+            let label = tf.display().to_string();
+            let wrap = |e: String| Diagnostic::from_compiler_message(&e, Some(&label));
+            let prog = load_program_from_file_with_options(tf, &load_opts).map_err(wrap)?;
+            if prog.tests.is_empty() {
+                continue;
+            }
+            let (c_code, count) =
+                compile_tests_to_c(&prog, !no_restrict).map_err(wrap)?;
+            total_tests += count;
+            let c_path = format!("build/test_{idx}.c");
+            let bin_path = format!("build/test_{idx}{}", env::consts::EXE_SUFFIX);
+            fs::write(&c_path, &c_code)
+                .map_err(|e| Diagnostic::error(format!("Could not write '{c_path}': {e}")))?;
+            let use_pthread = c_code.contains("<pthread.h>");
+            let use_winsock = c_code.contains("<winsock2.h>");
+            compile_c(
+                &c_code,
+                &c_path,
+                &bin_path,
+                eff_release,
+                asan,
+                asan,
+                !asan,
+                use_pthread,
+                use_winsock,
+                eff_alloc,
+                eff_cc.as_deref(),
+                &all_links,
+                &extra_c_sources,
+                &extra_c_includes,
+            )
+            .map_err(Diagnostic::error)?;
+            let status = Command::new(&bin_path)
+                .status()
+                .map_err(|e| Diagnostic::error(format!("Failed to run '{bin_path}': {e}")))?;
+            if !status.success() {
+                return Ok(status.code().unwrap_or(1).clamp(1, 255) as u8);
+            }
+        }
+        if total_tests == 0 {
+            println!("no `test \"...\" {{ ... }}` blocks found");
+        }
+        return Ok(0);
+    }
+
+    let input_path = match input_opt {
+        Some(p) => p,
+        None => match &project {
+            Some(proj) => proj.entry_path.display().to_string(),
+            None => {
+                return Err(Diagnostic::error(
+                    "no input file specified and no 'noor.toml' found in current directory"
+                        .to_string(),
+                ));
+            }
+        },
+    };
     let wrap_err = |e: String| Diagnostic::from_compiler_message(&e, Some(&input_path));
 
     // Stage 1: Token inspection if requested
@@ -222,11 +461,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     }
 
     // Stage 2: Load & parse entry module plus recursive `import` dependencies
-    let program = load_program_from_file_with_options(
-        Path::new(&input_path),
-        &LoadOptions { stdlib_dir },
-    )
-    .map_err(wrap_err)?;
+    let program = load_program_from_file_with_options(Path::new(&input_path), &load_opts)
+        .map_err(wrap_err)?;
     if matches!(mode, Mode::Ast) {
         println!("{program:#?}");
         return Ok(0);
@@ -308,18 +544,31 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     // Stage 5: C Compiler (C -> native executable)
     let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
 
+    let mut all_links = manifest_links;
+    all_links.extend(links);
+    let eff_release = release || manifest_release;
+    let eff_cc = cc_override.or(manifest_cc);
+    let eff_alloc = if allocator == Allocator::System {
+        manifest_alloc.unwrap_or(Allocator::System)
+    } else {
+        allocator
+    };
+
     compile_c(
         &c_code,
         c_path,
         &bin_path,
-        release,
+        eff_release,
         debug,
+        false,
         should_run,
         use_pthread,
         use_winsock,
-        allocator,
-        cc_override.as_deref(),
-        &links,
+        eff_alloc,
+        eff_cc.as_deref(),
+        &all_links,
+        &extra_c_sources,
+        &extra_c_includes,
     )
     .map_err(Diagnostic::error)?;
 
@@ -385,24 +634,28 @@ fn compile_c(
     bin_path: &str,
     release: bool,
     debug: bool,
+    asan: bool,
     prefer_tcc: bool,
     use_pthread: bool,
     use_winsock: bool,
     allocator: Allocator,
     cc_override: Option<&str>,
     links: &[String],
+    extra_c_sources: &[PathBuf],
+    extra_c_includes: &[PathBuf],
 ) -> Result<(), String> {
     let alloc_args = allocator_link_args(allocator);
+    let can_use_tcc = extra_c_sources.is_empty() && !asan;
     let candidates: Vec<&str> = if let Some(cc) = cc_override {
         vec![cc]
-    } else if prefer_tcc && !release {
+    } else if prefer_tcc && !release && can_use_tcc {
         vec!["tcc", "clang", "gcc"]
     } else {
         vec!["clang", "gcc", "tcc"]
     };
 
     for compiler in candidates {
-        if compiler == "tcc" && noor::tcc::is_available() {
+        if compiler == "tcc" && can_use_tcc && noor::tcc::is_available() {
             return noor::tcc::compile_c_to_exe(
                 c_source,
                 Path::new(bin_path),
@@ -416,7 +669,17 @@ fn compile_c(
         }
 
         let mut cmd = Command::new(compiler);
-        cmd.arg(c_path).args(["-o", bin_path]);
+        cmd.arg(c_path);
+        for src in extra_c_sources {
+            cmd.arg(src);
+        }
+        for inc in extra_c_includes {
+            cmd.arg("-I").arg(inc);
+        }
+        cmd.args(["-o", bin_path]);
+        if asan && compiler != "tcc" {
+            cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"]);
+        }
         if use_pthread && !cfg!(target_os = "windows") {
             cmd.arg("-lpthread");
         }
