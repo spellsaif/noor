@@ -1,0 +1,50 @@
+extern fun noor_time_now_ms() Int;
+extern fun noor_time_monotonic_ms() Int;
+extern fun noor_time_sleep_ms(ms: Int) Void;
+
+struct Instant {
+    start_ms: Int,
+}
+
+impl Instant {
+    fun now() Instant {
+        mut t = 0;
+        unsafe {
+            t = noor_time_monotonic_ms();
+        }
+        return Instant { start_ms: t };
+    }
+
+    fun elapsed_ms(in self) Int {
+        mut now = 0;
+        unsafe {
+            now = noor_time_monotonic_ms();
+        }
+        if now < self.start_ms {
+            return 0;
+        }
+        return now - self.start_ms;
+    }
+}
+
+fun now_ms() Int {
+    mut t = 0;
+    unsafe {
+        t = noor_time_now_ms();
+    }
+    return t;
+}
+
+fun monotonic_ms() Int {
+    mut t = 0;
+    unsafe {
+        t = noor_time_monotonic_ms();
+    }
+    return t;
+}
+
+fun sleep_ms(ms: Int) {
+    unsafe {
+        noor_time_sleep_ms(ms);
+    }
+}

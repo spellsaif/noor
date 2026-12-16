@@ -709,6 +709,110 @@ long long noor_net_tcp_send_nb(int fd, void *buf, noor_usize len) {
     );
 }
 
+pub(super) fn emit_time_runtime(out: &mut String) {
+    out.push_str(
+        r#"#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+long long noor_time_now_ms(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    unsigned long long t = (((unsigned long long)ft.dwHighDateTime) << 32) | (unsigned long long)ft.dwLowDateTime;
+    return (long long)((t - 116444736000000000ULL) / 10000ULL);
+}
+long long noor_time_monotonic_ms(void) {
+    return (long long)GetTickCount64();
+}
+void noor_time_sleep_ms(long long ms) {
+    if (ms > 0) Sleep((DWORD)ms);
+}
+#else
+#include <time.h>
+long long noor_time_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+long long noor_time_monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
+}
+void noor_time_sleep_ms(long long ms) {
+    if (ms > 0) {
+        struct timespec req;
+        req.tv_sec = ms / 1000LL;
+        req.tv_nsec = (ms % 1000LL) * 1000000LL;
+        nanosleep(&req, 0);
+    }
+}
+#endif
+"#,
+    );
+}
+
+pub(super) fn emit_fs_runtime(out: &mut String) {
+    out.push_str(
+        r#"#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <stdio.h>
+int noor_fs_exists(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return attr != INVALID_FILE_ATTRIBUTES ? 1 : 0;
+}
+int noor_fs_is_file(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+int noor_fs_is_dir(const char *path) {
+    DWORD attr = GetFileAttributesA(path);
+    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) ? 1 : 0;
+}
+int noor_fs_mkdir(const char *path) {
+    return _mkdir(path);
+}
+int noor_fs_remove_file(const char *path) {
+    return remove(path);
+}
+int noor_fs_remove_dir(const char *path) {
+    return _rmdir(path);
+}
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#include <stdio.h>
+int noor_fs_exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? 1 : 0;
+}
+int noor_fs_is_file(const char *path) {
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
+int noor_fs_is_dir(const char *path) {
+    struct stat st;
+    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+int noor_fs_mkdir(const char *path) {
+    return mkdir(path, 0755);
+}
+int noor_fs_remove_file(const char *path) {
+    return remove(path);
+}
+int noor_fs_remove_dir(const char *path) {
+    return rmdir(path);
+}
+#endif
+"#,
+    );
+}
+
 pub(super) fn uses_pthread(program: &IrProgram) -> bool {
     !program.mutexes.is_empty()
         || !program.rwlocks.is_empty()

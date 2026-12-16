@@ -932,3 +932,98 @@ fn asan_async_net_loopback() {
     assert_eq!(out.trim(), "ping\npong:ping");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asan_std_path_time_and_fs() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_ptf_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let base_str = dir.to_string_lossy().replace('\\', "/");
+    let entry_path = dir.join("ptf_test.noor");
+    fs::write(
+        &entry_path,
+        format!(
+            r#"
+                import "std/path";
+                import "std/time";
+                import "std/time" {{ Instant }};
+                import "std/fs";
+
+                fun main() {{
+                    let p = path.join("{base_str}", "sub");
+                    let fp = path.join(p, "hello.noor");
+                    println(path.file_name(fp));
+                    println(path.extension(fp));
+                    println(path.stem(fp));
+                    println(path.is_absolute(fp));
+
+                    let inst = Instant.now();
+                    time.sleep_ms(10);
+                    println(inst.elapsed_ms() >= 5);
+                    println(time.now_ms() > 1000000000000);
+
+                    match fs.create_dir(p) {{
+                        case Ok(_) {{}}
+                        case Err(e) {{ println("mkdir-err:" + e); }}
+                    }}
+                    println(fs.is_dir(p));
+                    let _ = write_file(fp, "noor-fs");
+                    println(fs.exists(fp));
+                    println(fs.is_file(fp));
+                    match fs.create_dir(p) {{
+                        case Ok(_) {{ println("unexpected-mkdir"); }}
+                        case Err(_) {{ println("mkdir-dup-err"); }}
+                    }}
+                    match fs.remove_dir(p) {{
+                        case Ok(_) {{ println("unexpected-rmdir"); }}
+                        case Err(_) {{ println("rmdir-nonempty-err"); }}
+                    }}
+                    let _ = fs.remove_file(fp);
+                    let _ = fs.remove_dir(p);
+                    println(fs.exists(p));
+                    println(path.parent("/") == "/");
+                    println(path.is_absolute("C:\\foo\\bar"));
+                    println(path.file_name("a/b/"));
+                    println(path.stem("a/b/c.tar.gz"));
+                }}
+            "#
+        ),
+    )
+    .expect("write ptf_test.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std path/time/fs test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, c_code).expect("write out.c");
+
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            c_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke clang");
+    assert!(
+        cc.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+    let run = Command::new(&bin_path).output().expect("run ptf binary");
+    assert!(
+        run.status.success(),
+        "ptf binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(
+        out.trim(),
+        "hello.noor\nnoor\nhello\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nmkdir-dup-err\nrmdir-nonempty-err\nfalse\ntrue\ntrue\nb\nc.tar"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
