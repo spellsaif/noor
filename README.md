@@ -1,8 +1,10 @@
 # Noor
 
-**Noor** is a statically typed systems programming language with **Scoped Ownership** that compiles to clean, minimal-header C (via bundled TinyCC `libtcc` for instant `noor run`, or `clang`/`gcc -O3` for release builds) across **Linux, macOS, and Windows**.
+**Noor** is a statically typed systems programming language with **Scoped Ownership** that compiles to clean, minimal-header C (via bundled TinyCC `libtcc` for instant `noor run` on Linux, or `clang`/`gcc -O3` across **Linux, macOS, and Windows**).
 
-Its uniqueness comes from solving the systems-language triangle without compromises:
+[Language Specification](./docs/spec.md) · [Ownership Model](./docs/ownership.md) · [Standard Library](./docs/stdlib.md) · [Benchmarks](./benches/RESULTS.md) · [Examples](./examples)
+
+Noor solves the systems-language triangle without compromises:
 - **Zero tracing GC pauses** — deterministic reverse-order `drop()` cleanup (even across `?` error returns and branches via drop flags).
 - **Zero `'a` lifetime annotations** — raw borrows (`in` / `mut`) are strictly scoped to a single function call and can never be stored or returned, making dangling pointers structurally impossible.
 - **Full general-purpose ergonomics** — unlike pure stack/no-heap languages, Noor keeps closures, destructors (`drop`), heap `String`s (with 24-byte SSO), and safe C FFI (`extern fun` inside `unsafe { ... }`).
@@ -207,7 +209,7 @@ fun main() {
 
 ### 4. Strings, Flat Maps, and Non-Escaping Callbacks
 
-- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, `Int.to_string()`, `Ptr.to_string_len(len)`, `match` string patterns, and scoped C-string conversion `with_cstr(fun(p) { ... })`.
+- **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), bounds-checked `byte_at(i)`, offset `slice(Span)`, `n.to_string()` on `Int`, `Ptr.to_string_len(len)`, `match` string patterns, and scoped C-string conversion `with_cstr(fun(p) { ... })`.
 - **`Map<K, V>`:** Flat Robin Hood hash map with 1-byte distance metadata (`dists[]`) and single-probe `with` / `with_mut` / `upsert` callbacks.
 - **Scoped Callbacks (`fun(...) { ... }`):** Non-escaping callbacks capture outer variables without `'a` lifetimes and power `with_pair_mut` on slices.
 
@@ -260,7 +262,7 @@ fun main() {
 ### 6. RAII File I/O, CLI Args, Modules, and C FFI (`extern` / `unsafe`)
 
 - **`File` & OS I/O:** `File.open`, `read_line`, `read_all`, `write_str`, `flush`, `close`, plus `read_file`, `write_file`, `read_line()` (`stdin`), and `args()`. `File` is `!Copy`, `!TrivialDrop` (rejected in `Arena`), and closes via `fclose` automatically on `drop` or `?` early return.
-- **C FFI:** `extern fun` declarations accept `Int`, `CInt`, `CUsize`, `Float`, `Bool`, `Ptr`, and `CStr`, and can only be invoked inside `unsafe { ... }` (link libraries with `--link <lib>`).
+- **C FFI:** `extern fun` declarations accept `Int`/`Int64`, `CInt`, `CUsize`, `Float`/`Float64`, `Bool`, `Ptr`, and `CStr` (with optional `Void` return), and can only be invoked inside `unsafe { ... }` (link libraries with `--link <lib>`).
 - **Multi-file & `std/` modules:** `import "std/http";` binds namespace `http`, `import "file.noor" as alias;` renames, and `import "std/http" { Request, Response };` selectively imports symbols into scope (with cycle detection and embedded + `--stdlib` / `NOOR_STDLIB` resolution).
 
 ```noor
@@ -344,9 +346,9 @@ fun main() {
 
 ---
 
-### 8. Standard Library (`std/net` & `std/http`)
+### 8. Standard Library (`std/net`, `std/http`, `std/json`)
 
-Noor's [`std/net`](./std/net.noor) (including non-blocking `AsyncTcpListener`, `AsyncTcpStream`, `async_accept`, `async_read`, and `async_write`) and [`std/http`](./std/http.noor) work across Linux, macOS, and Windows (including `Request.has_header`, `Response.no_content()`, and `Response.redirect()`), with a built-in fallback compiled into `noor` so `import "std/http";` works from any directory. See [`docs/stdlib.md`](./docs/stdlib.md) for the full standard library reference.
+Noor's [`std/net`](./std/net.noor) (blocking `TcpListener`/`TcpStream` and non-blocking `AsyncTcpListener`/`AsyncTcpStream` with `async_accept`/`async_read`/`async_write`), [`std/http`](./std/http.noor) (including `Request.has_header`, `Response.no_content()`, and `Response.redirect()`), and [`std/json`](./std/json.noor) (`json.parse`, `json.stringify`) work across Linux, macOS, and Windows, with a built-in fallback compiled into `noor` so `import "std/...";` works from any directory. See [`docs/stdlib.md`](./docs/stdlib.md) for the full standard library reference.
 
 ```noor
 import "std/http";
@@ -377,7 +379,7 @@ fun main() {
 }
 ```
 
-Browse all runnable examples in [`examples/`](./examples) (including [`examples/ffi_and_io.noor`](./examples/ffi_and_io.noor) and [`examples/http_server.noor`](./examples/http_server.noor)).
+Browse all runnable examples in [`examples/`](./examples) (including [`examples/async_net.noor`](./examples/async_net.noor), [`examples/ffi_and_io.noor`](./examples/ffi_and_io.noor), and [`examples/http_server.noor`](./examples/http_server.noor)).
 
 ---
 
@@ -429,7 +431,7 @@ noor [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor
 
 ```text
 noor/
-├── build.rs                   # Compiles bundled TinyCC (libtcc.a + libtcc1.a)
+├── build.rs                   # Compiles bundled TinyCC on Linux (libtcc.a + libtcc1.a) & 8MB Windows stack
 ├── src/
 │   ├── lexer.rs               # Tokenizer & locations
 │   ├── ast.rs                 # AST definitions
@@ -440,12 +442,15 @@ noor/
 │   ├── lib.rs                 # Public compilation & module loading APIs
 │   ├── typecheck/             # Traits, bounds, monomorphization, aliasing & Tarjan SCC
 │   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
-│   ├── codegen/               # C codegen, Win32/POSIX shims, verified restrict & runtime/*.c
+│   ├── codegen/               # C codegen, async state machines, Win32/POSIX shims & verified restrict
 │   └── main.rs                # CLI, allocator, `--stdlib` & linker driver
 ├── std/
-│   ├── net.noor               # Cross-platform TCP sockets (`TcpListener`, `TcpStream`)
-│   └── http.noor              # HTTP/1.1 server (`Server`, `Request`, `Response`, `http.listen`)
+│   ├── net.noor               # Cross-platform blocking & async TCP (`TcpListener`, `AsyncTcpListener`, ...)
+│   ├── http.noor              # HTTP/1.1 server (`Server`, `Request`, `Response`, `http.listen`)
+│   └── json.noor              # JSON parser & serializer (`json.parse`, `json.stringify`)
 ├── docs/
+│   ├── spec.md                # Language specification
+│   ├── ownership.md           # Scoped Ownership design & rules
 │   └── stdlib.md              # Standard library & built-in API reference
 ├── third_party/
 │   └── tinycc/                # Vendored TinyCC (LGPL-2.1) for zero-setup dev runs
