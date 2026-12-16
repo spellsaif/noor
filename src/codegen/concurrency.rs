@@ -732,6 +732,7 @@ pub(super) fn find_channel_recv_enum(chan_id: ChannelId, program: &IrProgram) ->
             IrExprKind::ChannelRecv { channel, .. } => in_expr(channel, chan_id, program),
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base } => in_expr(base, chan_id, program),
             IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
@@ -814,6 +815,7 @@ pub(super) fn find_weak_upgrade_enum(weak_id: WeakId, program: &IrProgram) -> Op
             }
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }
@@ -908,6 +910,7 @@ pub(super) fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &Ir
             }
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }

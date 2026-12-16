@@ -136,7 +136,7 @@ impl Parser {
                 ));
             }
         };
-        let binding = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "as") {
+        let binding = if self.peek().kind == TokenKind::As {
             self.advance();
             let (alias, _) = self.expect_ident("module alias after 'as'")?;
             ImportBinding::Alias(alias)
@@ -1167,7 +1167,7 @@ impl Parser {
     }
 
     fn parse_factor(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
-        let mut left = self.parse_unary(allow_struct_lit)?;
+        let mut left = self.parse_cast(allow_struct_lit)?;
 
         while matches!(
             self.peek().kind,
@@ -1180,7 +1180,7 @@ impl Parser {
                 TokenKind::Percent => BinaryOp::Mod,
                 _ => unreachable!(),
             };
-            let right = self.parse_unary(allow_struct_lit)?;
+            let right = self.parse_cast(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
                     left: Box::new(left),
@@ -1191,6 +1191,23 @@ impl Parser {
             };
         }
 
+        Ok(left)
+    }
+
+    fn parse_cast(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_unary(allow_struct_lit)?;
+        while self.peek().kind == TokenKind::As {
+            let span = left.span;
+            self.advance();
+            let target = self.parse_type_ref()?;
+            left = Expr {
+                kind: ExprKind::Cast {
+                    expr: Box::new(left),
+                    target,
+                },
+                span,
+            };
+        }
         Ok(left)
     }
 

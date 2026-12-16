@@ -702,7 +702,7 @@ pub(super) fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program
     )
     .unwrap();
     match m.key_ty {
-        Type::Int => {
+        _ if m.key_ty.is_int() => {
             writeln!(
                 out,
                 "    unsigned long long x = (unsigned long long)(*k) * 11400714819323198485ULL;"
@@ -762,7 +762,8 @@ pub(super) fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program
     )
     .unwrap();
     match m.key_ty {
-        Type::Int | Type::Bool => writeln!(out, "    return *a == *b;").unwrap(),
+        _ if m.key_ty.is_int() => writeln!(out, "    return *a == *b;").unwrap(),
+        Type::Bool => writeln!(out, "    return *a == *b;").unwrap(),
         Type::String => writeln!(out, "    return noor_str_eq(*a, *b);").unwrap(),
         Type::Span => writeln!(out, "    return noor_span_eq(*a, *b);").unwrap(),
         Type::ArenaRef(_) => {
@@ -1085,6 +1086,7 @@ pub(super) fn find_map_remove_enum(map_id: MapId, program: &IrProgram) -> Option
             }
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }
@@ -1360,6 +1362,7 @@ pub(super) fn find_pool_remove_enum(pool_id: PoolId, program: &IrProgram) -> Opt
             }
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+            | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }
