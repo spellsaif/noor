@@ -300,15 +300,6 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
             }
             TypeDecl::Map(mid) => {
                 let m = &program.maps[mid.0];
-                let key_c = c_type(m.key_ty, program);
-                let val_c = c_type(m.val_ty, program);
-                writeln!(out, "struct noor_{}_Slot {{", m.c_name).unwrap();
-                if map_stores_hash(m.key_ty) {
-                    writeln!(out, "    unsigned long long hash;").unwrap();
-                }
-                writeln!(out, "    {key_c} key;").unwrap();
-                writeln!(out, "    {val_c} val;").unwrap();
-                writeln!(out, "}};").unwrap();
                 writeln!(out, "struct noor_{} {{", m.c_name).unwrap();
                 writeln!(out, "    noor_{}_Slot *slots;", m.c_name).unwrap();
                 writeln!(out, "    unsigned char *dists;").unwrap();
@@ -348,7 +339,19 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         }
     }
 
-    // Complete Shared<T>, Mutex<T>, RwLock<T>, Thread<T>, Channel<T> state structs after value types exist.
+    // Complete Map_Slot, Shared<T>, Mutex<T>, RwLock<T>, Thread<T>, Channel<T> state structs after value types exist.
+    for m in &program.maps {
+        let key_c = c_type(m.key_ty, program);
+        let val_c = c_type(m.val_ty, program);
+        writeln!(out, "struct noor_{}_Slot {{", m.c_name).unwrap();
+        if map_stores_hash(m.key_ty) {
+            writeln!(out, "    unsigned long long hash;").unwrap();
+        }
+        writeln!(out, "    {key_c} key;").unwrap();
+        writeln!(out, "    {val_c} val;").unwrap();
+        writeln!(out, "}};").unwrap();
+        writeln!(out).unwrap();
+    }
     for s in &program.shares {
         let elem_c = c_type(s.elem_ty, program);
         writeln!(out, "struct noor_{}_Ctrl {{", s.c_name).unwrap();

@@ -636,3 +636,24 @@ fn asan_layout_deduplication_shares_handle_and_list_codegen() {
     assert_eq!(run_asan_ok(src), "42\nok\n");
 }
 
+#[test]
+fn asan_map_slot_handles_recursive_value_types() {
+    let src = r#"
+        struct PyFunc {
+            name: String,
+            env: Map<String, PyFunc>,
+        }
+
+        fun main() {
+            mut inner: Map<String, PyFunc> = Map.new();
+            inner.insert("x", PyFunc { name: "leaf", env: Map.new() });
+            let f = PyFunc { name: "root", env: move inner };
+            println(f.name);
+            f.env.with("x", fun(v) {
+                println(v.name);
+            });
+        }
+    "#;
+    assert_eq!(run_asan_ok(src), "root\nleaf\n");
+}
+
