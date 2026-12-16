@@ -16,6 +16,7 @@ This document specifies the implemented syntax, type system, ownership model, co
 
 ### 1.3 Modules & Imports
 - `import "std/http";` — binds namespace `http` (embedded stdlib fallback or `--stdlib <dir>` / `NOOR_STDLIB`).
+- `import "mylib";` / `import "mylib/sub";` — resolves package dependencies declared in `noor.toml` (`mylib`'s `entry` or `src/sub.noor`).
 - `import "path/file.noor" as alias;` — binds custom namespace `alias`.
 - `import "std/http" { Request, Response };` — imports selected symbols into scope.
 - Circular imports are rejected at compile time.
@@ -151,3 +152,21 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 
 - **Safe Runtime Panics:** Out-of-bounds `List` indexing/swaps, out-of-bounds `String`/`Span` slices, and stale `Handle<T>` / `ArenaRef<T>` accesses trigger a deterministic panic (`noor_panic` + `abort()`) rather than memory corruption.
 - **Backends:** Minimal-header C codegen compiled via bundled TinyCC (`libtcc`) on Linux for dev iteration, or `clang` / `gcc` (`-O3`) across Linux, macOS, and Windows.
+
+---
+
+## 9. Project Manifest (`noor.toml`), `noor.lock` & Native Testing
+
+### 9.1 `noor.toml` & Declarative Dependencies
+- Single-file scripts (`noor run file.noor`) require **no** `noor.toml`.
+- Project builds (`noor run`, `noor build`, `noor test` with no file argument) search upward for `noor.toml`:
+  - `[package]`: `name`, `version`, `entry` (defaults to `src/main.noor` or `src/lib.noor`).
+  - `[build]`: optional `cc`, `allocator`, `release`, `stdlib`, `link = [...]`.
+  - `[c_deps]`: purely declarative C `sources = [...]`, `includes = [...]`, and `[c_deps.link]` (`linux`, `macos`, `windows`) collected transitively—no arbitrary build-script execution.
+  - `[dependencies]`: `dep = { path = "..." }` or `dep = { git = "...", tag = "..." }` (cached in `~/.noor/pkg` / `NOOR_PKG_DIR`).
+- **`noor.lock`:** Records each dependency's `source`, resolved git `rev`, and deterministic SHA-256 content hash (`sha256`) over `.noor`, `.c`, `.h`, and `noor.toml` files; git dependency hash mismatches fail the build.
+
+### 9.2 `test "..." { ... }`, `assert` & `assert_eq`
+- Top-level `test "description" { ... }` blocks are **stripped** during `noor run` / `noor build` (zero release overhead) and executed by `noor test [file.noor] [--asan]`.
+- Built-in `assert(cond)` (`Bool`) and `assert_eq(a, b)` (any `Eq`-compatible primitive, `String`, `Span`, `Ptr`, `ArenaRef<T>`, or `Handle<T>`) panic with line/column diagnostics on failure.
+- `noor init [dir]` scaffolds `noor.toml`, `src/main.noor`, and `tests/basic.noor`.
