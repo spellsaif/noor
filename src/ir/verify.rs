@@ -47,7 +47,15 @@ fn verify_type(ty: Type, program: &IrProgram, ctx: &str) -> Result<(), String> {
         Type::Receiver(id) => id.0 < program.receivers.len(),
         Type::Future(id) => id.0 < program.futures.len(),
         Type::Int
+        | Type::Int32
+        | Type::Int16
+        | Type::Int8
+        | Type::UInt64
+        | Type::UInt32
+        | Type::UInt16
+        | Type::UInt8
         | Type::Float
+        | Type::Float32
         | Type::Bool
         | Type::String
         | Type::Span
@@ -198,6 +206,7 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         }
         IrExprKind::FieldAccess { base, .. }
         | IrExprKind::Unary { expr: base, .. }
+        | IrExprKind::Cast { expr: base, .. }
         | IrExprKind::Clone { expr: base }
         | IrExprKind::Println { arg: base }
         | IrExprKind::StringLen { expr: base }

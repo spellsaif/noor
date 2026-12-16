@@ -783,8 +783,20 @@ pub(super) fn emit_c_string_literal(s: &str) -> String {
 
 pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
     match &expr.kind {
-        IrExprKind::Int(n) => format!("{n}LL"),
-        IrExprKind::Float(f) => format!("{f:?}"),
+        IrExprKind::Int(n) => match expr.ty {
+            Type::UInt64 => format!("{n}ULL"),
+            Type::UInt32 => format!("((unsigned int){n}ULL)"),
+            Type::UInt16 => format!("((unsigned short){n}ULL)"),
+            Type::UInt8 => format!("((unsigned char){n}ULL)"),
+            Type::Int32 => format!("((int){n}LL)"),
+            Type::Int16 => format!("((short){n}LL)"),
+            Type::Int8 => format!("((signed char){n}LL)"),
+            _ => format!("{n}LL"),
+        },
+        IrExprKind::Float(f) => match expr.ty {
+            Type::Float32 => format!("((float){f:?})"),
+            _ => format!("{f:?}"),
+        },
         IrExprKind::Bool(true) => "1".to_string(),
         IrExprKind::Bool(false) => "0".to_string(),
         IrExprKind::StringLit(s) => {
@@ -1235,6 +1247,14 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             };
             format!("({op_c}{inner_c})")
         }
+        IrExprKind::Cast {
+            expr: inner,
+            target_ty,
+        } => {
+            let inner_c = emit_expr(inner, program);
+            let ct = c_type(*target_ty, program);
+            format!("(({ct})({inner_c}))")
+        }
         IrExprKind::Binary { left, op, right } => {
             if left.ty == Type::String {
                 let eq_call = format!(
@@ -1482,7 +1502,14 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             let arg_c = emit_expr(arg, program);
             match arg.ty {
                 Type::Int => format!("printf(\"%lld\\n\", {arg_c})"),
-                Type::Float => format!("printf(\"%g\\n\", {arg_c})"),
+                Type::Int32 | Type::Int16 | Type::Int8 => {
+                    format!("printf(\"%d\\n\", (int)({arg_c}))")
+                }
+                Type::UInt64 => format!("printf(\"%llu\\n\", {arg_c})"),
+                Type::UInt32 | Type::UInt16 | Type::UInt8 => {
+                    format!("printf(\"%u\\n\", (unsigned int)({arg_c}))")
+                }
+                Type::Float | Type::Float32 => format!("printf(\"%g\\n\", (double)({arg_c}))"),
                 Type::Bool => format!("printf(\"%s\\n\", ({arg_c}) ? \"true\" : \"false\")"),
                 Type::String => {
                     let ptr = emit_place_or_temp_addr(arg, program);

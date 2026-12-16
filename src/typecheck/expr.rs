@@ -12,14 +12,49 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         suppress_place_capture: bool,
     ) -> Result<TypedExpr, String> {
         match &expr.kind {
-            ExprKind::Int(n) => Ok(TypedExpr {
-                kind: TypedExprKind::Int(*n),
-                ty: Type::Int,
-            }),
-            ExprKind::Float(f) => Ok(TypedExpr {
-                kind: TypedExprKind::Float(*f),
-                ty: Type::Float,
-            }),
+            ExprKind::Int(n) => {
+                let ty = match expected {
+                    Some(t) if t.is_int() => {
+                        let fits = match t {
+                            Type::Int => true,
+                            Type::Int32 => *n >= i32::MIN as i64 && *n <= i32::MAX as i64,
+                            Type::Int16 => *n >= i16::MIN as i64 && *n <= i16::MAX as i64,
+                            Type::Int8 => *n >= i8::MIN as i64 && *n <= i8::MAX as i64,
+                            Type::UInt64 => *n >= 0,
+                            Type::UInt32 => *n >= 0 && *n <= u32::MAX as i64,
+                            Type::UInt16 => *n >= 0 && *n <= u16::MAX as i64,
+                            Type::UInt8 => *n >= 0 && *n <= u8::MAX as i64,
+                            _ => false,
+                        };
+                        if !fits {
+                            return Err(err(
+                                expr.span,
+                                &format!(
+                                    "integer literal {} is out of range for {}",
+                                    n,
+                                    self.mono.format_type(t)
+                                ),
+                            ));
+                        }
+                        t
+                    }
+                    _ => Type::Int,
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Int(*n),
+                    ty,
+                })
+            }
+            ExprKind::Float(f) => {
+                let ty = match expected {
+                    Some(Type::Float32) => Type::Float32,
+                    _ => Type::Float,
+                };
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Float(*f),
+                    ty,
+                })
+            }
             ExprKind::Bool(b) => Ok(TypedExpr {
                 kind: TypedExprKind::Bool(*b),
                 ty: Type::Bool,
@@ -314,15 +349,79 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 type_args,
                 fields,
             } => self.check_struct_lit(name, type_args, fields, expected, expr.span),
+            ExprKind::Cast {
+                expr: inner,
+                target,
+            } => {
+                let target_ty = self.mono.resolve_type_ref(target, &self.type_env)?;
+                let typed_inner = self.check_expr(inner, None)?;
+                if !typed_inner.ty.is_numeric() || !target_ty.is_numeric() {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "cannot cast `{}` to `{}` (`as` supports numeric types)",
+                            self.mono.format_type(typed_inner.ty),
+                            self.mono.format_type(target_ty)
+                        ),
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::Cast {
+                        expr: Box::new(typed_inner),
+                        target_ty,
+                    },
+                    ty: target_ty,
+                })
+            }
             ExprKind::Unary { op, expr: inner } => {
+                if *op == UnaryOp::Neg
+                    && let ExprKind::Int(n) = &inner.kind
+                    && let Some(t) = expected
+                    && t.is_signed_int()
+                {
+                    let neg_val = n.checked_neg();
+                    let fits = match (t, neg_val) {
+                        (Type::Int, _) => true,
+                        (Type::Int32, Some(v)) => v >= i32::MIN as i64 && v <= i32::MAX as i64,
+                        (Type::Int16, Some(v)) => v >= i16::MIN as i64 && v <= i16::MAX as i64,
+                        (Type::Int8, Some(v)) => v >= i8::MIN as i64 && v <= i8::MAX as i64,
+                        _ => false,
+                    };
+                    if !fits {
+                        return Err(err(
+                            expr.span,
+                            &format!(
+                                "integer literal -{} is out of range for {}",
+                                n,
+                                self.mono.format_type(t)
+                            ),
+                        ));
+                    }
+                    if let Some(neg) = neg_val {
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::Int(neg),
+                            ty: t,
+                        });
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            expr: Box::new(TypedExpr {
+                                kind: TypedExprKind::Int(*n),
+                                ty: t,
+                            }),
+                        },
+                        ty: t,
+                    });
+                }
                 let typed_inner = self.check_expr(inner, expected)?;
                 match op {
                     UnaryOp::Neg => {
-                        if !matches!(typed_inner.ty, Type::Int | Type::Float) {
+                        if !typed_inner.ty.is_signed_int() && !typed_inner.ty.is_float() {
                             return Err(err(
                                 expr.span,
                                 &format!(
-                                    "unary '-' requires Int or Float, found {}",
+                                    "unary '-' requires signed Int or Float, found {}",
                                     self.mono.format_type(typed_inner.ty)
                                 ),
                             ));
@@ -375,6 +474,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             ExprKind::Binary { left, op, right } => {
                 let hint = match op {
                     BinaryOp::And | BinaryOp::Or => Some(Type::Bool),
+                    BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod => expected,
                     _ => None,
                 };
                 let tl = self.check_expr(left, hint)?;
@@ -403,11 +507,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
                 let result_ty = match op {
                     BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
-                        if !matches!(tl.ty, Type::Int | Type::Float) {
+                        if !tl.ty.is_numeric() {
                             return Err(err(
                                 expr.span,
                                 &format!(
-                                    "arithmetic requires Int or Float, found {}",
+                                    "arithmetic requires numeric type, found {}",
                                     self.mono.format_type(tl.ty)
                                 ),
                             ));
@@ -415,20 +519,20 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         tl.ty
                     }
                     BinaryOp::Mod => {
-                        if tl.ty != Type::Int {
+                        if !tl.ty.is_int() {
                             return Err(err(
                                 expr.span,
-                                &format!("'%' requires Int, found {}", self.mono.format_type(tl.ty)),
+                                &format!("'%' requires integer type, found {}", self.mono.format_type(tl.ty)),
                             ));
                         }
-                        Type::Int
+                        tl.ty
                     }
                     BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
-                        if !matches!(tl.ty, Type::Int | Type::Float) {
+                        if !tl.ty.is_numeric() {
                             return Err(err(
                                 expr.span,
                                 &format!(
-                                    "comparison requires Int or Float, found {}",
+                                    "comparison requires numeric type, found {}",
                                     self.mono.format_type(tl.ty)
                                 ),
                             ));
@@ -436,17 +540,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Type::Bool
                     }
                     BinaryOp::Eq | BinaryOp::Neq => {
-                        if !matches!(
-                            tl.ty,
-                            Type::Int
-                                | Type::Float
-                                | Type::Bool
-                                | Type::String
-                                | Type::Span
-                                | Type::Ptr
-                                | Type::ArenaRef(_)
-                                | Type::Handle(_)
-                        ) {
+                        if !tl.ty.is_numeric()
+                            && !matches!(
+                                tl.ty,
+                                Type::Bool
+                                    | Type::String
+                                    | Type::Span
+                                    | Type::Ptr
+                                    | Type::ArenaRef(_)
+                                    | Type::Handle(_)
+                            )
+                        {
                             return Err(err(
                                 expr.span,
                                 &format!(
@@ -1094,10 +1198,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ));
             }
             let typed_arg = self.check_expr(&args[0].expr, None)?;
-            if !matches!(
-                typed_arg.ty,
-                Type::Int | Type::Float | Type::Bool | Type::String
-            ) {
+            if !typed_arg.ty.is_numeric()
+                && !matches!(typed_arg.ty, Type::Bool | Type::String)
+            {
                 return Err(err(
                     args[0].span,
                     &format!(

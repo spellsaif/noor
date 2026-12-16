@@ -292,6 +292,10 @@ pub enum IrExprKind {
         op: UnaryOp,
         expr: Box<IrExpr>,
     },
+    Cast {
+        expr: Box<IrExpr>,
+        target_ty: Type,
+    },
     Binary {
         left: Box<IrExpr>,
         op: BinaryOp,

@@ -65,7 +65,15 @@ pub struct FutureId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
+    Int32,
+    Int16,
+    Int8,
+    UInt64,
+    UInt32,
+    UInt16,
+    UInt8,
     Float,
+    Float32,
     Bool,
     String,
     Span,
@@ -92,18 +100,40 @@ pub enum Type {
 }
 
 impl Type {
-    pub fn is_copy(self) -> bool {
+    pub fn is_signed_int(self) -> bool {
+        matches!(self, Type::Int | Type::Int32 | Type::Int16 | Type::Int8)
+    }
+
+    pub fn is_unsigned_int(self) -> bool {
         matches!(
             self,
-            Type::Int
-                | Type::Float
-                | Type::Bool
-                | Type::Span
-                | Type::Ptr
-                | Type::ArenaRef(_)
-                | Type::Handle(_)
-                | Type::Void
+            Type::UInt64 | Type::UInt32 | Type::UInt16 | Type::UInt8
         )
+    }
+
+    pub fn is_int(self) -> bool {
+        self.is_signed_int() || self.is_unsigned_int()
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::Float | Type::Float32)
+    }
+
+    pub fn is_numeric(self) -> bool {
+        self.is_int() || self.is_float()
+    }
+
+    pub fn is_copy(self) -> bool {
+        self.is_numeric()
+            || matches!(
+                self,
+                Type::Bool
+                    | Type::Span
+                    | Type::Ptr
+                    | Type::ArenaRef(_)
+                    | Type::Handle(_)
+                    | Type::Void
+            )
     }
 }
 
@@ -570,6 +600,10 @@ pub enum TypedExprKind {
     Unary {
         op: UnaryOp,
         expr: Box<TypedExpr>,
+    },
+    Cast {
+        expr: Box<TypedExpr>,
+        target_ty: Type,
     },
     Move {
         expr: Box<TypedExpr>,
@@ -1572,7 +1606,17 @@ pub(super) fn is_reserved_type(name: &str) -> bool {
     matches!(
         name,
         "Int"
+            | "Int64"
+            | "Int32"
+            | "Int16"
+            | "Int8"
+            | "UInt64"
+            | "UInt32"
+            | "UInt16"
+            | "UInt8"
             | "Float"
+            | "Float64"
+            | "Float32"
             | "Bool"
             | "String"
             | "List"
@@ -1774,10 +1818,10 @@ pub(super) fn resolve_extern_abi_type(ty_ref: &TypeRef, allow_void: bool) -> Res
         ));
     }
     match name {
-        "Int" => Ok((ExternAbiType::Int, Type::Int)),
+        "Int" | "Int64" => Ok((ExternAbiType::Int, Type::Int)),
         "CInt" => Ok((ExternAbiType::CInt, Type::Int)),
         "CUsize" => Ok((ExternAbiType::CUsize, Type::Int)),
-        "Float" => Ok((ExternAbiType::Float, Type::Float)),
+        "Float" | "Float64" => Ok((ExternAbiType::Float, Type::Float)),
         "Bool" => Ok((ExternAbiType::Bool, Type::Bool)),
         "Ptr" => Ok((ExternAbiType::Ptr, Type::Ptr)),
         "CStr" => {

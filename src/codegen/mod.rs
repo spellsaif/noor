@@ -802,7 +802,15 @@ pub(super) fn canonical_list_for(lid: ListId, program: &IrProgram) -> Option<Lis
 pub(super) fn c_type(ty: Type, program: &IrProgram) -> String {
     match ty {
         Type::Int => "long long".to_string(),
+        Type::Int32 => "int".to_string(),
+        Type::Int16 => "short".to_string(),
+        Type::Int8 => "signed char".to_string(),
+        Type::UInt64 => "unsigned long long".to_string(),
+        Type::UInt32 => "unsigned int".to_string(),
+        Type::UInt16 => "unsigned short".to_string(),
+        Type::UInt8 => "unsigned char".to_string(),
         Type::Float => "double".to_string(),
+        Type::Float32 => "float".to_string(),
         Type::Bool => "_Bool".to_string(),
         Type::String => "noor_String".to_string(),
         Type::Span => "noor_Span".to_string(),

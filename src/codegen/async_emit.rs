@@ -179,6 +179,7 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
             collect_awaits_in_expr(f2, awaits);
         }
         IrExprKind::Unary { expr: e, .. }
+        | IrExprKind::Cast { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
         | IrExprKind::Println { arg: e }
@@ -800,6 +801,7 @@ impl<'a> PollEmitter<'a> {
                 }
             }
             IrExprKind::Unary { expr: e, .. }
+            | IrExprKind::Cast { expr: e, .. }
             | IrExprKind::Clone { expr: e }
             | IrExprKind::FieldAccess { base: e, .. }
             | IrExprKind::Println { arg: e }
@@ -1039,6 +1041,14 @@ impl<'a> PollEmitter<'a> {
                     UnaryOp::Not => "!",
                 };
                 format!("({op_str}{e})")
+            }
+            IrExprKind::Cast {
+                expr: inner,
+                target_ty,
+            } => {
+                let e = self.emit_expr_hoisting_awaits(out, inner, pad);
+                let ct = c_type(*target_ty, self.program);
+                format!("(({ct})({e}))")
             }
             IrExprKind::StringConcat { left, right } => {
                 let l = self.emit_expr_hoisting_awaits(out, left, pad);
@@ -1416,6 +1426,7 @@ fn expr_has_await(expr: &IrExpr) -> bool {
             expr_has_await(f1) || expr_has_await(f2)
         }
         IrExprKind::Unary { expr: e, .. }
+        | IrExprKind::Cast { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
         | IrExprKind::Println { arg: e }

@@ -332,6 +332,10 @@ pub enum ExprKind {
         op: UnaryOp,
         expr: Box<Expr>,
     },
+    Cast {
+        expr: Box<Expr>,
+        target: TypeRef,
+    },
     Move {
         expr: Box<Expr>,
     },

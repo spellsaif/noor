@@ -519,6 +519,7 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::ListPop { list: e, .. }
         | TypedExprKind::FieldAccess { base: e, .. }
         | TypedExprKind::Unary { expr: e, .. }
+        | TypedExprKind::Cast { expr: e, .. }
         | TypedExprKind::Move { expr: e }
         | TypedExprKind::Clone { expr: e }
         | TypedExprKind::SpanStart { expr: e }

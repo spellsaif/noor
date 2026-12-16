@@ -72,6 +72,7 @@ fun main() {
 ### 1. Functions, Mutability, and Field-Disjoint Borrowing
 
 - Bindings are immutable (`let x = ...;`) or mutable (`mut x = ...;`). Statements end with `;`.
+- **Numeric types:** `Int` (`Int64`) and `Float` (`Float64`) are the defaults; sized types (`Int32`, `Int16`, `Int8`, `UInt64`, `UInt32`, `UInt16`, `UInt8`, `Float32`) support contextual literals (`let port: UInt16 = 8080;`) and explicit `as` casts (`(b as Int) + 1`).
 - Parameters default to `in` (read-only borrow). Use `mut` for exclusive mutable borrows (emitted as `restrict`) and `move` for ownership transfer.
 - Struct fields separate with `,`. Passing disjoint fields of the same struct (`mut user.profile.age, mut user.settings.level`) compiles; overlapping paths are rejected.
 
@@ -281,13 +282,24 @@ fun main() {
 
 ---
 
-### 7. Concurrency (`spawn_thread`, `Mutex`, `RwLock`, `Channel`) & `Shared`/`Weak`
+### 7. Concurrency (`spawn_thread`, `Channel`, and `task fun` / `wait`)
 
-- **Single-owned values** move across threads in $O(1)$ (`Send`-checked; raw `Ptr` is `!Send`).
-- **Shared state** uses atomic `Shared<T>` / `Shared<Mutex<T>>` / `Shared<RwLock<T>>`, `Weak<T>`, and compile-time **Tarjan SCC cycle warnings**.
-- **`Channel<T>`** uses a cache-line-separated lock-free Vyukov MPMC ring.
+- **OS Threads & Channels:** Single-owned values move across threads in $O(1)$ (`Send`-checked; raw `Ptr` is `!Send`). Shared state uses atomic `Shared<T>` / `Shared<Mutex<T>>` / `Shared<RwLock<T>>`, `Weak<T>`, and compile-time **Tarjan SCC cycle warnings**. `Channel<T>` uses a cache-line-separated lock-free Vyukov MPMC ring.
+- **Cooperative Tasks (`task fun` / `wait` / `Task<T>`):** Stackless C state machines with deterministic cancellation drops (`noor_drop_*`) and a thread-local `poll()`/`WSAPoll` reactor (`Task.run`, `Task.spawn`, `Task.select`, `Task.join`, `Task.yield_now`, `Task.sleep_ms`).
 
 ```noor
+task fun bg_ping(move tx: Sender<String>) {
+    wait Task.yield_now();
+    tx.send("async-pong");
+}
+
+task fun run_async(move tx: Sender<String>) Int {
+    Task.spawn(bg_ping(move tx));
+    let winner = wait Task.select(Task.yield_now(), Task.sleep_ms(100));
+    wait Task.sleep_ms(5);
+    return winner; // 0
+}
+
 fun main() {
     let hits = Shared.new(Mutex.new(0));
     let h = hits.clone();
@@ -306,6 +318,15 @@ fun main() {
     }
     t.join();
     hits.with(fun(m) { println(m.get()); }); // 1
+
+    let ach = Channel<String>.new();
+    let atx = ach.sender();
+    let arx = ach.receiver();
+    println(Task.run(run_async(move atx))); // 0
+    match arx.recv() {
+        case Some(s) { println(s); } // async-pong
+        case None {}
+    }
 }
 ```
 
@@ -313,7 +334,7 @@ fun main() {
 
 ### 8. Standard Library (`std/net` & `std/http`)
 
-Noor's [`std/net`](./std/net.noor) and [`std/http`](./std/http.noor) work across Linux, macOS, and Windows (including `Request.has_header`, `Response.no_content()`, and `Response.redirect()`), with a built-in fallback compiled into `noor` so `import "std/http";` works from any directory. See [`docs/stdlib.md`](./docs/stdlib.md) for the full standard library reference.
+Noor's [`std/net`](./std/net.noor) (including non-blocking `AsyncTcpListener`, `AsyncTcpStream`, `async_accept`, `async_read`, and `async_write`) and [`std/http`](./std/http.noor) work across Linux, macOS, and Windows (including `Request.has_header`, `Response.no_content()`, and `Response.redirect()`), with a built-in fallback compiled into `noor` so `import "std/http";` works from any directory. See [`docs/stdlib.md`](./docs/stdlib.md) for the full standard library reference.
 
 ```noor
 import "std/http";

@@ -1568,6 +1568,17 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::Cast {
+                expr: inner,
+                target_ty,
+            } => {
+                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
+                IrExprKind::Cast {
+                    expr: Box::new(ir_inner),
+                    target_ty: *target_ty,
+                }
+            }
+
             TypedExprKind::Binary { left, op, right } => {
                 if matches!(op, BinaryOp::And | BinaryOp::Or) {
                     let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;

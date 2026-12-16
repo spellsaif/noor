@@ -51,6 +51,7 @@ pub(super) fn any_ir_expr_matches(expr: &IrExpr, pred: &dyn Fn(&IrExpr) -> bool)
     match &expr.kind {
         IrExprKind::FieldAccess { base, .. }
         | IrExprKind::Unary { expr: base, .. }
+        | IrExprKind::Cast { expr: base, .. }
         | IrExprKind::Clone { expr: base }
         | IrExprKind::Println { arg: base }
         | IrExprKind::StringLen { expr: base }
@@ -731,6 +732,7 @@ pub(super) fn uses_span(program: &IrProgram) -> bool {
         match &expr.kind {
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+        | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }
@@ -931,6 +933,7 @@ pub(super) fn uses_string(program: &IrProgram) -> bool {
         match &expr.kind {
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+        | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Clone { expr: base }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }
@@ -1173,6 +1176,7 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
             }
             IrExprKind::FieldAccess { base, .. }
             | IrExprKind::Unary { expr: base, .. }
+        | IrExprKind::Cast { expr: base, .. }
             | IrExprKind::Println { arg: base }
             | IrExprKind::StringLen { expr: base }
             | IrExprKind::ListLen { expr: base } => scan_expr(base, program, set),

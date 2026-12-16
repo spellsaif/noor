@@ -1139,6 +1139,10 @@ impl<'a> ModuleScope<'a> {
                 op: *op,
                 expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
             },
+            ExprKind::Cast { expr: inner, target } => ExprKind::Cast {
+                expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
+                target: self.rewrite_type_ref(target, generics, label)?,
+            },
             ExprKind::Move { expr: inner } => ExprKind::Move {
                 expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
             },

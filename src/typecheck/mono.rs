@@ -132,7 +132,15 @@ impl<'a> MonoCtx<'a> {
     pub(super) fn format_type(&self, ty: Type) -> String {
         match ty {
             Type::Int => "Int".to_string(),
+            Type::Int32 => "Int32".to_string(),
+            Type::Int16 => "Int16".to_string(),
+            Type::Int8 => "Int8".to_string(),
+            Type::UInt64 => "UInt64".to_string(),
+            Type::UInt32 => "UInt32".to_string(),
+            Type::UInt16 => "UInt16".to_string(),
+            Type::UInt8 => "UInt8".to_string(),
             Type::Float => "Float".to_string(),
+            Type::Float32 => "Float32".to_string(),
             Type::Bool => "Bool".to_string(),
             Type::String => "String".to_string(),
             Type::Span => "Span".to_string(),
@@ -167,7 +175,15 @@ impl<'a> MonoCtx<'a> {
                 .iter()
                 .map(|t| match t {
                     Type::Int => "Int".to_string(),
+                    Type::Int32 => "Int32".to_string(),
+                    Type::Int16 => "Int16".to_string(),
+                    Type::Int8 => "Int8".to_string(),
+                    Type::UInt64 => "UInt64".to_string(),
+                    Type::UInt32 => "UInt32".to_string(),
+                    Type::UInt16 => "UInt16".to_string(),
+                    Type::UInt8 => "UInt8".to_string(),
                     Type::Float => "Float".to_string(),
+                    Type::Float32 => "Float32".to_string(),
                     Type::Bool => "Bool".to_string(),
                     Type::String => "String".to_string(),
                     Type::Span => "Span".to_string(),
@@ -237,17 +253,27 @@ impl<'a> MonoCtx<'a> {
         }
 
         match name.as_str() {
-            "Int" => {
+            "Int" | "Int64" | "Int32" | "Int16" | "Int8" | "UInt64" | "UInt32" | "UInt16"
+            | "UInt8" | "Float" | "Float64" | "Float32" => {
                 if !args.is_empty() {
-                    return Err(err(ty_ref.span, "'Int' does not take type arguments"));
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'{name}' does not take type arguments"),
+                    ));
                 }
-                Ok(Type::Int)
-            }
-            "Float" => {
-                if !args.is_empty() {
-                    return Err(err(ty_ref.span, "'Float' does not take type arguments"));
-                }
-                Ok(Type::Float)
+                Ok(match name.as_str() {
+                    "Int" | "Int64" => Type::Int,
+                    "Int32" => Type::Int32,
+                    "Int16" => Type::Int16,
+                    "Int8" => Type::Int8,
+                    "UInt64" => Type::UInt64,
+                    "UInt32" => Type::UInt32,
+                    "UInt16" => Type::UInt16,
+                    "UInt8" => Type::UInt8,
+                    "Float" | "Float64" => Type::Float,
+                    "Float32" => Type::Float32,
+                    _ => unreachable!(),
+                })
             }
             "Bool" => {
                 if !args.is_empty() {
@@ -633,15 +659,11 @@ impl<'a> MonoCtx<'a> {
     }
 
     pub(super) fn is_hashable_key(ty: Type) -> bool {
-        matches!(
-            ty,
-            Type::Int
-                | Type::Bool
-                | Type::String
-                | Type::Span
-                | Type::ArenaRef(_)
-                | Type::Handle(_)
-        )
+        ty.is_int()
+            || matches!(
+                ty,
+                Type::Bool | Type::String | Type::Span | Type::ArenaRef(_) | Type::Handle(_)
+            )
     }
 
     pub(super) fn instantiate_handle(&mut self, elem_ty: Type) -> HandleId {
@@ -722,7 +744,15 @@ impl<'a> MonoCtx<'a> {
         fn check(ctx: &MonoCtx<'_>, ty: Type, visiting: &mut HashSet<Type>) -> bool {
             match ty {
                 Type::Int
+                | Type::Int32
+                | Type::Int16
+                | Type::Int8
+                | Type::UInt64
+                | Type::UInt32
+                | Type::UInt16
+                | Type::UInt8
                 | Type::Float
+                | Type::Float32
                 | Type::Bool
                 | Type::String
                 | Type::Span
@@ -966,7 +996,15 @@ impl<'a> MonoCtx<'a> {
     ) -> Result<bool, String> {
         match ty {
             Type::Int
+            | Type::Int32
+            | Type::Int16
+            | Type::Int8
+            | Type::UInt64
+            | Type::UInt32
+            | Type::UInt16
+            | Type::UInt8
             | Type::Float
+            | Type::Float32
             | Type::Bool
             | Type::Span
             | Type::Ptr
@@ -1126,7 +1164,8 @@ impl<'a> MonoCtx<'a> {
 
     pub(super) fn is_eq_type(&self, ty: Type) -> bool {
         match ty {
-            Type::Int | Type::Float | Type::Bool | Type::String | Type::Span | Type::Ptr | Type::Handle(_) => true,
+            _ if ty.is_numeric() => true,
+            Type::Bool | Type::String | Type::Span | Type::Ptr | Type::Handle(_) => true,
             Type::Struct(sid) => self.mono_structs[sid.0].fields.iter().all(|f| self.is_eq_type(f.ty)),
             _ => false,
         }
@@ -2244,8 +2283,16 @@ impl<'a> MonoCtx<'a> {
         }
 
         match (pat_name, concrete) {
-            ("Int", Type::Int)
-            | ("Float", Type::Float)
+            ("Int" | "Int64", Type::Int)
+            | ("Int32", Type::Int32)
+            | ("Int16", Type::Int16)
+            | ("Int8", Type::Int8)
+            | ("UInt64", Type::UInt64)
+            | ("UInt32", Type::UInt32)
+            | ("UInt16", Type::UInt16)
+            | ("UInt8", Type::UInt8)
+            | ("Float" | "Float64", Type::Float)
+            | ("Float32", Type::Float32)
             | ("Bool", Type::Bool)
             | ("String", Type::String)
             | ("Span", Type::Span)

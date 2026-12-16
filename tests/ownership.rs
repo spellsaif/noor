@@ -1273,5 +1273,145 @@ fn asan_task_spawn_and_select() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1\n2");
 }
 
+#[test]
+fn asan_sized_numerics_and_as_casts() {
+    let out = compile_and_run_asan(
+        r#"
+            struct Header {
+                ver: UInt8,
+                port: UInt16,
+                seq: UInt32,
+                delta: Int8,
+                ratio: Float32,
+            }
+
+            fun take_i64(x: Int64) Int {
+                return x + 1;
+            }
+
+            fun take_f64(x: Float64) Float {
+                return x * 2.0;
+            }
+
+            fun main() {
+                let min_i8: Int8 = -128;
+                mut b: UInt8 = 200;
+                b += 50;
+                let s16: Int16 = -32000;
+                let i32_v: Int32 = 1000000;
+                let u64_v: UInt64 = 9000000000;
+                let f32_v: Float32 = 1.5;
+
+                let hdr = Header {
+                    ver: 4,
+                    port: 8080,
+                    seq: 42,
+                    delta: -5,
+                    ratio: f32_v + 0.5,
+                };
+
+                let bytes: List<UInt8> = [1, 2, 255];
+                mut byte_sum: Int = 0;
+                for x in bytes {
+                    byte_sum += x as Int;
+                }
+
+                mut m: Map<UInt32, String> = Map.new();
+                m.insert(hdr.seq, "ok");
+
+                with scratch = Arena.new() {
+                    let r = scratch.alloc(i32_v);
+                    println(scratch.get(r));
+                }
+
+                println(min_i8);
+                println(b);
+                println(s16);
+                println(take_i64(10));
+                println(take_f64(2.5));
+                println((u64_v as Int) + (hdr.delta as Int));
+                println(hdr.ratio as Float);
+                println(byte_sum);
+                println(m.contains(42));
+            }
+        "#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "1000000\n-128\n250\n-32000\n11\n5\n8999999995\n2\n258\ntrue"
+    );
+}
+
+#[test]
+fn rejects_invalid_sized_numerics() {
+    assert_compile_fails(
+        "int8_overflow_lit",
+        r#"
+            fun main() {
+                let x: Int8 = 128;
+            }
+        "#,
+        "out of range for Int8",
+    );
+
+    assert_compile_fails(
+        "int8_underflow_lit",
+        r#"
+            fun main() {
+                let x: Int8 = -129;
+            }
+        "#,
+        "out of range for Int8",
+    );
+
+    assert_compile_fails(
+        "uint8_overflow_lit",
+        r#"
+            fun main() {
+                let x: UInt8 = 256;
+            }
+        "#,
+        "out of range for UInt8",
+    );
+
+    assert_compile_fails(
+        "unary_neg_unsigned",
+        r#"
+            fun main() {
+                let x: UInt32 = 5;
+                let y = -x;
+            }
+        "#,
+        "unary '-' requires signed Int or Float",
+    );
+
+    assert_compile_fails(
+        "no_implicit_sized_mix",
+        r#"
+            fun main() {
+                let a: Int32 = 1;
+                let b: Int = 2;
+                let c = a + b;
+            }
+        "#,
+        "binary operator type mismatch",
+    );
+
+    assert_compile_fails(
+        "non_numeric_cast",
+        r#"
+            fun main() {
+                let x = "hi" as Int;
+            }
+        "#,
+        "cannot cast",
+    );
+}
+
 
 

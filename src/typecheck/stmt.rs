@@ -300,22 +300,22 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     | AssignOp::SubAssign
                     | AssignOp::MulAssign
                     | AssignOp::DivAssign => {
-                        if !matches!(typed_target.ty, Type::Int | Type::Float) {
+                        if !typed_target.ty.is_numeric() {
                             return Err(err(
                                 *span,
                                 &format!(
-                                    "compound arithmetic assignment requires Int or Float, found {}",
+                                    "compound arithmetic assignment requires numeric type, found {}",
                                     self.mono.format_type(typed_target.ty)
                                 ),
                             ));
                         }
                     }
                     AssignOp::ModAssign => {
-                        if typed_target.ty != Type::Int {
+                        if !typed_target.ty.is_int() {
                             return Err(err(
                                 *span,
                                 &format!(
-                                    "%= requires Int, found {}",
+                                    "%= requires integer type, found {}",
                                     self.mono.format_type(typed_target.ty)
                                 ),
                             ));
