@@ -65,7 +65,7 @@ impl<'a> MonoCtx<'a> {
         self.mono_futures.push(MonoFutureDef {
             id,
             c_name: "Async_builtin_yield".to_string(),
-            display_name: "Future<Void>".to_string(),
+            display_name: "Task<Void>".to_string(),
             out_ty: Type::Void,
             kind: FutureKind::Yield,
         });
@@ -84,7 +84,7 @@ impl<'a> MonoCtx<'a> {
         self.mono_futures.push(MonoFutureDef {
             id,
             c_name: "Async_builtin_sleep".to_string(),
-            display_name: "Future<Void>".to_string(),
+            display_name: "Task<Void>".to_string(),
             out_ty: Type::Void,
             kind: FutureKind::Sleep,
         });
@@ -103,9 +103,28 @@ impl<'a> MonoCtx<'a> {
         self.mono_futures.push(MonoFutureDef {
             id,
             c_name: format!("Async_join_{}_{}", f1.0, f2.0),
-            display_name: "Future<Void>".to_string(),
+            display_name: "Task<Void>".to_string(),
             out_ty: Type::Void,
             kind: FutureKind::Join(f1, f2),
+        });
+        id
+    }
+
+    pub(super) fn ensure_select_future(&mut self, f1: FutureId, f2: FutureId) -> FutureId {
+        if let Some(f) = self
+            .mono_futures
+            .iter()
+            .find(|f| f.kind == FutureKind::Select(f1, f2))
+        {
+            return f.id;
+        }
+        let id = FutureId(self.mono_futures.len());
+        self.mono_futures.push(MonoFutureDef {
+            id,
+            c_name: format!("Async_select_{}_{}", f1.0, f2.0),
+            display_name: "Task<Int>".to_string(),
+            out_ty: Type::Int,
+            kind: FutureKind::Select(f1, f2),
         });
         id
     }
@@ -759,7 +778,7 @@ impl<'a> MonoCtx<'a> {
                 Type::Mutex(_) => Some("cannot clone `Mutex`; wrap it in `Shared<Mutex<T>>` instead"),
                 Type::RwLock(_) => Some("cannot clone `RwLock`; wrap it in `Shared<RwLock<T>>` instead"),
                 Type::Thread(_) => Some("cannot clone `Thread` join handle"),
-                Type::Future(_) => Some("cannot clone `Future` state machine"),
+                Type::Future(_) => Some("cannot clone `Task` state machine"),
                 Type::Shared(_) | Type::Weak(_) | Type::Channel(_) | Type::Sender(_) | Type::Receiver(_) => {
                     // Cloning the smart handle increments refcount without cloning inner `T`.
                     None
@@ -1667,7 +1686,7 @@ impl<'a> MonoCtx<'a> {
             }
             let fid = FutureId(self.mono_futures.len());
             let fut_c = format!("Async_{c_name}");
-            let disp = format!("Future<{}>", self.format_type(return_type));
+            let disp = format!("Task<{}>", self.format_type(return_type));
             self.mono_futures.push(MonoFutureDef {
                 id: fid,
                 c_name: fut_c,
@@ -1744,7 +1763,7 @@ impl<'a> MonoCtx<'a> {
                         Node::Channel(_) => "Channel",
                         Node::Sender(_) => "Sender",
                         Node::Receiver(_) => "Receiver",
-                        Node::Future(_) => "Future",
+                        Node::Future(_) => "Task",
                     };
                     return Err(format!(
                         "recursive type definition '{name}' has infinite size by value"

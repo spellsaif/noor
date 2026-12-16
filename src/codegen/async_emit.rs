@@ -170,9 +170,11 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
             let k = awaits.len() + 1;
             awaits.push((k, *future_id));
         }
-        IrExprKind::BlockOn { future, .. } => collect_awaits_in_expr(future, awaits),
+        IrExprKind::BlockOn { future, .. } | IrExprKind::SpawnTask { future, .. } => {
+            collect_awaits_in_expr(future, awaits)
+        }
         IrExprKind::SleepMs { ms, .. } => collect_awaits_in_expr(ms, awaits),
-        IrExprKind::JoinFutures { f1, f2, .. } => {
+        IrExprKind::JoinFutures { f1, f2, .. } | IrExprKind::SelectFutures { f1, f2, .. } => {
             collect_awaits_in_expr(f1, awaits);
             collect_awaits_in_expr(f2, awaits);
         }
@@ -264,6 +266,7 @@ fn emit_reactor_runtime(out: &mut String) {
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <winsock2.h>
 #include <windows.h>
 static long long __noor_now_ms(void) {
     return (long long)GetTickCount64();
@@ -273,6 +276,7 @@ static void __noor_sleep_ms(long long ms) {
 }
 #else
 #include <time.h>
+#include <poll.h>
 static long long __noor_now_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -287,14 +291,136 @@ static void __noor_sleep_ms(long long ms) {
     }
 }
 #endif
-static long long __noor_next_wake_ms = -1LL;
+#if defined(_MSC_VER)
+#define NOOR_TLS __declspec(thread)
+#elif defined(__TINYC__)
+#define NOOR_TLS __thread
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define NOOR_TLS _Thread_local
+#else
+#define NOOR_TLS __thread
+#endif
+NOOR_TLS static long long __noor_next_wake_ms = -1LL;
+NOOR_TLS static int __noor_yielded = 0;
+enum { __NOOR_MAX_WATCH_FDS = 256 };
+typedef struct __NoorWatchFd { int fd; short events; } __NoorWatchFd;
+NOOR_TLS static __NoorWatchFd __noor_watch_fds[__NOOR_MAX_WATCH_FDS];
+NOOR_TLS static int __noor_watch_count = 0;
+
+NOOR_UNUSED void noor_reactor_watch_fd(int fd, int write_mode) {
+    if (fd < 0) return;
+    short ev = write_mode ? POLLOUT : POLLIN;
+    for (int i = 0; i < __noor_watch_count; i++) {
+        if (__noor_watch_fds[i].fd == fd) {
+            __noor_watch_fds[i].events |= ev;
+            return;
+        }
+    }
+    if (__noor_watch_count < __NOOR_MAX_WATCH_FDS) {
+        __noor_watch_fds[__noor_watch_count].fd = fd;
+        __noor_watch_fds[__noor_watch_count].events = ev;
+        __noor_watch_count++;
+    }
+}
+
+typedef struct __NoorTaskNode {
+    void *frame;
+    int (*poll)(void *);
+    void (*drop)(void *);
+    struct __NoorTaskNode *next;
+} __NoorTaskNode;
+NOOR_TLS static __NoorTaskNode *__noor_task_head = 0;
+NOOR_TLS static __NoorTaskNode *__noor_task_tail = 0;
+
+NOOR_UNUSED static void __noor_spawn_task(void *frame, int (*poll)(void *), void (*drop)(void *)) {
+    __NoorTaskNode *node = (__NoorTaskNode *)malloc(sizeof(__NoorTaskNode));
+    node->frame = frame;
+    node->poll = poll;
+    node->drop = drop;
+    node->next = 0;
+    if (__noor_task_tail) {
+        __noor_task_tail->next = node;
+    } else {
+        __noor_task_head = node;
+    }
+    __noor_task_tail = node;
+}
+
+NOOR_UNUSED static void __noor_reactor_poll_tasks(void) {
+    __NoorTaskNode *stop_at = __noor_task_tail;
+    __NoorTaskNode *prev = 0;
+    __NoorTaskNode *cur = __noor_task_head;
+    while (cur) {
+        __NoorTaskNode *next = cur->next;
+        int reached_stop = (cur == stop_at);
+        if (cur->poll(cur->frame)) {
+            if (prev) prev->next = next;
+            else __noor_task_head = next;
+            if (__noor_task_tail == cur) __noor_task_tail = prev;
+            cur->drop(cur->frame);
+            free(cur->frame);
+            free(cur);
+        } else {
+            prev = cur;
+        }
+        if (reached_stop) break;
+        cur = next;
+    }
+}
+
+NOOR_UNUSED static void __noor_reactor_drain_tasks(void) {
+    __NoorTaskNode *cur = __noor_task_head;
+    while (cur) {
+        __NoorTaskNode *next = cur->next;
+        cur->drop(cur->frame);
+        free(cur->frame);
+        free(cur);
+        cur = next;
+    }
+    __noor_task_head = 0;
+    __noor_task_tail = 0;
+    __noor_watch_count = 0;
+}
+
 NOOR_UNUSED static inline void __noor_reactor_wait(void) {
+    int timeout_ms = 0;
+    int yielded = __noor_yielded;
+    __noor_yielded = 0;
+    if (yielded && __noor_watch_count == 0) {
+        __noor_next_wake_ms = -1LL;
+        return;
+    }
     if (__noor_next_wake_ms >= 0LL) {
         long long now = __noor_now_ms();
-        if (__noor_next_wake_ms > now) {
-            __noor_sleep_ms(__noor_next_wake_ms - now);
-        }
+        long long diff = __noor_next_wake_ms - now;
+        timeout_ms = (diff <= 0) ? 0 : (diff > 1000000LL ? 1000000 : (int)diff);
         __noor_next_wake_ms = -1LL;
+    } else if (__noor_watch_count > 0) {
+        timeout_ms = 50;
+    } else {
+        return;
+    }
+    if (__noor_watch_count > 0) {
+#ifdef _WIN32
+        WSAPOLLFD pfds[__NOOR_MAX_WATCH_FDS];
+        for (int i = 0; i < __noor_watch_count; i++) {
+            pfds[i].fd = (SOCKET)__noor_watch_fds[i].fd;
+            pfds[i].events = __noor_watch_fds[i].events;
+            pfds[i].revents = 0;
+        }
+        WSAPoll(pfds, (ULONG)__noor_watch_count, timeout_ms);
+#else
+        struct pollfd pfds[__NOOR_MAX_WATCH_FDS];
+        for (int i = 0; i < __noor_watch_count; i++) {
+            pfds[i].fd = __noor_watch_fds[i].fd;
+            pfds[i].events = __noor_watch_fds[i].events;
+            pfds[i].revents = 0;
+        }
+        poll(pfds, (nfds_t)__noor_watch_count, timeout_ms);
+#endif
+        __noor_watch_count = 0;
+    } else if (timeout_ms > 0) {
+        __noor_sleep_ms((long long)timeout_ms);
     }
 }
 
@@ -339,7 +465,7 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                 .unwrap();
                 writeln!(
                     out,
-                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{ if (__f->__state == 0) {{ __f->__state = 1; return 0; }} __f->__state = -1; return 1; }}"
+                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{ if (__f->__state == 0) {{ __f->__state = 1; __noor_yielded = 1; return 0; }} __f->__state = -1; return 1; }}"
                 )
                 .unwrap();
                 writeln!(out).unwrap();
@@ -426,6 +552,78 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                 writeln!(out, "}}").unwrap();
                 writeln!(out).unwrap();
             }
+            FutureKind::Select(f1, f2) => {
+                emit_one(f1, program, fn_by_fid, emitted, visiting, out);
+                emit_one(f2, program, fn_by_fid, emitted, visiting, out);
+                let fc = &fut.c_name;
+                let f1_fut = &program.futures[f1.0];
+                let f2_fut = &program.futures[f2.0];
+                let f1c = &f1_fut.c_name;
+                let f2c = &f2_fut.c_name;
+                writeln!(
+                    out,
+                    "struct noor_{fc} {{ int __state; noor_{f1c} s1; noor_{f2c} s2; }};"
+                )
+                .unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{"
+                )
+                .unwrap();
+                writeln!(out, "    if (!__f || __f->__state < 0) return;").unwrap();
+                writeln!(out, "    noor_drop_{f1c}(&__f->s1);").unwrap();
+                writeln!(out, "    noor_drop_{f2c}(&__f->s2);").unwrap();
+                writeln!(out, "    __f->__state = -1;").unwrap();
+                writeln!(out, "}}").unwrap();
+                writeln!(
+                    out,
+                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f, long long *__out) {{"
+                )
+                .unwrap();
+                writeln!(out, "    if (__f->__state < 0) return 1;").unwrap();
+                writeln!(out, "    __f->__state = 1;").unwrap();
+                if f1_fut.out_ty == Type::Void {
+                    writeln!(
+                        out,
+                        "    if (noor_poll_{f1c}(&__f->s1)) {{ __f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__out = 0LL; return 1; }}"
+                    )
+                    .unwrap();
+                } else {
+                    let o1c = c_type(f1_fut.out_ty, program);
+                    let drop_r1 = if type_needs_drop(f1_fut.out_ty, program) {
+                        format!("{}(&__r1); ", drop_fn_name(f1_fut.out_ty, program))
+                    } else {
+                        String::new()
+                    };
+                    writeln!(
+                        out,
+                        "    {{ {o1c} __r1; if (noor_poll_{f1c}(&__f->s1, &__r1)) {{ {drop_r1}__f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__out = 0LL; return 1; }} }}"
+                    )
+                    .unwrap();
+                }
+                if f2_fut.out_ty == Type::Void {
+                    writeln!(
+                        out,
+                        "    if (noor_poll_{f2c}(&__f->s2)) {{ __f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__out = 1LL; return 1; }}"
+                    )
+                    .unwrap();
+                } else {
+                    let o2c = c_type(f2_fut.out_ty, program);
+                    let drop_r2 = if type_needs_drop(f2_fut.out_ty, program) {
+                        format!("{}(&__r2); ", drop_fn_name(f2_fut.out_ty, program))
+                    } else {
+                        String::new()
+                    };
+                    writeln!(
+                        out,
+                        "    {{ {o2c} __r2; if (noor_poll_{f2c}(&__f->s2, &__r2)) {{ {drop_r2}__f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__out = 1LL; return 1; }} }}"
+                    )
+                    .unwrap();
+                }
+                writeln!(out, "    return 0;").unwrap();
+                writeln!(out, "}}").unwrap();
+                writeln!(out).unwrap();
+            }
             FutureKind::User => {
                 let func = fn_by_fid[&fid];
                 let info = build_frame_info(func, program);
@@ -438,6 +636,25 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
         }
         visiting[fid.0] = false;
         emitted[fid.0] = true;
+        if fut.out_ty == Type::Void {
+            let fc = &fut.c_name;
+            writeln!(
+                out,
+                "NOOR_UNUSED static int __noor_task_poll_{fc}(void *__p) {{ return noor_poll_{fc}((noor_{fc} *)__p); }}"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "NOOR_UNUSED static void __noor_task_drop_{fc}(void *__p) {{ noor_drop_{fc}((noor_{fc} *)__p); }}"
+            )
+            .unwrap();
+            writeln!(
+                out,
+                "NOOR_UNUSED static inline void __noor_spawn_{fc}(noor_{fc} __fut) {{ noor_{fc} *__h = (noor_{fc} *)malloc(sizeof(noor_{fc})); *__h = __fut; __noor_spawn_task(__h, __noor_task_poll_{fc}, __noor_task_drop_{fc}); }}"
+            )
+            .unwrap();
+            writeln!(out).unwrap();
+        }
     }
 
     for i in 0..program.futures.len() {
@@ -561,6 +778,20 @@ impl<'a> PollEmitter<'a> {
         cloned
     }
 
+    fn rewrite_call_arg_in_place(&self, arg: &mut IrCallArg) {
+        match arg {
+            IrCallArg::Value { expr, .. } => self.rewrite_expr_in_place(expr),
+            IrCallArg::CallbackLiteral { captures, .. } => {
+                for cap in captures {
+                    if self.info.var_set.contains(&cap.outer_c_name) {
+                        cap.outer_c_name = format!("__f->{}", cap.outer_c_name);
+                    }
+                }
+            }
+            IrCallArg::CallbackParam { .. } => {}
+        }
+    }
+
     fn rewrite_expr_in_place(&self, expr: &mut IrExpr) {
         match &mut expr.kind {
             IrExprKind::Var { c_name, .. } => {
@@ -578,6 +809,7 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::ListPop { list: e, .. }
             | IrExprKind::Await { future: e, .. }
             | IrExprKind::BlockOn { future: e, .. }
+            | IrExprKind::SpawnTask { future: e, .. }
             | IrExprKind::SleepMs { ms: e, .. }
             | IrExprKind::EnumVariantTagIs { expr: e, .. }
             | IrExprKind::EnumVariantField { expr: e, .. }
@@ -595,8 +827,36 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::SharedStrongCount { expr: e }
             | IrExprKind::WeakUpgrade { weak: e, .. }
             | IrExprKind::WeakStrongCount { expr: e }
-            | IrExprKind::WeakWeakCount { expr: e } => self.rewrite_expr_in_place(e),
+            | IrExprKind::WeakWeakCount { expr: e }
+            | IrExprKind::SpanStart { expr: e }
+            | IrExprKind::SpanLen { expr: e }
+            | IrExprKind::ArenaBytesUsed { arena: e }
+            | IrExprKind::ThreadJoin { thread: e }
+            | IrExprKind::PtrIsNull { ptr: e }
+            | IrExprKind::PtrReadByte { ptr: e }
+            | IrExprKind::PtrReadInt { ptr: e }
+            | IrExprKind::PtrToString { ptr: e }
+            | IrExprKind::FileReadAll { file: e }
+            | IrExprKind::FileReadLine { file: e, .. }
+            | IrExprKind::FileFlush { file: e }
+            | IrExprKind::FileClose { file: e }
+            | IrExprKind::ReadFile { path: e, .. }
+            | IrExprKind::ChannelBounded { cap: e, .. }
+            | IrExprKind::SharedNew { val: e, .. }
+            | IrExprKind::MutexNew { val: e, .. }
+            | IrExprKind::MutexGet { expr: e }
+            | IrExprKind::RwLockNew { val: e, .. }
+            | IrExprKind::RwLockGet { expr: e } => self.rewrite_expr_in_place(e),
+            IrExprKind::StringWithCstr { s: e, callback }
+            | IrExprKind::SharedWith { shared: e, callback }
+            | IrExprKind::MutexLock { mutex: e, callback }
+            | IrExprKind::RwLockRead { rwlock: e, callback }
+            | IrExprKind::RwLockWrite { rwlock: e, callback } => {
+                self.rewrite_expr_in_place(e);
+                self.rewrite_call_arg_in_place(callback);
+            }
             IrExprKind::JoinFutures { f1, f2, .. }
+            | IrExprKind::SelectFutures { f1, f2, .. }
             | IrExprKind::ChannelSend {
                 channel: f1,
                 val: f2,
@@ -638,15 +898,64 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::StringConcat { left, right }
             | IrExprKind::StringByteAt { s: left, index: right }
             | IrExprKind::StringSlice { s: left, span: right }
-            | IrExprKind::Index { base: left, index: right } => {
+            | IrExprKind::Index { base: left, index: right }
+            | IrExprKind::SpanNew { start: left, len: right }
+            | IrExprKind::ArenaAllocStr { arena: left, s: right }
+            | IrExprKind::ArenaSlice { arena: left, span: right }
+            | IrExprKind::ArenaAlloc { arena: left, val: right, .. }
+            | IrExprKind::ArenaGet { arena: left, r: right, .. }
+            | IrExprKind::MapRemove { map: left, key: right, .. }
+            | IrExprKind::PoolGet { pool: left, handle: right }
+            | IrExprKind::PtrOffset { ptr: left, bytes: right }
+            | IrExprKind::PtrWriteByte { ptr: left, byte: right }
+            | IrExprKind::PtrWriteInt { ptr: left, val: right }
+            | IrExprKind::PtrToStringLen { ptr: left, len: right }
+            | IrExprKind::FileOpen { path: left, mode: right, .. }
+            | IrExprKind::FileWriteStr { file: left, s: right, .. }
+            | IrExprKind::WriteFile { path: left, contents: right, .. } => {
                 self.rewrite_expr_in_place(left);
                 self.rewrite_expr_in_place(right);
             }
-            IrExprKind::Call { args, .. } => {
+            IrExprKind::MapWith { map: left, key: right, callback }
+            | IrExprKind::MapWithMut { map: left, key: right, callback }
+            | IrExprKind::PoolWith { pool: left, handle: right, callback }
+            | IrExprKind::PoolWithMut { pool: left, handle: right, callback }
+            | IrExprKind::ArenaWithMut { arena: left, r: right, callback, .. } => {
+                self.rewrite_expr_in_place(left);
+                self.rewrite_expr_in_place(right);
+                self.rewrite_call_arg_in_place(callback);
+            }
+            IrExprKind::MapUpsert { map, key, default_val, callback } => {
+                self.rewrite_expr_in_place(map);
+                self.rewrite_expr_in_place(key);
+                self.rewrite_expr_in_place(default_val);
+                self.rewrite_call_arg_in_place(callback);
+            }
+            IrExprKind::PoolWithPairMut { pool, h1, h2, callback } => {
+                self.rewrite_expr_in_place(pool);
+                self.rewrite_expr_in_place(h1);
+                self.rewrite_expr_in_place(h2);
+                self.rewrite_call_arg_in_place(callback);
+            }
+            IrExprKind::ListWithPairMut { list, i, j, callback, .. } => {
+                self.rewrite_expr_in_place(list);
+                self.rewrite_expr_in_place(i);
+                self.rewrite_expr_in_place(j);
+                self.rewrite_call_arg_in_place(callback);
+            }
+            IrExprKind::ArenaSet { arena, r, val, .. } => {
+                self.rewrite_expr_in_place(arena);
+                self.rewrite_expr_in_place(r);
+                self.rewrite_expr_in_place(val);
+            }
+            IrExprKind::ExternCall { args, .. } => {
                 for a in args {
-                    if let IrCallArg::Value { expr, .. } = a {
-                        self.rewrite_expr_in_place(expr);
-                    }
+                    self.rewrite_expr_in_place(a);
+                }
+            }
+            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+                for a in args {
+                    self.rewrite_call_arg_in_place(a);
                 }
             }
             IrExprKind::StructLit { fields, .. } => {
@@ -802,6 +1111,24 @@ impl<'a> PollEmitter<'a> {
                 format!(
                     "((noor_{fc}){{ .__state = 0, .d1 = 0, .d2 = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
                 )
+            }
+            IrExprKind::SelectFutures {
+                f1,
+                f2,
+                future_id,
+                ..
+            } => {
+                let fc = &self.program.futures[future_id.0].c_name;
+                let f1_c = self.emit_expr_hoisting_awaits(out, f1, pad);
+                let f2_c = self.emit_expr_hoisting_awaits(out, f2, pad);
+                format!(
+                    "((noor_{fc}){{ .__state = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
+                )
+            }
+            IrExprKind::SpawnTask { future, future_id } => {
+                let fc = &self.program.futures[future_id.0].c_name;
+                let fut_c = self.emit_expr_hoisting_awaits(out, future, pad);
+                format!("__noor_spawn_{fc}({fut_c})")
             }
             IrExprKind::SleepMs { ms, future_id } => {
                 let fc = &self.program.futures[future_id.0].c_name;
@@ -1081,9 +1408,13 @@ impl<'a> PollEmitter<'a> {
 fn expr_has_await(expr: &IrExpr) -> bool {
     match &expr.kind {
         IrExprKind::Await { .. } => true,
-        IrExprKind::BlockOn { future, .. } => expr_has_await(future),
+        IrExprKind::BlockOn { future, .. } | IrExprKind::SpawnTask { future, .. } => {
+            expr_has_await(future)
+        }
         IrExprKind::SleepMs { ms, .. } => expr_has_await(ms),
-        IrExprKind::JoinFutures { f1, f2, .. } => expr_has_await(f1) || expr_has_await(f2),
+        IrExprKind::JoinFutures { f1, f2, .. } | IrExprKind::SelectFutures { f1, f2, .. } => {
+            expr_has_await(f1) || expr_has_await(f2)
+        }
         IrExprKind::Unary { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }

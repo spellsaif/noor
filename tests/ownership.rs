@@ -1121,7 +1121,7 @@ fn rejects_invalid_async_await() {
             }
             fun main() {}
         "#,
-        "Future",
+        "Task",
     );
 
     assert_compile_fails(
@@ -1208,5 +1208,70 @@ fn asan_async_yield_sleep_join_for_and_methods() {
     // sum_list: (10+1) + (10+2) + (10+3) + (10+1) = 11 + 12 + 13 + 11 = 47
     assert_eq!(out.trim(), "a1,b1,a2,b2\n47");
 }
+
+#[test]
+fn asan_task_spawn_and_select() {
+    let out = compile_and_run_asan(
+        r#"
+            task fun bg_worker(move tx: Sender<String>, move label: String) {
+                wait Task.yield_now();
+                tx.send(label + ":done");
+            }
+
+            task fun fast_task() {
+                wait Task.yield_now();
+            }
+
+            task fun slow_task_owned(move payload: String) {
+                let kept = payload + "-kept";
+                wait Task.sleep_ms(200);
+                if kept.len() < 0 {
+                    println(kept);
+                }
+            }
+
+            task fun run_all(move tx: Sender<String>) Int {
+                let tx2 = tx.clone();
+                Task.spawn(bg_worker(move tx, "w1"));
+                Task.spawn(bg_worker(move tx2, "w2"));
+
+                let win1 = wait Task.select(fast_task(), slow_task_owned("drop-second"));
+                let win2 = wait Task.select(slow_task_owned("drop-first"), fast_task());
+
+                wait Task.sleep_ms(10);
+                return win1 * 10 + win2;
+            }
+
+            fun main() {
+                let ch: Channel<String> = Channel.new();
+                let tx = ch.sender();
+                let rx = ch.receiver();
+
+                let sel = Task.run(run_all(move tx));
+                println(sel);
+
+                mut count = 0;
+                for _ in 0..2 {
+                    match rx.recv() {
+                        case Some(s) {
+                            if s == "w1:done" || s == "w2:done" {
+                                count += 1;
+                            }
+                        }
+                        case None {}
+                    }
+                }
+                println(count);
+            }
+        "#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1\n2");
+}
+
 
 

@@ -159,6 +159,7 @@ pub enum FutureKind {
     Yield,
     Sleep,
     Join(FutureId, FutureId),
+    Select(FutureId, FutureId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -955,6 +956,17 @@ pub enum TypedExprKind {
         f2: Box<TypedExpr>,
         f1_id: FutureId,
         f2_id: FutureId,
+        future_id: FutureId,
+    },
+    SelectFutures {
+        f1: Box<TypedExpr>,
+        f2: Box<TypedExpr>,
+        f1_id: FutureId,
+        f2_id: FutureId,
+        future_id: FutureId,
+    },
+    SpawnTask {
+        future: Box<TypedExpr>,
         future_id: FutureId,
     },
 }

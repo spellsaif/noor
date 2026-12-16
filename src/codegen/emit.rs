@@ -1699,12 +1699,12 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             let fc = &fut.c_name;
             if fut.out_ty == Type::Void {
                 format!(
-                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); __noor_next_wake_ms = -1LL; while (!noor_poll_{fc}(&__bf)) {{ __noor_reactor_wait(); }} }}))"
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); __noor_next_wake_ms = -1LL; while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf)) break; __noor_reactor_wait(); }} __noor_reactor_drain_tasks(); }}))"
                 )
             } else {
                 let out_c = c_type(fut.out_ty, program);
                 format!(
-                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); {out_c} __bout; __noor_next_wake_ms = -1LL; while (!noor_poll_{fc}(&__bf, &__bout)) {{ __noor_reactor_wait(); }} __bout; }}))"
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); {out_c} __bout; __noor_next_wake_ms = -1LL; while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf, &__bout)) break; __noor_reactor_wait(); }} __noor_reactor_drain_tasks(); __bout; }}))"
                 )
             }
         }
@@ -1729,6 +1729,24 @@ pub(super) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
             format!(
                 "((noor_{fc}){{ .__state = 0, .d1 = 0, .d2 = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
             )
+        }
+        IrExprKind::SelectFutures {
+            f1,
+            f2,
+            future_id,
+            ..
+        } => {
+            let fc = &program.futures[future_id.0].c_name;
+            let f1_c = emit_expr(f1, program);
+            let f2_c = emit_expr(f2, program);
+            format!(
+                "((noor_{fc}){{ .__state = 0, .s1 = ({f1_c}), .s2 = ({f2_c}) }})"
+            )
+        }
+        IrExprKind::SpawnTask { future, future_id } => {
+            let fc = &program.futures[future_id.0].c_name;
+            let fut_c = emit_expr(future, program);
+            format!("__noor_spawn_{fc}({fut_c})")
         }
     }
 }

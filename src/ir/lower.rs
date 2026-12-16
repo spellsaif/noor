@@ -2650,6 +2650,33 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::SelectFutures {
+                f1,
+                f2,
+                f1_id,
+                f2_id,
+                future_id,
+            } => {
+                let ir_f1 = self.lower_expr(f1, true, pre, post_writes, temp_drops)?;
+                let ir_f2 = self.lower_expr(f2, true, pre, post_writes, temp_drops)?;
+                is_owned_rvalue = true;
+                IrExprKind::SelectFutures {
+                    f1: Box::new(ir_f1),
+                    f2: Box::new(ir_f2),
+                    f1_id: *f1_id,
+                    f2_id: *f2_id,
+                    future_id: *future_id,
+                }
+            }
+
+            TypedExprKind::SpawnTask { future, future_id } => {
+                let ir_fut = self.lower_expr(future, true, pre, post_writes, temp_drops)?;
+                IrExprKind::SpawnTask {
+                    future: Box::new(ir_fut),
+                    future_id: *future_id,
+                }
+            }
+
             TypedExprKind::TryResult {
                 expr: inner,
                 src_enum,

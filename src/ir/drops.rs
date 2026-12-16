@@ -536,6 +536,7 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::ReadFile { path: e, .. }
         | TypedExprKind::Await { future: e, .. }
         | TypedExprKind::BlockOn { future: e, .. }
+        | TypedExprKind::SpawnTask { future: e, .. }
         | TypedExprKind::SleepMs { ms: e, .. }
         | TypedExprKind::Println { arg: e } => typed_expr_has_try(e),
         TypedExprKind::StringByteAt { s: a, index: b }
@@ -548,6 +549,7 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::WriteFile { path: a, contents: b, .. }
         | TypedExprKind::SpanNew { start: a, len: b }
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
+        | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
         | TypedExprKind::StringSlice { s: a, span: b } => {
             typed_expr_has_try(a) || typed_expr_has_try(b)
         }

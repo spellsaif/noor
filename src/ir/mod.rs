@@ -684,6 +684,17 @@ pub enum IrExprKind {
         f2_id: FutureId,
         future_id: FutureId,
     },
+    SelectFutures {
+        f1: Box<IrExpr>,
+        f2: Box<IrExpr>,
+        f1_id: FutureId,
+        f2_id: FutureId,
+        future_id: FutureId,
+    },
+    SpawnTask {
+        future: Box<IrExpr>,
+        future_id: FutureId,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

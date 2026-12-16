@@ -203,7 +203,9 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         | IrExprKind::StringLen { expr: base }
         | IrExprKind::IntToString { expr: base }
         | IrExprKind::ListLen { expr: base } => verify_expr(base, program, ctx)?,
-        IrExprKind::Await { future, future_id } | IrExprKind::BlockOn { future, future_id } => {
+        IrExprKind::Await { future, future_id }
+        | IrExprKind::BlockOn { future, future_id }
+        | IrExprKind::SpawnTask { future, future_id } => {
             if future_id.0 >= program.futures.len() {
                 return Err(format!(
                     "IR verification failed in '{ctx}': invalid future id {}",
@@ -222,6 +224,13 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
             verify_expr(ms, program, ctx)?;
         }
         IrExprKind::JoinFutures {
+            f1,
+            f2,
+            f1_id,
+            f2_id,
+            future_id,
+        }
+        | IrExprKind::SelectFutures {
             f1,
             f2,
             f1_id,

@@ -517,7 +517,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Err(err(
                         expr.span,
                         &format!(
-                            "`wait` requires a `Future` value, found {}",
+                            "`wait` requires a `Task` value, found {}",
                             self.mono.format_type(typed_inner.ty)
                         ),
                     ));
@@ -1020,7 +1020,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             let (Type::Future(f1_id), Type::Future(f2_id)) = (f1.ty, f2.ty) else {
                 return Err(err(
                     span,
-                    "`join` requires two `Future<Void>` arguments",
+                    "`join` requires two `Task<Void>` arguments",
                 ));
             };
             if self.mono.mono_futures[f1_id.0].out_ty != Type::Void
@@ -1028,7 +1028,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             {
                 return Err(err(
                     span,
-                    "`join` currently requires `Future<Void>` futures",
+                    "`join` currently requires `Task<Void>` tasks",
                 ));
             }
             let fid = self.mono.ensure_join_future(f1_id, f2_id);
@@ -1062,7 +1062,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 return Err(err(
                     args[0].span,
                     &format!(
-                        "`block_on` requires a `Future` value, found {}",
+                        "`block_on` requires a `Task` value, found {}",
                         self.mono.format_type(typed_arg.ty)
                     ),
                 ));

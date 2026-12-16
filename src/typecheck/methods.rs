@@ -34,7 +34,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 return Err(err(
                                     args[0].span,
                                     &format!(
-                                        "`Task.run` requires a `Future` value, found {}",
+                                        "`Task.run` requires a `Task` value, found {}",
                                         self.mono.format_type(typed_arg.ty)
                                     ),
                                 ));
@@ -99,12 +99,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             let f1 = self.check_expr(&args[0].expr, None)?;
                             let f2 = self.check_expr(&args[1].expr, None)?;
                             let (Type::Future(f1_id), Type::Future(f2_id)) = (f1.ty, f2.ty) else {
-                                return Err(err(span, "`Task.join` requires two `Future<Void>` arguments"));
+                                return Err(err(span, "`Task.join` requires two `Task<Void>` arguments"));
                             };
                             if self.mono.mono_futures[f1_id.0].out_ty != Type::Void
                                 || self.mono.mono_futures[f2_id.0].out_ty != Type::Void
                             {
-                                return Err(err(span, "`Task.join` currently requires `Future<Void>` futures"));
+                                return Err(err(span, "`Task.join` currently requires `Task<Void>` tasks"));
                             }
                             let fid = self.mono.ensure_join_future(f1_id, f2_id);
                             return Ok(TypedExpr {
@@ -118,10 +118,78 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ty: Type::Future(fid),
                             });
                         }
+                        "select" => {
+                            if args.len() != 2 {
+                                return Err(err(
+                                    span,
+                                    &format!("`Task.select` expects 2 arguments, found {}", args.len()),
+                                ));
+                            }
+                            for a in args {
+                                if a.mode == ArgMode::Mut {
+                                    return Err(err(a.span, "`Task.select` consumes futures; do not pass `mut`"));
+                                }
+                            }
+                            let f1 = self.check_expr(&args[0].expr, None)?;
+                            let f2 = self.check_expr(&args[1].expr, None)?;
+                            let (Type::Future(f1_id), Type::Future(f2_id)) = (f1.ty, f2.ty) else {
+                                return Err(err(span, "`Task.select` requires two `Task<Void>` arguments"));
+                            };
+                            if self.mono.mono_futures[f1_id.0].out_ty != Type::Void
+                                || self.mono.mono_futures[f2_id.0].out_ty != Type::Void
+                            {
+                                return Err(err(span, "`Task.select` currently requires `Task<Void>` tasks"));
+                            }
+                            let fid = self.mono.ensure_select_future(f1_id, f2_id);
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::SelectFutures {
+                                    f1: Box::new(f1),
+                                    f2: Box::new(f2),
+                                    f1_id,
+                                    f2_id,
+                                    future_id: fid,
+                                },
+                                ty: Type::Future(fid),
+                            });
+                        }
+                        "spawn" => {
+                            if args.len() != 1 {
+                                return Err(err(
+                                    span,
+                                    &format!("`Task.spawn` expects 1 argument, found {}", args.len()),
+                                ));
+                            }
+                            if args[0].mode == ArgMode::Mut {
+                                return Err(err(args[0].span, "`Task.spawn` consumes the task; do not pass `mut`"));
+                            }
+                            let typed_arg = self.check_expr(&args[0].expr, None)?;
+                            let Type::Future(fid) = typed_arg.ty else {
+                                return Err(err(
+                                    args[0].span,
+                                    &format!(
+                                        "`Task.spawn` requires a `Task<Void>` value, found {}",
+                                        self.mono.format_type(typed_arg.ty)
+                                    ),
+                                ));
+                            };
+                            if self.mono.mono_futures[fid.0].out_ty != Type::Void {
+                                return Err(err(
+                                    args[0].span,
+                                    "`Task.spawn` requires a `Task<Void>` task",
+                                ));
+                            }
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::SpawnTask {
+                                    future: Box::new(typed_arg),
+                                    future_id: fid,
+                                },
+                                ty: Type::Void,
+                            });
+                        }
                         _ => {
                             return Err(err(
                                 span,
-                                &format!("`Task` has no method '{method}' (supported: run, yield_now, sleep_ms, join)"),
+                                &format!("`Task` has no method '{method}' (supported: run, yield_now, sleep_ms, join, select, spawn)"),
                             ));
                         }
                     }

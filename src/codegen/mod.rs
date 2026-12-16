@@ -82,6 +82,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     let has_args = uses_args(program);
     let has_with_cstr = uses_with_cstr(program);
     let uses_alloc = uses_string_or_list(program)
+        || !program.futures.is_empty()
         || has_file
         || has_ptr_ops
         || has_args
