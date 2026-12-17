@@ -74,8 +74,11 @@ noor build --release
 
 ## About & Motivation
 
-Noor was created by **Saif** ([GitHub](https://github.com/spellsaif) · [X @oxnanasi](https://x.com/oxnanasi)) out of a simple question: *can a systems language give you Rust-grade compile-time memory and data-race safety, zero-GC C performance, and deterministic cleanup—without `'a` lifetimes, `Pin`, or heavyweight ceremony?*
+Noor was created by **Saif** ([GitHub](https://github.com/spellsaif) · [X @oxnanasi](https://x.com/oxnanasi)) out of a stubborn itch: *why should getting zero-GC C speed and compile-time safety require either fighting `'a` lifetimes and `Pin` like it's a boss fight, or praying to the undefined-behavior gods in C?*
 
-Instead of fighting borrow-checker lifetimes across structs and async boundaries, Noor bets on **The Golden Simplification**: scoped `in`/`mut` borrows, non-escaping callbacks, generational `Pool<T>` / `Span` handles, and unified `scope`/`spawn` concurrency that compiles straight to clean C.
+So Noor takes a whole toolbox of opinionated bets across memory management and concurrency:
+- **Scoped ownership without `'a`:** `in`/`mut`/`move` parameters, non-escaping callbacks, automatic C `restrict`, and flow-sensitive drop flags so `drop()` fires deterministically (even when `?` bails early or `Task.select` cancels a loser).
+- **Zero-GC data structures that don't make you clone everything:** 3-array generational `Pool<T>` with 8-byte niche-packed `Handle<T>?`, bump-allocated `Arena` (statically guarded against leaked file handles), pointer-free `Span` slices, 24-byte SSO `String`, Robin Hood `Map<K, V>`, and disjoint `List.with_pair_mut` / `with_split_mut`.
+- **Honest concurrency & cycle policy:** `Shared<T>` / `Weak<T>` with compile-time Tarjan SCC cycle warnings instead of a hidden GC, lock-free `AtomicInt` / `AtomicBool` / `Channel<T>`, and one `scope`/`spawn` model for both OS worker pools and stackless `task fun` state machines.
 
-*Built with AI-assisted engineering as a pair-programmer for compiler implementation, sanitizer testing, and documentation.*
+*Built with AI-assisted engineering as a tireless pair-programmer (that never complains about writing another ASan/TSan edge-case test).*
