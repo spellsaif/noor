@@ -458,7 +458,9 @@ pub(super) fn collect_active_flags(stmts: &[IrStmt], flags: &mut HashSet<String>
             IrStmt::While { body, .. }
             | IrStmt::For { body, .. }
             | IrStmt::ForRange { body, .. }
-            | IrStmt::Scope(body) => {
+            | IrStmt::Scope(body)
+            | IrStmt::SyncScope { body, .. }
+            | IrStmt::AsyncScope { body, .. } => {
                 collect_active_flags(body, flags);
             }
             IrStmt::Match { arms, .. } => {
@@ -491,7 +493,9 @@ pub(super) fn prune_unused_flags(stmts: &mut Vec<IrStmt>, active: &HashSet<Strin
             IrStmt::While { body, .. }
             | IrStmt::For { body, .. }
             | IrStmt::ForRange { body, .. }
-            | IrStmt::Scope(body) => {
+            | IrStmt::Scope(body)
+            | IrStmt::SyncScope { body, .. }
+            | IrStmt::AsyncScope { body, .. } => {
                 prune_unused_flags(body, active);
             }
             IrStmt::Match { arms, .. } => {

@@ -227,6 +227,14 @@ pub enum Stmt {
         body: Block,
         span: Span,
     },
+    Scope {
+        body: Block,
+        span: Span,
+    },
+    Spawn {
+        body: Block,
+        span: Span,
+    },
     Unsafe {
         body: Block,
         span: Span,

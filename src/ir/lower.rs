@@ -4,10 +4,14 @@ pub(super) struct LowerCtx<'a> {
     pub(super) func_name: &'a str,
     pub(super) structs: &'a [MonoStructDef],
     pub(super) enums: &'a [MonoEnumDef],
+    pub(super) futures_out: &'a mut Vec<MonoFutureDef>,
+    pub(super) extra_functions_out: &'a mut Vec<IrFunction>,
     pub(super) callbacks_out: &'a mut Vec<IrLiftedCallback>,
     pub(super) next_cb_id: &'a mut usize,
     pub(super) lifted_threads_out: &'a mut Vec<IrLiftedThread>,
     pub(super) next_thread_id: &'a mut usize,
+    pub(super) lifted_scope_spawns_out: &'a mut Vec<IrLiftedScopeSpawn>,
+    pub(super) next_scope_spawn_id: &'a mut usize,
     pub(super) callback_params: HashMap<String, String>,
     pub(super) locals: Vec<LocalMeta>,
     pub(super) used_c_names: HashSet<String>,
@@ -16,6 +20,8 @@ pub(super) struct LowerCtx<'a> {
     pub(super) states: HashMap<LocalId, InitState>,
     pub(super) loop_stack: Vec<(usize, LoopExitStates)>,
     pub(super) active_for_borrows: HashMap<LocalId, usize>,
+    pub(super) active_sync_scopes: Vec<(usize, String)>,
+    pub(super) active_async_scopes: Vec<(usize, String)>,
     pub(super) temp_counter: usize,
     pub(super) suppress_flag_writes: bool,
     pub(super) in_flight_try_drops: Vec<(IrExpr, Type)>,
@@ -23,6 +29,22 @@ pub(super) struct LowerCtx<'a> {
 }
 
 impl<'a> LowerCtx<'a> {
+    pub(super) fn emit_scope_joins_from(&self, min_depth: usize, out: &mut Vec<IrStmt>) {
+        for (depth, scope_var) in self.active_sync_scopes.iter().rev() {
+            if *depth >= min_depth {
+                out.push(IrStmt::SyncScopeJoin {
+                    scope_var: scope_var.clone(),
+                });
+            }
+        }
+        for (depth, scope_var) in self.active_async_scopes.iter().rev() {
+            if *depth >= min_depth {
+                out.push(IrStmt::AsyncScopeJoin {
+                    scope_var: scope_var.clone(),
+                });
+            }
+        }
+    }
     pub(super) fn type_needs_drop(&self, ty: Type) -> bool {
         match ty {
             Type::String
@@ -429,6 +451,7 @@ impl<'a> LowerCtx<'a> {
                 };
 
                 drops.extend(temp_drops);
+                self.emit_scope_joins_from(0, &mut drops);
                 for scope in self.scopes.iter().rev() {
                     drops.extend(self.emit_drops_for_locals(scope));
                 }
@@ -1047,6 +1070,279 @@ impl<'a> LowerCtx<'a> {
                 Ok(inner_term)
             }
 
+            TypedStmt::Scope { body, is_async } => {
+                let scope_var = self.next_temp_name(if *is_async {
+                    "__noor_ascope"
+                } else {
+                    "__noor_scope"
+                });
+                let scope_depth = self.scopes.len();
+                if *is_async {
+                    self.active_async_scopes.push((scope_depth, scope_var.clone()));
+                } else {
+                    self.active_sync_scopes.push((scope_depth, scope_var.clone()));
+                }
+                self.scopes.push(Vec::new());
+                self.name_scopes.push(HashMap::new());
+                let (mut inner_ir, inner_term) = self.lower_block(body, false)?;
+                let scope_locals = self.scopes.pop().unwrap();
+                self.name_scopes.pop().unwrap();
+                if *is_async {
+                    self.active_async_scopes.pop();
+                } else {
+                    self.active_sync_scopes.pop();
+                }
+                if !inner_term {
+                    if *is_async {
+                        inner_ir.push(IrStmt::AsyncScopeJoin {
+                            scope_var: scope_var.clone(),
+                        });
+                    } else {
+                        inner_ir.push(IrStmt::SyncScopeJoin {
+                            scope_var: scope_var.clone(),
+                        });
+                    }
+                    inner_ir.extend(self.emit_drops_for_locals(&scope_locals));
+                }
+                for id in scope_locals {
+                    self.states.remove(&id);
+                }
+                if *is_async {
+                    out.push(IrStmt::AsyncScope {
+                        scope_var,
+                        body: inner_ir,
+                    });
+                } else {
+                    out.push(IrStmt::SyncScope {
+                        scope_var,
+                        body: inner_ir,
+                    });
+                }
+                Ok(inner_term)
+            }
+
+            TypedStmt::Spawn {
+                captures,
+                body,
+                is_async,
+            } => {
+                let mut ir_captures = Vec::with_capacity(captures.len());
+                for (cap_idx, c) in captures.iter().enumerate() {
+                    let ty = c.ty.expect("spawn capture has concrete type");
+                    let local = self
+                        .lookup_local(&c.name)
+                        .expect("captured outer variable in scope");
+                    self.ensure_place_readable(&PlaceInfo {
+                        local,
+                        path: Vec::new(),
+                        label: c.name.clone(),
+                    })?;
+                    if c.is_mut
+                        && self.active_for_borrows.get(&local).copied().unwrap_or(0) > 0
+                        && !self.locals[local.0].is_mut_param
+                    {
+                        return Err(format!(
+                            "{}: cannot mutably borrow '{}' in `spawn` while it is borrowed by a `for` loop",
+                            self.err_prefix(), c.name
+                        ));
+                    }
+                    let meta = &self.locals[local.0];
+                    ir_captures.push(IrCapture {
+                        outer_c_name: meta.c_name.clone(),
+                        field_name: format!("c_{}_{}", c.name, cap_idx),
+                        kind: IrCaptureKind::Value {
+                            ty,
+                            is_mut: c.is_mut,
+                        },
+                        outer_is_mut_param: meta.is_mut_param,
+                    });
+                }
+
+                if *is_async {
+                    let scope_var = self
+                        .active_async_scopes
+                        .last()
+                        .expect("async spawn inside async scope")
+                        .1
+                        .clone();
+                    let fid = FutureId(self.futures_out.len());
+                    let fut_c_name = format!("__noor_ascope_fut_{}", fid.0);
+                    let fn_c_name = format!("__noor_ascope_fn_{}", fid.0);
+                    self.futures_out.push(MonoFutureDef {
+                        id: fid,
+                        c_name: fut_c_name.clone(),
+                        display_name: fn_c_name.clone(),
+                        out_ty: Type::Void,
+                        kind: crate::typecheck::FutureKind::User,
+                    });
+
+                    let mut sp_params = Vec::with_capacity(captures.len());
+                    let mut sp_body;
+                    let mut sp_param_drop_flags = Vec::new();
+                    {
+                        let mut sp_ctx = LowerCtx {
+                            func_name: self.func_name,
+                            structs: self.structs,
+                            enums: self.enums,
+                            futures_out: self.futures_out,
+                            extra_functions_out: self.extra_functions_out,
+                            callbacks_out: self.callbacks_out,
+                            next_cb_id: self.next_cb_id,
+                            lifted_threads_out: self.lifted_threads_out,
+                            next_thread_id: self.next_thread_id,
+                            lifted_scope_spawns_out: self.lifted_scope_spawns_out,
+                            next_scope_spawn_id: self.next_scope_spawn_id,
+                            callback_params: HashMap::new(),
+                            locals: Vec::new(),
+                            used_c_names: HashSet::new(),
+                            scopes: vec![Vec::new()],
+                            name_scopes: vec![HashMap::new()],
+                            states: HashMap::new(),
+                            loop_stack: Vec::new(),
+                            active_for_borrows: HashMap::new(),
+                            active_sync_scopes: Vec::new(),
+                            active_async_scopes: Vec::new(),
+                            temp_counter: 0,
+                            suppress_flag_writes: false,
+                            in_flight_try_drops: Vec::new(),
+                            current_span: self.current_span,
+                        };
+                        for (cap_spec, ir_cap) in captures.iter().zip(ir_captures.iter()) {
+                            let IrCaptureKind::Value { ty, .. } = ir_cap.kind else {
+                                unreachable!();
+                            };
+                            let id = sp_ctx.alloc_local(cap_spec.name.clone(), ty, true, true);
+                            sp_ctx.states.insert(id, InitState::Owned);
+                            sp_params.push(IrParam::Value {
+                                local: id,
+                                mode: ParamMode::Mut,
+                                c_name: sp_ctx.locals[id.0].c_name.clone(),
+                                ty,
+                            });
+                        }
+                        let (lowered_body, terminated) = sp_ctx.lower_block(body, false)?;
+                        sp_body = lowered_body;
+                        if !terminated {
+                            let root_scope = sp_ctx.scopes[0].clone();
+                            sp_body.extend(sp_ctx.emit_drops_for_locals(&root_scope));
+                        }
+                        let mut active_flags = HashSet::new();
+                        collect_active_flags(&sp_body, &mut active_flags);
+                        prune_unused_flags(&mut sp_body, &active_flags);
+                        for p in &sp_params {
+                            if let IrParam::Value { c_name, .. } = p {
+                                let lid = sp_ctx.lookup_local(c_name).unwrap_or(LocalId(0));
+                                for (fk, fname) in sp_ctx.all_flag_decls_for_local(lid) {
+                                    if active_flags.contains(&fname) {
+                                        sp_param_drop_flags.push((fk, fname));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    self.extra_functions_out.push(IrFunction {
+                        name: fn_c_name.clone(),
+                        c_name: fn_c_name.clone(),
+                        is_async: true,
+                        future_id: Some(fid),
+                        params: sp_params,
+                        return_type: Type::Future(fid),
+                        param_drop_flags: sp_param_drop_flags,
+                        body: sp_body,
+                    });
+                    out.push(IrStmt::AsyncScopeSpawn {
+                        scope_var,
+                        future_id: fid,
+                        fn_c_name,
+                        captures: ir_captures,
+                    });
+                } else {
+                    let scope_var = self
+                        .active_sync_scopes
+                        .last()
+                        .expect("sync spawn inside sync scope")
+                        .1
+                        .clone();
+                    let spawn_id = *self.next_scope_spawn_id;
+                    *self.next_scope_spawn_id += 1;
+                    let fn_c_name = format!("__noor_scope_fn_{spawn_id}");
+                    let env_c_type = format!("__noor_scope_env_{spawn_id}");
+
+                    let mut sp_body;
+                    let mut sp_param_drop_flags = Vec::new();
+                    let mut sp_captures = Vec::with_capacity(captures.len());
+                    {
+                        let mut sp_ctx = LowerCtx {
+                            func_name: self.func_name,
+                            structs: self.structs,
+                            enums: self.enums,
+                            futures_out: self.futures_out,
+                            extra_functions_out: self.extra_functions_out,
+                            callbacks_out: self.callbacks_out,
+                            next_cb_id: self.next_cb_id,
+                            lifted_threads_out: self.lifted_threads_out,
+                            next_thread_id: self.next_thread_id,
+                            lifted_scope_spawns_out: self.lifted_scope_spawns_out,
+                            next_scope_spawn_id: self.next_scope_spawn_id,
+                            callback_params: HashMap::new(),
+                            locals: Vec::new(),
+                            used_c_names: HashSet::new(),
+                            scopes: vec![Vec::new()],
+                            name_scopes: vec![HashMap::new()],
+                            states: HashMap::new(),
+                            loop_stack: Vec::new(),
+                            active_for_borrows: HashMap::new(),
+                            active_sync_scopes: Vec::new(),
+                            active_async_scopes: Vec::new(),
+                            temp_counter: 0,
+                            suppress_flag_writes: false,
+                            in_flight_try_drops: Vec::new(),
+                            current_span: self.current_span,
+                        };
+                        let mut cap_local_ids = Vec::with_capacity(captures.len());
+                        for (cap_spec, ir_cap) in captures.iter().zip(ir_captures.iter()) {
+                            let ty = cap_spec.ty.expect("sync spawn capture has type");
+                            let id = sp_ctx.alloc_local(cap_spec.name.clone(), ty, true, true);
+                            sp_ctx.states.insert(id, InitState::Owned);
+                            sp_captures.push((sp_ctx.locals[id.0].c_name.clone(), ir_cap.clone()));
+                            cap_local_ids.push(id);
+                        }
+                        let (lowered_body, terminated) = sp_ctx.lower_block(body, false)?;
+                        sp_body = lowered_body;
+                        if !terminated {
+                            let root_scope = sp_ctx.scopes[0].clone();
+                            sp_body.extend(sp_ctx.emit_drops_for_locals(&root_scope));
+                        }
+                        let mut active_flags = HashSet::new();
+                        collect_active_flags(&sp_body, &mut active_flags);
+                        prune_unused_flags(&mut sp_body, &active_flags);
+                        for id in cap_local_ids {
+                            for (fk, fname) in sp_ctx.all_flag_decls_for_local(id) {
+                                if active_flags.contains(&fname) {
+                                    sp_param_drop_flags.push((fk, fname));
+                                }
+                            }
+                        }
+                    }
+
+                    self.lifted_scope_spawns_out.push(IrLiftedScopeSpawn {
+                        id: spawn_id,
+                        fn_c_name,
+                        env_c_type,
+                        captures: sp_captures,
+                        body: sp_body,
+                        param_drop_flags: sp_param_drop_flags,
+                    });
+                    out.push(IrStmt::SyncScopeSpawn {
+                        scope_var,
+                        lifted_id: spawn_id,
+                        captures: ir_captures,
+                    });
+                }
+                Ok(false)
+            }
+
             TypedStmt::Unsafe { body } => {
                 self.scopes.push(Vec::new());
                 self.name_scopes.push(HashMap::new());
@@ -1069,6 +1365,7 @@ impl<'a> LowerCtx<'a> {
                     .last()
                     .expect("typechecked break inside loop");
                 let loop_depth = *loop_depth;
+                self.emit_scope_joins_from(loop_depth, out);
                 for scope in self.scopes[loop_depth..].iter().rev() {
                     out.extend(self.emit_drops_for_locals(scope));
                 }
@@ -1089,6 +1386,7 @@ impl<'a> LowerCtx<'a> {
                     .last()
                     .expect("typechecked continue inside loop");
                 let loop_depth = *loop_depth;
+                self.emit_scope_joins_from(loop_depth, out);
                 for scope in self.scopes[loop_depth..].iter().rev() {
                     out.extend(self.emit_drops_for_locals(scope));
                 }
@@ -2363,10 +2661,14 @@ impl<'a> LowerCtx<'a> {
                         func_name: self.func_name,
                         structs: self.structs,
                         enums: self.enums,
+                        futures_out: self.futures_out,
+                        extra_functions_out: self.extra_functions_out,
                         callbacks_out: self.callbacks_out,
                         next_cb_id: self.next_cb_id,
                         lifted_threads_out: self.lifted_threads_out,
                         next_thread_id: self.next_thread_id,
+                        lifted_scope_spawns_out: self.lifted_scope_spawns_out,
+                        next_scope_spawn_id: self.next_scope_spawn_id,
                         callback_params: HashMap::new(),
                         locals: Vec::new(),
                         used_c_names: HashSet::new(),
@@ -2375,6 +2677,8 @@ impl<'a> LowerCtx<'a> {
                         states: HashMap::new(),
                         loop_stack: Vec::new(),
                         active_for_borrows: HashMap::new(),
+                        active_sync_scopes: Vec::new(),
+                        active_async_scopes: Vec::new(),
                         temp_counter: 0,
                         suppress_flag_writes: false,
                         in_flight_try_drops: Vec::new(),
@@ -2849,6 +3153,7 @@ impl<'a> LowerCtx<'a> {
                     ty: src_ty,
                 };
                 let mut err_drops = temp_drops.clone();
+                self.emit_scope_joins_from(0, &mut err_drops);
                 for (in_flight_expr, _) in &self.in_flight_try_drops {
                     err_drops.push(IrStmt::DropTemp {
                         expr: in_flight_expr.clone(),
@@ -2920,6 +3225,7 @@ impl<'a> LowerCtx<'a> {
                     ty: src_ty,
                 };
                 let mut err_drops = temp_drops.clone();
+                self.emit_scope_joins_from(0, &mut err_drops);
                 for (in_flight_expr, _) in &self.in_flight_try_drops {
                     err_drops.push(IrStmt::DropTemp {
                         expr: in_flight_expr.clone(),
@@ -3128,10 +3434,14 @@ impl<'a> LowerCtx<'a> {
                         func_name: self.func_name,
                         structs: self.structs,
                         enums: self.enums,
+                        futures_out: self.futures_out,
+                        extra_functions_out: self.extra_functions_out,
                         callbacks_out: self.callbacks_out,
                         next_cb_id: self.next_cb_id,
                         lifted_threads_out: self.lifted_threads_out,
                         next_thread_id: self.next_thread_id,
+                        lifted_scope_spawns_out: self.lifted_scope_spawns_out,
+                        next_scope_spawn_id: self.next_scope_spawn_id,
                         callback_params: HashMap::new(),
                         locals: Vec::new(),
                         used_c_names: HashSet::new(),
@@ -3140,6 +3450,8 @@ impl<'a> LowerCtx<'a> {
                         states: HashMap::new(),
                         loop_stack: Vec::new(),
                         active_for_borrows: HashMap::new(),
+                        active_sync_scopes: Vec::new(),
+                        active_async_scopes: Vec::new(),
                         temp_counter: 0,
                         suppress_flag_writes: false,
                         in_flight_try_drops: Vec::new(),

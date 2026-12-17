@@ -522,6 +522,51 @@ pub(super) fn emit_thread_spawn_helper(out: &mut String, th: &IrLiftedThread, pr
     writeln!(out).unwrap();
 }
 
+pub(super) fn emit_sync_scope_runtime_helpers(out: &mut String) {
+    out.push_str(
+        r#"typedef struct {
+    pthread_t *threads;
+    size_t count;
+    size_t cap;
+    pthread_t inline_threads[8];
+} NoorSyncScope;
+
+NOOR_UNUSED static inline NoorSyncScope noor_sync_scope_init(void) {
+    NoorSyncScope s;
+    s.threads = s.inline_threads;
+    s.count = 0;
+    s.cap = 8;
+    return s;
+}
+
+NOOR_UNUSED static inline void noor_sync_scope_spawn(NoorSyncScope *s, void *(*fn)(void *), void *env) {
+    if (s->count == s->cap) {
+        size_t new_cap = s->cap * 2;
+        pthread_t *next = (pthread_t *)malloc(new_cap * sizeof(pthread_t));
+        if (NOOR_UNLIKELY(!next)) noor_panic("out of memory");
+        memcpy(next, s->threads, s->count * sizeof(pthread_t));
+        if (s->threads != s->inline_threads) free(s->threads);
+        s->threads = next;
+        s->cap = new_cap;
+    }
+    if (NOOR_UNLIKELY(pthread_create(&s->threads[s->count], 0, fn, env) != 0)) noor_panic("pthread_create failed");
+    s->count++;
+}
+
+NOOR_UNUSED static inline void noor_sync_scope_join(NoorSyncScope *s) {
+    for (size_t i = 0; i < s->count; i++) {
+        pthread_join(s->threads[i], 0);
+    }
+    if (s->threads != s->inline_threads) free(s->threads);
+    s->threads = s->inline_threads;
+    s->count = 0;
+    s->cap = 8;
+}
+
+"#,
+    );
+}
+
 pub(super) fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef, program: &IrProgram) {
     let cc = &c.c_name;
     let sc = &program.senders[c.sender_id.0].c_name;
@@ -776,7 +821,9 @@ pub(super) fn find_channel_recv_enum(chan_id: ChannelId, program: &IrProgram) ->
                     .or_else(|| in_stmts(body, chan_id, program)),
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, chan_id, program)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, chan_id, program))),
-                IrStmt::Scope(body) => in_stmts(body, chan_id, program),
+                IrStmt::Scope(body)
+                | IrStmt::SyncScope { body, .. }
+                | IrStmt::AsyncScope { body, .. } => in_stmts(body, chan_id, program),
                 _ => None,
             };
             if found.is_some() {
@@ -879,7 +926,9 @@ pub(super) fn find_weak_upgrade_enum(weak_id: WeakId, program: &IrProgram) -> Op
                 }
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, weak_id)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, weak_id))),
-                IrStmt::Scope(body) => in_stmts(body, weak_id),
+                IrStmt::Scope(body)
+                | IrStmt::SyncScope { body, .. }
+                | IrStmt::AsyncScope { body, .. } => in_stmts(body, weak_id),
                 _ => None,
             };
             if found.is_some() {
@@ -971,7 +1020,9 @@ pub(super) fn find_list_pop_enum(list_id: crate::typecheck::ListId, program: &Ir
                 }
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, list_id)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, list_id))),
-                IrStmt::Scope(body) => in_stmts(body, list_id),
+                IrStmt::Scope(body)
+                | IrStmt::SyncScope { body, .. }
+                | IrStmt::AsyncScope { body, .. } => in_stmts(body, list_id),
                 _ => None,
             };
             if found.is_some() {

@@ -177,6 +177,7 @@ Structs, enums, `impl` blocks, and functions monomorphize cleanly (zero `void*` 
 ### 5. Concurrency: OS Threads, Channels & Cooperative `task fun` / `wait`
 
 - **OS Threads & Shared State:** `spawn_thread(fun() { ... })`, `Channel<T>` (lock-free bounded Vyukov MPMC / unbounded MPSC), `Shared<T>`, `Weak<T>` (with compile-time Tarjan SCC cycle warnings), `Mutex<T>`, and `RwLock<T>`.
+- **Structured Concurrency (`scope` / `spawn`):** `scope { spawn { ... }; spawn { ... }; }` joins all child tasks before exiting `scope` (even on early `return` / `?` / `break`). Sibling `spawn` blocks can share `in` borrows or mutate disjoint `mut` field paths (`stats.left` vs `stats.right`) with zero `.clone()`, while overlapping `mut` borrows are rejected at compile time. Runs on OS threads in `fun` and cooperatively (supporting `wait`) in `task fun`.
 - **Cooperative Tasks (`task fun` / `wait` / `Task<T>`):** Stackless C state machines with deterministic cancellation drops (`noor_drop_*`) and a thread-local (`NOOR_TLS`) `poll()` / `WSAPoll()` reactor:
   - `Task.run(task)` — runs a task to completion on the current thread's reactor.
   - `Task.spawn(task)` — spawns a background `Task<Void>` on the current executor.

@@ -1156,7 +1156,9 @@ pub(super) fn find_map_remove_enum(map_id: MapId, program: &IrProgram) -> Option
                 }
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, map_id)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, map_id))),
-                IrStmt::Scope(body) => in_stmts(body, map_id),
+                IrStmt::Scope(body)
+                | IrStmt::SyncScope { body, .. }
+                | IrStmt::AsyncScope { body, .. } => in_stmts(body, map_id),
                 _ => None,
             };
             if found.is_some() {
@@ -1430,7 +1432,9 @@ pub(super) fn find_pool_remove_enum(pool_id: PoolId, program: &IrProgram) -> Opt
                 }
                 IrStmt::Match { expr, arms, .. } => in_expr(expr, pool_id)
                     .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, pool_id))),
-                IrStmt::Scope(body) => in_stmts(body, pool_id),
+                IrStmt::Scope(body)
+                | IrStmt::SyncScope { body, .. }
+                | IrStmt::AsyncScope { body, .. } => in_stmts(body, pool_id),
                 _ => None,
             };
             if found.is_some() {

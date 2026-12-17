@@ -14,6 +14,9 @@ struct AsyncFrameInfo {
     out_ty: Type,
     vars: Vec<(String, Type)>,
     var_set: HashSet<String>,
+    ptr_vars: HashSet<String>,
+    async_scopes: Vec<String>,
+    async_scope_joins: usize,
     flags: Vec<String>,
     awaits: Vec<(usize, FutureId)>,
     for_loops: Vec<(usize, Type, bool)>,
@@ -23,6 +26,8 @@ fn collect_vars_in_stmts(
     stmts: &[IrStmt],
     vars: &mut Vec<(String, Type)>,
     var_set: &mut HashSet<String>,
+    async_scopes: &mut Vec<String>,
+    async_scope_joins: &mut usize,
     flags: &mut Vec<String>,
     flag_set: &mut HashSet<String>,
     awaits: &mut Vec<(usize, FutureId)>,
@@ -56,15 +61,22 @@ fn collect_vars_in_stmts(
                 if let Some((v, _)) = value {
                     collect_awaits_in_expr(v, awaits);
                 }
-                collect_vars_in_stmts(drops, vars, var_set, flags, flag_set, awaits, for_loops);
+                collect_vars_in_stmts(drops, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
             }
             IrStmt::SetDropFlag { flag_name, .. } | IrStmt::DropIfFlag { flag_name, .. } => {
                 if flag_set.insert(flag_name.clone()) {
                     flags.push(flag_name.clone());
                 }
             }
-            IrStmt::Scope(body) => {
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
+            IrStmt::Scope(body) | IrStmt::SyncScope { body, .. } => {
+                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
+            }
+            IrStmt::AsyncScope { scope_var, body } => {
+                async_scopes.push(scope_var.clone());
+                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
+            }
+            IrStmt::AsyncScopeJoin { .. } => {
+                *async_scope_joins += 1;
             }
             IrStmt::If {
                 cond,
@@ -72,14 +84,14 @@ fn collect_vars_in_stmts(
                 else_body,
             } => {
                 collect_awaits_in_expr(cond, awaits);
-                collect_vars_in_stmts(then_body, vars, var_set, flags, flag_set, awaits, for_loops);
+                collect_vars_in_stmts(then_body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
                 if let Some(eb) = else_body {
-                    collect_vars_in_stmts(eb, vars, var_set, flags, flag_set, awaits, for_loops);
+                    collect_vars_in_stmts(eb, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
                 }
             }
             IrStmt::While { cond, body } => {
                 collect_awaits_in_expr(cond, awaits);
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
+                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
             }
             IrStmt::ForRange {
                 var_c_name,
@@ -92,7 +104,7 @@ fn collect_vars_in_stmts(
                 if var_set.insert(var_c_name.clone()) {
                     vars.push((var_c_name.clone(), Type::Int));
                 }
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
+                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
             }
             IrStmt::For {
                 var_c_name,
@@ -108,7 +120,7 @@ fn collect_vars_in_stmts(
                 if var_set.insert(var_c_name.clone()) {
                     vars.push((var_c_name.clone(), *elem_ty));
                 }
-                collect_vars_in_stmts(body, vars, var_set, flags, flag_set, awaits, for_loops);
+                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
             }
             IrStmt::Match { expr, arms, .. } => {
                 collect_awaits_in_expr(expr, awaits);
@@ -126,6 +138,8 @@ fn collect_vars_in_stmts(
                         &arm.body,
                         vars,
                         var_set,
+                        async_scopes,
+                        async_scope_joins,
                         flags,
                         flag_set,
                         awaits,
@@ -133,7 +147,13 @@ fn collect_vars_in_stmts(
                     );
                 }
             }
-            IrStmt::DropDirect { .. } | IrStmt::Break | IrStmt::Continue | IrStmt::Line(_) => {}
+            IrStmt::DropDirect { .. }
+            | IrStmt::Break
+            | IrStmt::Continue
+            | IrStmt::Line(_)
+            | IrStmt::SyncScopeSpawn { .. }
+            | IrStmt::SyncScopeJoin { .. }
+            | IrStmt::AsyncScopeSpawn { .. } => {}
         }
     }
 }
@@ -224,15 +244,21 @@ fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
     let fut = &program.futures[fid.0];
     let mut vars = Vec::new();
     let mut var_set = HashSet::new();
+    let mut ptr_vars = HashSet::new();
+    let mut async_scopes = Vec::new();
+    let mut async_scope_joins = 0usize;
     let mut flags = Vec::new();
     let mut flag_set = HashSet::new();
     let mut awaits = Vec::new();
     let mut for_loops = Vec::new();
 
     for p in &func.params {
-        if let IrParam::Value { c_name, ty, .. } = p {
+        if let IrParam::Value { mode, c_name, ty, .. } = p {
             if var_set.insert(c_name.clone()) {
                 vars.push((c_name.clone(), *ty));
+            }
+            if *mode == ParamMode::Mut {
+                ptr_vars.insert(c_name.clone());
             }
         }
     }
@@ -245,6 +271,8 @@ fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
         &func.body,
         &mut vars,
         &mut var_set,
+        &mut async_scopes,
+        &mut async_scope_joins,
         &mut flags,
         &mut flag_set,
         &mut awaits,
@@ -256,6 +284,9 @@ fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
         out_ty: fut.out_ty,
         vars,
         var_set,
+        ptr_vars,
+        async_scopes,
+        async_scope_joins,
         flags,
         awaits,
         for_loops,
@@ -424,6 +455,86 @@ NOOR_UNUSED static inline void __noor_reactor_wait(void) {
     } else if (timeout_ms > 0) {
         __noor_sleep_ms((long long)timeout_ms);
     }
+}
+
+typedef struct {
+    void *frame;
+    int (*poll)(void *);
+    void (*drop)(void *);
+    int done;
+} __NoorAsyncScopeItem;
+
+typedef struct {
+    __NoorAsyncScopeItem *items;
+    size_t count;
+    size_t cap;
+    __NoorAsyncScopeItem inline_items[8];
+} __NoorAsyncScope;
+
+NOOR_UNUSED static inline void __noor_async_scope_init(__NoorAsyncScope *s) {
+    s->items = s->inline_items;
+    s->count = 0;
+    s->cap = 8;
+}
+
+NOOR_UNUSED static inline void __noor_async_scope_push(
+    __NoorAsyncScope *s,
+    void *frame,
+    int (*poll)(void *),
+    void (*drop)(void *)
+) {
+    if (s->count == s->cap) {
+        size_t new_cap = s->cap * 2;
+        __NoorAsyncScopeItem *next = (__NoorAsyncScopeItem *)malloc(new_cap * sizeof(__NoorAsyncScopeItem));
+        if (NOOR_UNLIKELY(!next)) abort();
+        memcpy(next, s->items, s->count * sizeof(__NoorAsyncScopeItem));
+        if (s->items != s->inline_items) free(s->items);
+        s->items = next;
+        s->cap = new_cap;
+    }
+    s->items[s->count].frame = frame;
+    s->items[s->count].poll = poll;
+    s->items[s->count].drop = drop;
+    s->items[s->count].done = 0;
+    s->count++;
+}
+
+NOOR_UNUSED static inline int __noor_async_scope_poll(__NoorAsyncScope *s) {
+    int all_done = 1;
+    for (size_t i = 0; i < s->count; i++) {
+        if (s->items[i].done) continue;
+        if (s->items[i].poll(s->items[i].frame)) {
+            s->items[i].drop(s->items[i].frame);
+            free(s->items[i].frame);
+            s->items[i].frame = 0;
+            s->items[i].done = 1;
+        } else {
+            all_done = 0;
+        }
+    }
+    if (all_done) {
+        if (s->items && s->items != s->inline_items) free(s->items);
+        s->items = s->inline_items;
+        s->count = 0;
+        s->cap = 8;
+    }
+    return all_done;
+}
+
+NOOR_UNUSED static inline void __noor_async_scope_drop(__NoorAsyncScope *s) {
+    for (size_t i = s->count; i > 0; i--) {
+        size_t idx = i - 1;
+        if (!s->items[idx].done && s->items[idx].frame) {
+            s->items[idx].drop(s->items[idx].frame);
+            free(s->items[idx].frame);
+            s->items[idx].frame = 0;
+            s->items[idx].done = 1;
+        }
+    }
+    if (s->items && s->items != s->inline_items) free(s->items);
+    s->items = 0;
+    s->count = 0;
+    s->cap = 0;
 }
 
 "#,
@@ -678,10 +789,17 @@ fn emit_async_frame_struct(out: &mut String, info: &AsyncFrameInfo, program: &Ir
     writeln!(out, "    int __state;").unwrap();
     for (v_c, v_ty) in &info.vars {
         let ct = c_type(*v_ty, program);
-        writeln!(out, "    {ct} {v_c};").unwrap();
-        if type_needs_drop(*v_ty, program) {
-            writeln!(out, "    _Bool __init_{v_c};").unwrap();
+        if info.ptr_vars.contains(v_c) {
+            writeln!(out, "    {ct} *{v_c};").unwrap();
+        } else {
+            writeln!(out, "    {ct} {v_c};").unwrap();
+            if type_needs_drop(*v_ty, program) {
+                writeln!(out, "    _Bool __init_{v_c};").unwrap();
+            }
         }
+    }
+    for scope_var in &info.async_scopes {
+        writeln!(out, "    __NoorAsyncScope {scope_var};").unwrap();
     }
     for fname in &info.flags {
         writeln!(out, "    _Bool {fname};").unwrap();
@@ -739,8 +857,11 @@ fn emit_async_drop_and_poll_decl(out: &mut String, info: &AsyncFrameInfo, progra
             .unwrap();
         }
     }
+    for scope_var in info.async_scopes.iter().rev() {
+        writeln!(out, "    __noor_async_scope_drop(&__f->{scope_var});").unwrap();
+    }
     for (v_c, v_ty) in info.vars.iter().rev() {
-        if type_needs_drop(*v_ty, program) {
+        if !info.ptr_vars.contains(v_c) && type_needs_drop(*v_ty, program) {
             let df = drop_fn_name(*v_ty, program);
             writeln!(
                 out,
@@ -769,6 +890,7 @@ struct PollEmitter<'a> {
     info: &'a AsyncFrameInfo,
     program: &'a IrProgram,
     await_counter: usize,
+    scope_join_counter: usize,
     for_counter: usize,
     temp_counter: usize,
 }
@@ -1281,6 +1403,62 @@ impl<'a> PollEmitter<'a> {
                     self.emit_stmts(out, body, indent + 1);
                     writeln!(out, "{pad}}}").unwrap();
                 }
+                IrStmt::AsyncScope { scope_var, body } => {
+                    writeln!(out, "{pad}__noor_async_scope_init(&__f->{scope_var});").unwrap();
+                    writeln!(out, "{pad}{{").unwrap();
+                    self.emit_stmts(out, body, indent + 1);
+                    writeln!(out, "{pad}}}").unwrap();
+                }
+                IrStmt::AsyncScopeSpawn {
+                    scope_var,
+                    future_id,
+                    fn_c_name,
+                    captures,
+                } => {
+                    let fc = &self.program.futures[future_id.0].c_name;
+                    let args_c = captures
+                        .iter()
+                        .map(|cap| {
+                            let base = if self.info.var_set.contains(&cap.outer_c_name) {
+                                format!("__f->{}", cap.outer_c_name)
+                            } else {
+                                cap.outer_c_name.clone()
+                            };
+                            if cap.outer_is_mut_param {
+                                base
+                            } else {
+                                format!("&{base}")
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let tmp_sp = format!("__noor_asp_{}", self.next_tmp());
+                    writeln!(out, "{pad}noor_{fc} *{tmp_sp} = (noor_{fc} *)malloc(sizeof(noor_{fc}));").unwrap();
+                    writeln!(out, "{pad}if (NOOR_UNLIKELY(!{tmp_sp})) abort();").unwrap();
+                    writeln!(out, "{pad}*{tmp_sp} = {fn_c_name}({args_c});").unwrap();
+                    writeln!(
+                        out,
+                        "{pad}__noor_async_scope_push(&__f->{scope_var}, {tmp_sp}, __noor_task_poll_{fc}, __noor_task_drop_{fc});"
+                    )
+                    .unwrap();
+                }
+                IrStmt::AsyncScopeJoin { scope_var } => {
+                    self.scope_join_counter += 1;
+                    let join_idx = self.scope_join_counter;
+                    let state_id = self.info.awaits.len() + join_idx;
+                    writeln!(out, "{pad}__f->__state = {state_id};").unwrap();
+                    writeln!(out, "__noor_ascope_join_{join_idx}:").unwrap();
+                    writeln!(
+                        out,
+                        "{pad}if (!__noor_async_scope_poll(&__f->{scope_var})) return 0;"
+                    )
+                    .unwrap();
+                }
+                IrStmt::SyncScope { .. }
+                | IrStmt::SyncScopeSpawn { .. }
+                | IrStmt::SyncScopeJoin { .. } => {
+                    unreachable!("sync scope statements do not occur in task fun")
+                }
                 IrStmt::If {
                     cond,
                     then_body,
@@ -1467,8 +1645,12 @@ pub(super) fn emit_async_function(
 
     let mut param_strs = Vec::new();
     for p in &func.params {
-        if let IrParam::Value { c_name, ty, .. } = p {
-            param_strs.push(format!("{} {c_name}", c_type(*ty, program)));
+        if let IrParam::Value { mode, c_name, ty, .. } = p {
+            if *mode == ParamMode::Mut {
+                param_strs.push(format!("{} *{c_name}", c_type(*ty, program)));
+            } else {
+                param_strs.push(format!("{} {c_name}", c_type(*ty, program)));
+            }
         }
     }
     let sig_params = if param_strs.is_empty() {
@@ -1480,9 +1662,9 @@ pub(super) fn emit_async_function(
     writeln!(out, "    noor_{fut_c} __f = {{0}};").unwrap();
     writeln!(out, "    __f.__state = 0;").unwrap();
     for p in &func.params {
-        if let IrParam::Value { c_name, ty, .. } = p {
+        if let IrParam::Value { mode, c_name, ty, .. } = p {
             writeln!(out, "    __f.{c_name} = {c_name};").unwrap();
-            if type_needs_drop(*ty, program) {
+            if *mode != ParamMode::Mut && type_needs_drop(*ty, program) {
                 writeln!(out, "    __f.__init_{c_name} = 1;").unwrap();
             }
         }
@@ -1509,6 +1691,10 @@ pub(super) fn emit_async_function(
     for (k, _) in &info.awaits {
         writeln!(out, "        case {k}: goto __noor_await_{k};").unwrap();
     }
+    for join_idx in 1..=info.async_scope_joins {
+        let state_id = info.awaits.len() + join_idx;
+        writeln!(out, "        case {state_id}: goto __noor_ascope_join_{join_idx};").unwrap();
+    }
     writeln!(out, "        default: return 1;").unwrap();
     writeln!(out, "    }}").unwrap();
 
@@ -1516,6 +1702,7 @@ pub(super) fn emit_async_function(
         info: &info,
         program,
         await_counter: 0,
+        scope_join_counter: 0,
         for_counter: 0,
         temp_counter: 0,
     };

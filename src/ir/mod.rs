@@ -51,7 +51,18 @@ pub struct IrProgram {
     pub decl_order: Vec<TypeDecl>,
     pub callbacks: Vec<IrLiftedCallback>,
     pub lifted_threads: Vec<IrLiftedThread>,
+    pub lifted_scope_spawns: Vec<IrLiftedScopeSpawn>,
     pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrLiftedScopeSpawn {
+    pub id: usize,
+    pub fn_c_name: String,
+    pub env_c_type: String,
+    pub captures: Vec<(String, IrCapture)>,
+    pub body: Vec<IrStmt>,
+    pub param_drop_flags: Vec<(FlagKey, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -195,6 +206,31 @@ pub enum IrStmt {
     Break,
     Continue,
     Scope(Vec<IrStmt>),
+    SyncScope {
+        scope_var: String,
+        body: Vec<IrStmt>,
+    },
+    SyncScopeSpawn {
+        scope_var: String,
+        lifted_id: usize,
+        captures: Vec<IrCapture>,
+    },
+    SyncScopeJoin {
+        scope_var: String,
+    },
+    AsyncScope {
+        scope_var: String,
+        body: Vec<IrStmt>,
+    },
+    AsyncScopeSpawn {
+        scope_var: String,
+        future_id: FutureId,
+        fn_c_name: String,
+        captures: Vec<IrCapture>,
+    },
+    AsyncScopeJoin {
+        scope_var: String,
+    },
     Expr(IrExpr),
     Line(Span),
 }
@@ -740,21 +776,31 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
     let mut next_cb_id = 0usize;
     let mut lifted_threads = Vec::new();
     let mut next_thread_id = 0usize;
+    let mut lifted_scope_spawns = Vec::new();
+    let mut next_scope_spawn_id = 0usize;
+    let mut futures = program.futures.clone();
+    let mut extra_functions = Vec::new();
     let mut ir_functions = Vec::with_capacity(program.functions.len());
     for func in &program.functions {
         ir_functions.push(lower_function(
             func,
             &program.structs,
             &program.enums,
+            &mut futures,
+            &mut extra_functions,
             &mut callbacks,
             &mut next_cb_id,
             &mut lifted_threads,
             &mut next_thread_id,
+            &mut lifted_scope_spawns,
+            &mut next_scope_spawn_id,
         )?);
     }
+    ir_functions.extend(extra_functions);
 
     callbacks.sort_by_key(|c| c.id);
     lifted_threads.sort_by_key(|t| t.id);
+    lifted_scope_spawns.sort_by_key(|s| s.id);
     let ir_program = IrProgram {
         source_file: None,
         externs: program.externs.clone(),
@@ -773,10 +819,11 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
         channels: program.channels.clone(),
         senders: program.senders.clone(),
         receivers: program.receivers.clone(),
-        futures: program.futures.clone(),
+        futures,
         decl_order: program.decl_order.clone(),
         callbacks,
         lifted_threads,
+        lifted_scope_spawns,
         functions: ir_functions,
     };
     verify::verify(&ir_program)?;
@@ -787,19 +834,27 @@ pub(super) fn lower_function(
     func: &TypedFunction,
     structs: &[MonoStructDef],
     enums: &[MonoEnumDef],
+    futures_out: &mut Vec<MonoFutureDef>,
+    extra_functions_out: &mut Vec<IrFunction>,
     callbacks_out: &mut Vec<IrLiftedCallback>,
     next_cb_id: &mut usize,
     lifted_threads_out: &mut Vec<IrLiftedThread>,
     next_thread_id: &mut usize,
+    lifted_scope_spawns_out: &mut Vec<IrLiftedScopeSpawn>,
+    next_scope_spawn_id: &mut usize,
 ) -> Result<IrFunction, String> {
     let mut ctx = LowerCtx {
         func_name: &func.name,
         structs,
         enums,
+        futures_out,
+        extra_functions_out,
         callbacks_out,
         next_cb_id,
         lifted_threads_out,
         next_thread_id,
+        lifted_scope_spawns_out,
+        next_scope_spawn_id,
         callback_params: HashMap::new(),
         locals: Vec::new(),
         used_c_names: HashSet::new(),
@@ -808,6 +863,8 @@ pub(super) fn lower_function(
         states: HashMap::new(),
         loop_stack: Vec::new(),
         active_for_borrows: HashMap::new(),
+        active_sync_scopes: Vec::new(),
+        active_async_scopes: Vec::new(),
         temp_counter: 0,
         suppress_flag_writes: false,
         in_flight_try_drops: Vec::new(),

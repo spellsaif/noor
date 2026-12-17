@@ -483,6 +483,15 @@ pub enum TypedStmt {
         init: TypedExpr,
         body: Vec<TypedStmt>,
     },
+    Scope {
+        body: Vec<TypedStmt>,
+        is_async: bool,
+    },
+    Spawn {
+        captures: Vec<CaptureSpec>,
+        body: Vec<TypedStmt>,
+        is_async: bool,
+    },
     Unsafe {
         body: Vec<TypedStmt>,
     },
