@@ -108,12 +108,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             });
                         }
                         "select" => {
-                            if args.len() != 2 {
-                                return Err(err(
-                                    span,
-                                    &format!("`Task.select` expects 2 arguments, found {}", args.len()),
-                                ));
-                            }
+                            self.expect_arity("Task.select", args, 2, span)?;
                             for a in args {
                                 if a.mode == ArgMode::Mut {
                                     return Err(err(a.span, "`Task.select` consumes futures; do not pass `mut`"));
@@ -142,12 +137,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             });
                         }
                         "spawn" => {
-                            if args.len() != 1 {
-                                return Err(err(
-                                    span,
-                                    &format!("`Task.spawn` expects 1 argument, found {}", args.len()),
-                                ));
-                            }
+                            self.expect_arity("Task.spawn", args, 1, span)?;
                             if args[0].mode == ArgMode::Mut {
                                 return Err(err(args[0].span, "`Task.spawn` consumes the task; do not pass `mut`"));
                             }
@@ -428,12 +418,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "`Shared` only supports `Shared<T>.new(val)` or `Shared.new(val)` as an associated constructor",
                         ));
                     }
-                    if args.len() != 1 {
-                        return Err(err(
-                            span,
-                            &format!("`Shared.new` expects 1 argument, found {}", args.len()),
-                        ));
-                    }
+                    self.expect_arity("Shared.new", args, 1, span)?;
                     if args[0].mode == ArgMode::Mut {
                         return Err(err(
                             args[0].span,
@@ -525,12 +510,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             &format!("`{name}` only supports `{name}<T>.new(val)` or `{name}.new(val)`"),
                         ));
                     }
-                    if args.len() != 1 {
-                        return Err(err(
-                            span,
-                            &format!("`{name}.new` expects 1 argument, found {}", args.len()),
-                        ));
-                    }
+                    self.expect_arity("{name}.new", args, 1, span)?;
                     if args[0].mode == ArgMode::Mut {
                         return Err(err(
                             args[0].span,
