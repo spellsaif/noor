@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 mod drops;
 mod lower;
 pub mod verify;
+pub mod visit;
 
 use drops::*;
 use lower::*;
