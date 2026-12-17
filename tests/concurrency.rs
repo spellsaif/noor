@@ -757,5 +757,208 @@ fn rejects_invalid_scope_and_spawn() {
     );
 }
 
+#[test]
+fn asan_tsan_atomic_int_and_atomic_bool() {
+    let src = r#"
+        fun main() {
+            let ai = AtomicInt.new(10);
+            println(ai.load());
+            ai.store(20);
+            println(ai.fetch_add(5));
+            println(ai.fetch_sub(3));
+            println(ai.swap(100));
+            println(ai.compare_exchange(100, 200));
+            println(ai.compare_exchange(100, 300));
+            println(ai.load());
+
+            let ab = AtomicBool.new(false);
+            println(ab.load());
+            ab.store(true);
+            println(ab.swap(false));
+            println(ab.compare_exchange(false, true));
+            println(ab.compare_exchange(false, false));
+            println(ab.load());
+
+            let counter = AtomicInt.new(0);
+            let done = AtomicBool.new(false);
+            scope {
+                for _ in 0..100 {
+                    spawn {
+                        counter.fetch_add(1);
+                    };
+                }
+            }
+            done.store(true);
+            println(counter.load());
+            println(done.load());
+
+            let shared_sum = Shared.new(AtomicInt.new(0));
+            let s1 = shared_sum.clone();
+            let s2 = shared_sum.clone();
+            let t1 = spawn_thread(fun() {
+                s1.with(fun(a) {
+                    for _ in 0..50 {
+                        a.fetch_add(2);
+                    }
+                });
+            });
+            let t2 = spawn_thread(fun() {
+                s2.with(fun(a) {
+                    for _ in 0..50 {
+                        a.fetch_add(3);
+                    }
+                });
+            });
+            t1.join();
+            t2.join();
+            shared_sum.with(fun(a) {
+                println(a.load());
+            });
+        }
+    "#;
+    let expected = "10\n20\n25\n22\ntrue\nfalse\n200\nfalse\ntrue\ntrue\nfalse\ntrue\n100\ntrue\n250\n";
+    assert_eq!(run_asan_ok(src), expected);
+    assert_eq!(run_tsan_ok(src), expected);
+}
+
+#[test]
+fn rejects_atomic_clone_and_double_move() {
+    assert_compile_fails(
+        "atomic_int_not_clone",
+        r#"
+            fun main() {
+                let a = AtomicInt.new(1);
+                let b = a.clone();
+            }
+        "#,
+        "cannot clone `AtomicInt`",
+    );
+    assert_compile_fails(
+        "atomic_bool_move_twice",
+        r#"
+            fun take(move b: AtomicBool) {}
+            fun main() {
+                let b = AtomicBool.new(false);
+                take(move b);
+                take(move b);
+            }
+        "#,
+        "moved",
+    );
+}
+
+#[test]
+fn asan_tsan_list_with_split_mut_in_scope() {
+    let src = r#"
+        fun main() {
+            mut xs = [1, 2, 3, 4, 5, 6];
+            xs.with_split_mut(3, fun(mut left, mut right) {
+                scope {
+                    spawn {
+                        for mut v in left {
+                            v = v * 10;
+                        }
+                    };
+                    spawn {
+                        for mut v in right {
+                            v = v * 100;
+                        }
+                    };
+                }
+            });
+            for x in xs {
+                println(x);
+            }
+        }
+    "#;
+    let expected = "10\n20\n30\n400\n500\n600\n";
+    assert_eq!(run_asan_ok(src), expected);
+    assert_eq!(run_tsan_ok(src), expected);
+}
+
+#[test]
+fn asan_tsan_atomic_edge_cases_cas_loop_structs_and_async_drop() {
+    let src = r#"
+        struct Metrics {
+            hits: AtomicInt,
+            ready: AtomicBool,
+        }
+
+        fun fail_early(flag: Bool) Result<Int, String> {
+            let m = Metrics {
+                hits: AtomicInt.new(42),
+                ready: AtomicBool.new(true),
+            };
+            mut items: List<AtomicInt> = [];
+            items.push(AtomicInt.new(10));
+            items.push(AtomicInt.new(20));
+            if flag {
+                return Err("boom_long_heap_error_message_to_test_cleanup");
+            }
+            return Ok(m.hits.load() + items[0].load());
+        }
+
+        task fun hold_atomic(move a: AtomicInt) {
+            wait Task.sleep_ms(100);
+            println(a.load());
+        }
+
+        task fun fast_win() {
+            wait Task.yield_now();
+        }
+
+        fun main() {
+            // 1. Negative, zero, and large Int64 values + failed CAS leaves value unchanged.
+            let ai = AtomicInt.new(-100);
+            println(ai.fetch_add(-50));
+            println(ai.fetch_sub(-25));
+            println(ai.load());
+            println(ai.compare_exchange(-124, 999));
+            println(ai.load());
+            println(ai.compare_exchange(-125, 1000000000000));
+            println(ai.load());
+
+            // 2. Contended CAS spin-loop across 4 threads (4 * 500 = 2000).
+            let shared_val = Shared.new(AtomicInt.new(0));
+            scope {
+                for _ in 0..4 {
+                    spawn {
+                        shared_val.with(fun(a) {
+                            for _ in 0..500 {
+                                mut done = false;
+                                while !done {
+                                    let cur = a.load();
+                                    if a.compare_exchange(cur, cur + 1) {
+                                        done = true;
+                                    }
+                                }
+                            }
+                        });
+                    };
+                }
+            }
+            shared_val.with(fun(a) { println(a.load()); });
+
+            // 3. Struct + List<AtomicInt> deterministic drop on early Err return and Ok return.
+            if let Err(e) = fail_early(true) {
+                println(e.len());
+            }
+            if let Ok(v) = fail_early(false) {
+                println(v);
+            }
+
+            // 4. AtomicInt moved into task fun and cancelled via Task.select (no leak).
+            let moved_a = AtomicInt.new(777);
+            let winner = Task.run(Task.select(fast_win(), hold_atomic(move moved_a)));
+            println(winner);
+        }
+    "#;
+    let expected = "-100\n-150\n-125\nfalse\n-125\ntrue\n1000000000000\n2000\n44\n52\n0\n";
+    assert_eq!(run_asan_ok(src), expected);
+    assert_eq!(run_tsan_ok(src), expected);
+}
+
+
+
 
 

@@ -204,6 +204,21 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_list_with_pair_mut_{lc}({ptr}, {i_c}, {j_c}, {cb_c})")
         }
+        IrExprKind::ListWithSplitMut {
+            list,
+            mid,
+            callback,
+            ..
+        } => {
+            let Type::List(lid) = list.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr = emit_place_addr(list, program);
+            let mid_c = emit_expr(mid, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_list_with_split_mut_{lc}({ptr}, {mid_c}, {cb_c})")
+        }
         IrExprKind::SpanNew { start, len } => {
             format!(
                 "noor_span_new({}, {})",
@@ -831,6 +846,8 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
                 | Type::Arena
                 | Type::Ptr
                 | Type::File
+                | Type::AtomicInt
+                | Type::AtomicBool
                 | Type::Struct(_)
                 | Type::Enum(_)
                 | Type::List(_)
@@ -1088,6 +1105,72 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let fc = &program.futures[future_id.0].c_name;
             let fut_c = emit_expr(future, program);
             format!("__noor_spawn_{fc}({fut_c})")
+        }
+        IrExprKind::AtomicIntNew { val } => {
+            let v_c = emit_expr(val, program);
+            format!("noor_atomic_int_new({v_c})")
+        }
+        IrExprKind::AtomicIntLoad { atom } => {
+            let a_c = emit_expr(atom, program);
+            format!("noor_atomic_int_load({a_c})")
+        }
+        IrExprKind::AtomicIntStore { atom, val } => {
+            let a_c = emit_expr(atom, program);
+            let v_c = emit_expr(val, program);
+            format!("noor_atomic_int_store({a_c}, {v_c})")
+        }
+        IrExprKind::AtomicIntSwap { atom, val } => {
+            let a_c = emit_expr(atom, program);
+            let v_c = emit_expr(val, program);
+            format!("noor_atomic_int_swap({a_c}, {v_c})")
+        }
+        IrExprKind::AtomicIntFetchAdd { atom, delta } => {
+            let a_c = emit_expr(atom, program);
+            let d_c = emit_expr(delta, program);
+            format!("noor_atomic_int_fetch_add({a_c}, {d_c})")
+        }
+        IrExprKind::AtomicIntFetchSub { atom, delta } => {
+            let a_c = emit_expr(atom, program);
+            let d_c = emit_expr(delta, program);
+            format!("noor_atomic_int_fetch_sub({a_c}, {d_c})")
+        }
+        IrExprKind::AtomicIntCmpExch {
+            atom,
+            expected,
+            desired,
+        } => {
+            let a_c = emit_expr(atom, program);
+            let e_c = emit_expr(expected, program);
+            let d_c = emit_expr(desired, program);
+            format!("noor_atomic_int_cas({a_c}, {e_c}, {d_c})")
+        }
+        IrExprKind::AtomicBoolNew { val } => {
+            let v_c = emit_expr(val, program);
+            format!("noor_atomic_bool_new({v_c})")
+        }
+        IrExprKind::AtomicBoolLoad { atom } => {
+            let a_c = emit_expr(atom, program);
+            format!("noor_atomic_bool_load({a_c})")
+        }
+        IrExprKind::AtomicBoolStore { atom, val } => {
+            let a_c = emit_expr(atom, program);
+            let v_c = emit_expr(val, program);
+            format!("noor_atomic_bool_store({a_c}, {v_c})")
+        }
+        IrExprKind::AtomicBoolSwap { atom, val } => {
+            let a_c = emit_expr(atom, program);
+            let v_c = emit_expr(val, program);
+            format!("noor_atomic_bool_swap({a_c}, {v_c})")
+        }
+        IrExprKind::AtomicBoolCmpExch {
+            atom,
+            expected,
+            desired,
+        } => {
+            let a_c = emit_expr(atom, program);
+            let e_c = emit_expr(expected, program);
+            let d_c = emit_expr(desired, program);
+            format!("noor_atomic_bool_cas({a_c}, {e_c}, {d_c})")
         }
     }
 }

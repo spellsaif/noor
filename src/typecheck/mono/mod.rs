@@ -151,6 +151,8 @@ impl<'a> MonoCtx<'a> {
             Type::Arena => "Arena".to_string(),
             Type::Ptr => "Ptr".to_string(),
             Type::File => "File".to_string(),
+            Type::AtomicInt => "AtomicInt".to_string(),
+            Type::AtomicBool => "AtomicBool".to_string(),
             Type::Void => "Void".to_string(),
             Type::Struct(id) => self.mono_structs[id.0].display_name.clone(),
             Type::Enum(id) => self.mono_enums[id.0].display_name.clone(),
@@ -194,6 +196,8 @@ impl<'a> MonoCtx<'a> {
                     Type::Arena => "Arena".to_string(),
                     Type::Ptr => "Ptr".to_string(),
                     Type::File => "File".to_string(),
+                    Type::AtomicInt => "AtomicInt".to_string(),
+                    Type::AtomicBool => "AtomicBool".to_string(),
                     Type::Void => "Void".to_string(),
                     Type::Struct(id) => self.mono_structs[id.0].c_name.clone(),
                     Type::Enum(id) => self.mono_enums[id.0].c_name.clone(),
@@ -513,6 +517,18 @@ impl<'a> MonoCtx<'a> {
                 }
                 Ok(Type::File)
             }
+            "AtomicInt" => {
+                if !args.is_empty() {
+                    return Err(err(ty_ref.span, "'AtomicInt' does not take type arguments"));
+                }
+                Ok(Type::AtomicInt)
+            }
+            "AtomicBool" => {
+                if !args.is_empty() {
+                    return Err(err(ty_ref.span, "'AtomicBool' does not take type arguments"));
+                }
+                Ok(Type::AtomicBool)
+            }
             "ArenaRef" => {
                 if args.len() != 1 {
                     return Err(err(
@@ -761,6 +777,8 @@ impl<'a> MonoCtx<'a> {
                 | Type::String
                 | Type::Span
                 | Type::File
+                | Type::AtomicInt
+                | Type::AtomicBool
                 | Type::Void => true,
                 Type::Arena | Type::ArenaRef(_) | Type::Ptr => false,
                 Type::Handle(_) => true,
@@ -809,6 +827,8 @@ impl<'a> MonoCtx<'a> {
                 Type::Void => Some("cannot clone `Void`"),
                 Type::Arena => Some("cannot clone scoped `Arena`"),
                 Type::File => Some("cannot clone `File` handle"),
+                Type::AtomicInt => Some("cannot clone `AtomicInt`; wrap it in `Shared<AtomicInt>` instead"),
+                Type::AtomicBool => Some("cannot clone `AtomicBool`; wrap it in `Shared<AtomicBool>` instead"),
                 Type::Mutex(_) => Some("cannot clone `Mutex`; wrap it in `Shared<Mutex<T>>` instead"),
                 Type::RwLock(_) => Some("cannot clone `RwLock`; wrap it in `Shared<RwLock<T>>` instead"),
                 Type::Thread(_) => Some("cannot clone `Thread` join handle"),
@@ -1016,6 +1036,8 @@ impl<'a> MonoCtx<'a> {
             | Type::Handle(_) => Ok(true),
             Type::String
             | Type::File
+            | Type::AtomicInt
+            | Type::AtomicBool
             | Type::List(_)
             | Type::Map(_)
             | Type::Pool(_)

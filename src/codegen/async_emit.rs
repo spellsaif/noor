@@ -729,7 +729,11 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::MutexNew { val: e, .. }
             | IrExprKind::MutexGet { expr: e }
             | IrExprKind::RwLockNew { val: e, .. }
-            | IrExprKind::RwLockGet { expr: e } => self.rewrite_expr_in_place(e),
+            | IrExprKind::RwLockGet { expr: e }
+            | IrExprKind::AtomicIntNew { val: e }
+            | IrExprKind::AtomicIntLoad { atom: e }
+            | IrExprKind::AtomicBoolNew { val: e }
+            | IrExprKind::AtomicBoolLoad { atom: e } => self.rewrite_expr_in_place(e),
             IrExprKind::StringWithCstr { s: e, callback }
             | IrExprKind::SharedWith { shared: e, callback }
             | IrExprKind::MutexLock { mutex: e, callback }
@@ -763,9 +767,29 @@ impl<'a> PollEmitter<'a> {
                 pool: f1,
                 handle: f2,
                 ..
-            } => {
+            }
+            | IrExprKind::AtomicIntStore { atom: f1, val: f2 }
+            | IrExprKind::AtomicIntSwap { atom: f1, val: f2 }
+            | IrExprKind::AtomicIntFetchAdd { atom: f1, delta: f2 }
+            | IrExprKind::AtomicIntFetchSub { atom: f1, delta: f2 }
+            | IrExprKind::AtomicBoolStore { atom: f1, val: f2 }
+            | IrExprKind::AtomicBoolSwap { atom: f1, val: f2 } => {
                 self.rewrite_expr_in_place(f1);
                 self.rewrite_expr_in_place(f2);
+            }
+            IrExprKind::AtomicIntCmpExch {
+                atom: a,
+                expected: b,
+                desired: c,
+            }
+            | IrExprKind::AtomicBoolCmpExch {
+                atom: a,
+                expected: b,
+                desired: c,
+            } => {
+                self.rewrite_expr_in_place(a);
+                self.rewrite_expr_in_place(b);
+                self.rewrite_expr_in_place(c);
             }
             IrExprKind::ListSwap { list, i, j } => {
                 self.rewrite_expr_in_place(list);
@@ -824,6 +848,11 @@ impl<'a> PollEmitter<'a> {
                 self.rewrite_expr_in_place(list);
                 self.rewrite_expr_in_place(i);
                 self.rewrite_expr_in_place(j);
+                self.rewrite_call_arg_in_place(callback);
+            }
+            IrExprKind::ListWithSplitMut { list, mid, callback, .. } => {
+                self.rewrite_expr_in_place(list);
+                self.rewrite_expr_in_place(mid);
                 self.rewrite_call_arg_in_place(callback);
             }
             IrExprKind::ArenaSet { arena, r, val, .. } => {

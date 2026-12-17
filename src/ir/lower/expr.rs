@@ -195,6 +195,31 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::ListWithSplitMut {
+                list,
+                mid,
+                list_ty,
+                callback,
+            } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list) {
+                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "{}: cannot call `.with_split_mut()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
+                        ));
+                    }
+                }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_mid = self.lower_expr(mid, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::ListWithSplitMut {
+                    list: Box::new(ir_list),
+                    mid: Box::new(ir_mid),
+                    list_ty: *list_ty,
+                    callback: Box::new(ir_cb),
+                }
+            }
+
             TypedExprKind::Move { expr: inner } => {
                 return self.lower_expr(inner, true, pre, post_writes, temp_drops);
             }

@@ -99,7 +99,7 @@ impl<'a> MonoCtx<'a> {
 
     pub(in crate::typecheck) fn is_clone_type(&self, ty: Type) -> bool {
         match ty {
-            Type::File | Type::Mutex(_) | Type::RwLock(_) | Type::Thread(_) | Type::Arena => false,
+            Type::File | Type::AtomicInt | Type::AtomicBool | Type::Mutex(_) | Type::RwLock(_) | Type::Thread(_) | Type::Arena => false,
             Type::Struct(sid) => self.mono_structs[sid.0].fields.iter().all(|f| self.is_clone_type(f.ty)),
             Type::Enum(eid) => self.mono_enums[eid.0]
                 .variants

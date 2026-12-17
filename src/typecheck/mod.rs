@@ -536,7 +536,9 @@ fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -
         | Type::Receiver(_)
         | Type::Future(_)
         | Type::Arena
-        | Type::File => true,
+        | Type::File
+        | Type::AtomicInt
+        | Type::AtomicBool => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,
         Type::Enum(eid) => enums[eid.0].needs_drop,
         _ => false,

@@ -81,6 +81,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "#endif").unwrap();
     }
     let has_file = uses_file(program);
+    let has_atomics = uses_atomics(program);
     let has_io = program.externs.iter().any(|e| e.name.starts_with("noor_io_"));
     if has_file || has_io {
         writeln!(out, "#include <stdio.h>").unwrap();
@@ -92,6 +93,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     let uses_alloc = uses_string_or_list(program)
         || !program.futures.is_empty()
         || has_file
+        || has_atomics
         || has_ptr_ops
         || has_args
         || has_with_cstr;
@@ -177,6 +179,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         )
         .unwrap();
         writeln!(out).unwrap();
+    }
+    if has_atomics {
+        emit_atomics_runtime(&mut out);
     }
     if has_ptr_ops {
         emit_ptr_runtime(&mut out);
@@ -859,6 +864,8 @@ pub(super) fn c_type(ty: Type, program: &IrProgram) -> String {
         Type::Arena => "noor_Arena".to_string(),
         Type::Ptr => "void *".to_string(),
         Type::File => "noor_File".to_string(),
+        Type::AtomicInt => "noor_AtomicInt".to_string(),
+        Type::AtomicBool => "noor_AtomicBool".to_string(),
         Type::Void => "void".to_string(),
         Type::Struct(id) => format!("noor_{}", program.structs[id.0].c_name),
         Type::Enum(id) => format!("noor_{}", program.enums[id.0].c_name),

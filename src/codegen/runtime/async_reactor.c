@@ -38,10 +38,16 @@ static void __noor_sleep_ms(long long ms) {
 #endif
 NOOR_TLS static long long __noor_next_wake_ms = -1LL;
 NOOR_TLS static int __noor_yielded = 0;
-enum { __NOOR_MAX_WATCH_FDS = 256 };
 typedef struct __NoorWatchFd { int fd; short events; } __NoorWatchFd;
-NOOR_TLS static __NoorWatchFd __noor_watch_fds[__NOOR_MAX_WATCH_FDS];
+NOOR_TLS static __NoorWatchFd *__noor_watch_fds = 0;
 NOOR_TLS static int __noor_watch_count = 0;
+NOOR_TLS static int __noor_watch_cap = 0;
+#ifdef _WIN32
+NOOR_TLS static WSAPOLLFD *__noor_pfds = 0;
+#else
+NOOR_TLS static struct pollfd *__noor_pfds = 0;
+#endif
+NOOR_TLS static int __noor_pfds_cap = 0;
 
 NOOR_UNUSED void noor_reactor_watch_fd(int fd, int write_mode) {
     if (fd < 0) return;
@@ -52,11 +58,16 @@ NOOR_UNUSED void noor_reactor_watch_fd(int fd, int write_mode) {
             return;
         }
     }
-    if (__noor_watch_count < __NOOR_MAX_WATCH_FDS) {
-        __noor_watch_fds[__noor_watch_count].fd = fd;
-        __noor_watch_fds[__noor_watch_count].events = ev;
-        __noor_watch_count++;
+    if (__noor_watch_count >= __noor_watch_cap) {
+        int next_cap = __noor_watch_cap > 0 ? __noor_watch_cap * 2 : 64;
+        __NoorWatchFd *next = (__NoorWatchFd *)realloc(__noor_watch_fds, (size_t)next_cap * sizeof(__NoorWatchFd));
+        if (NOOR_UNLIKELY(!next)) abort();
+        __noor_watch_fds = next;
+        __noor_watch_cap = next_cap;
     }
+    __noor_watch_fds[__noor_watch_count].fd = fd;
+    __noor_watch_fds[__noor_watch_count].events = ev;
+    __noor_watch_count++;
 }
 
 typedef struct __NoorTaskNode {
@@ -116,6 +127,12 @@ NOOR_UNUSED static void __noor_reactor_drain_tasks(void) {
     __noor_task_head = 0;
     __noor_task_tail = 0;
     __noor_watch_count = 0;
+    free(__noor_watch_fds);
+    __noor_watch_fds = 0;
+    __noor_watch_cap = 0;
+    free(__noor_pfds);
+    __noor_pfds = 0;
+    __noor_pfds_cap = 0;
 }
 
 NOOR_UNUSED static inline void __noor_reactor_wait(void) {
@@ -138,21 +155,35 @@ NOOR_UNUSED static inline void __noor_reactor_wait(void) {
     }
     if (__noor_watch_count > 0) {
 #ifdef _WIN32
-        WSAPOLLFD pfds[__NOOR_MAX_WATCH_FDS];
-        for (int i = 0; i < __noor_watch_count; i++) {
-            pfds[i].fd = (SOCKET)__noor_watch_fds[i].fd;
-            pfds[i].events = __noor_watch_fds[i].events;
-            pfds[i].revents = 0;
+        if (__noor_watch_count > __noor_pfds_cap) {
+            int next_cap = __noor_pfds_cap > 0 ? __noor_pfds_cap : 64;
+            while (next_cap < __noor_watch_count) next_cap *= 2;
+            WSAPOLLFD *next = (WSAPOLLFD *)realloc(__noor_pfds, (size_t)next_cap * sizeof(WSAPOLLFD));
+            if (NOOR_UNLIKELY(!next)) abort();
+            __noor_pfds = next;
+            __noor_pfds_cap = next_cap;
         }
-        WSAPoll(pfds, (ULONG)__noor_watch_count, timeout_ms);
+        for (int i = 0; i < __noor_watch_count; i++) {
+            __noor_pfds[i].fd = (SOCKET)__noor_watch_fds[i].fd;
+            __noor_pfds[i].events = __noor_watch_fds[i].events;
+            __noor_pfds[i].revents = 0;
+        }
+        WSAPoll(__noor_pfds, (ULONG)__noor_watch_count, timeout_ms);
 #else
-        struct pollfd pfds[__NOOR_MAX_WATCH_FDS];
-        for (int i = 0; i < __noor_watch_count; i++) {
-            pfds[i].fd = __noor_watch_fds[i].fd;
-            pfds[i].events = __noor_watch_fds[i].events;
-            pfds[i].revents = 0;
+        if (__noor_watch_count > __noor_pfds_cap) {
+            int next_cap = __noor_pfds_cap > 0 ? __noor_pfds_cap : 64;
+            while (next_cap < __noor_watch_count) next_cap *= 2;
+            struct pollfd *next = (struct pollfd *)realloc(__noor_pfds, (size_t)next_cap * sizeof(struct pollfd));
+            if (NOOR_UNLIKELY(!next)) abort();
+            __noor_pfds = next;
+            __noor_pfds_cap = next_cap;
         }
-        poll(pfds, (nfds_t)__noor_watch_count, timeout_ms);
+        for (int i = 0; i < __noor_watch_count; i++) {
+            __noor_pfds[i].fd = __noor_watch_fds[i].fd;
+            __noor_pfds[i].events = __noor_watch_fds[i].events;
+            __noor_pfds[i].revents = 0;
+        }
+        poll(__noor_pfds, (nfds_t)__noor_watch_count, timeout_ms);
 #endif
         __noor_watch_count = 0;
     } else if (timeout_ms > 0) {

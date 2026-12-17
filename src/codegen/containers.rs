@@ -73,6 +73,8 @@ pub(super) fn drop_fn_name(ty: Type, program: &IrProgram) -> String {
         Type::String => "noor_drop_String".to_string(),
         Type::Arena => "noor_drop_arena".to_string(),
         Type::File => "noor_drop_File".to_string(),
+        Type::AtomicInt => "noor_drop_AtomicInt".to_string(),
+        Type::AtomicBool => "noor_drop_AtomicBool".to_string(),
         Type::Struct(sid) => format!("noor_drop_{}", program.structs[sid.0].c_name),
         Type::Enum(eid) => format!("noor_drop_{}", program.enums[eid.0].c_name),
         Type::List(lid) => format!("noor_drop_{}", program.lists[lid.0].c_name),
@@ -124,7 +126,9 @@ pub(super) fn type_needs_drop(ty: Type, program: &IrProgram) -> bool {
         | Type::Receiver(_)
         | Type::Future(_)
         | Type::Arena
-        | Type::File => true,
+        | Type::File
+        | Type::AtomicInt
+        | Type::AtomicBool => true,
         Type::Struct(sid) => program.structs[sid.0].needs_drop,
         Type::Enum(eid) => program.enums[eid.0].needs_drop,
         _ => false,
@@ -565,6 +569,11 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
             "#define noor_list_with_pair_mut_{lc} noor_list_with_pair_mut_{canon_lc}"
         )
         .unwrap();
+        writeln!(
+            out,
+            "#define noor_list_with_split_mut_{lc} noor_list_with_split_mut_{canon_lc}"
+        )
+        .unwrap();
 
         let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
         if let Some(opt_eid) = pop_opt {
@@ -664,6 +673,72 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
     )
     .unwrap();
     writeln!(out, "    __cb(__env, &l->data[i], &l->data[j]);").unwrap();
+    writeln!(out, "}}").unwrap();
+
+    writeln!(
+        out,
+        "NOOR_UNUSED static inline void noor_list_with_split_mut_{lc}(noor_{lc} *l, long long mid, void *__env, void (*__cb)(void *, noor_{lc} *, noor_{lc} *)) {{"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(mid < 0LL || mid > l->len)) noor_panic(\"with_split_mut index out of bounds\");"
+    )
+    .unwrap();
+    writeln!(out, "    long long n_left = mid;").unwrap();
+    writeln!(out, "    long long n_right = l->len - mid;").unwrap();
+    writeln!(out, "    noor_{lc} left = noor_list_new_{lc}();").unwrap();
+    writeln!(out, "    noor_{lc} right = noor_list_new_{lc}();").unwrap();
+    writeln!(out, "    if (n_left > 0LL) {{").unwrap();
+    writeln!(out, "        left.cap = n_left < 8LL ? 8LL : n_left;").unwrap();
+    writeln!(
+        out,
+        "        left.data = ({elem_c} *)malloc((noor_usize)left.cap * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!left.data)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(
+        out,
+        "        memcpy(left.data, l->data, (noor_usize)n_left * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(out, "        left.len = n_left;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (n_right > 0LL) {{").unwrap();
+    writeln!(out, "        right.cap = n_right < 8LL ? 8LL : n_right;").unwrap();
+    writeln!(
+        out,
+        "        right.data = ({elem_c} *)malloc((noor_usize)right.cap * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!right.data)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(
+        out,
+        "        memcpy(right.data, l->data + mid, (noor_usize)n_right * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(out, "        right.len = n_right;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    l->len = 0LL;").unwrap();
+    writeln!(out, "    __cb(__env, &left, &right);").unwrap();
+    writeln!(out, "    long long total = left.len + right.len;").unwrap();
+    writeln!(out, "    if (total > l->cap) {{").unwrap();
+    writeln!(out, "        long long new_cap = l->cap > 0LL ? l->cap : 8LL;").unwrap();
+    writeln!(out, "        while (new_cap < total) new_cap *= 2LL;").unwrap();
+    writeln!(
+        out,
+        "        {elem_c} *new_data = ({elem_c} *)realloc(l->data, (noor_usize)new_cap * sizeof({elem_c}));"
+    )
+    .unwrap();
+    writeln!(out, "        if (NOOR_UNLIKELY(!new_data)) noor_panic(\"out of memory\");").unwrap();
+    writeln!(out, "        l->data = new_data;").unwrap();
+    writeln!(out, "        l->cap = new_cap;").unwrap();
+    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    if (left.len > 0LL) memcpy(l->data, left.data, (noor_usize)left.len * sizeof({elem_c}));").unwrap();
+    writeln!(out, "    if (right.len > 0LL) memcpy(l->data + left.len, right.data, (noor_usize)right.len * sizeof({elem_c}));").unwrap();
+    writeln!(out, "    l->len = total;").unwrap();
+    writeln!(out, "    if (left.data) free(left.data);").unwrap();
+    writeln!(out, "    if (right.data) free(right.data);").unwrap();
     writeln!(out, "}}").unwrap();
 
     // Emit pop helper if Option<Elem> was instantiated.

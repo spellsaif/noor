@@ -550,7 +550,11 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::SpawnTask { future: e, .. }
         | TypedExprKind::SleepMs { ms: e, .. }
         | TypedExprKind::Println { arg: e }
-        | TypedExprKind::Assert { cond: e, .. } => typed_expr_has_try(e),
+        | TypedExprKind::Assert { cond: e, .. }
+        | TypedExprKind::AtomicIntNew { val: e }
+        | TypedExprKind::AtomicIntLoad { atom: e }
+        | TypedExprKind::AtomicBoolNew { val: e }
+        | TypedExprKind::AtomicBoolLoad { atom: e } => typed_expr_has_try(e),
         TypedExprKind::StringByteAt { s: a, index: b }
         | TypedExprKind::StringWithCstr { s: a, callback: b }
         | TypedExprKind::PtrOffset { ptr: a, bytes: b }
@@ -562,9 +566,26 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::SpanNew { start: a, len: b }
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
         | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
-        | TypedExprKind::StringSlice { s: a, span: b } => {
+        | TypedExprKind::StringSlice { s: a, span: b }
+        | TypedExprKind::AtomicIntStore { atom: a, val: b }
+        | TypedExprKind::AtomicIntSwap { atom: a, val: b }
+        | TypedExprKind::AtomicIntFetchAdd { atom: a, delta: b }
+        | TypedExprKind::AtomicIntFetchSub { atom: a, delta: b }
+        | TypedExprKind::AtomicBoolStore { atom: a, val: b }
+        | TypedExprKind::AtomicBoolSwap { atom: a, val: b }
+        | TypedExprKind::ListWithSplitMut { list: a, mid: b, .. } => {
             typed_expr_has_try(a) || typed_expr_has_try(b)
         }
+        TypedExprKind::AtomicIntCmpExch {
+            atom: a,
+            expected: b,
+            desired: c,
+        }
+        | TypedExprKind::AtomicBoolCmpExch {
+            atom: a,
+            expected: b,
+            desired: c,
+        } => typed_expr_has_try(a) || typed_expr_has_try(b) || typed_expr_has_try(c),
         TypedExprKind::FileWriteStr { file: a, s: b, .. } => {
             typed_expr_has_try(a) || typed_expr_has_try(b)
         }

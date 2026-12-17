@@ -275,6 +275,62 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
 
+                if name == "AtomicInt" {
+                    if method != "new" || !receiver_type_args.is_empty() || !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`AtomicInt` only supports `AtomicInt.new(val)` as an associated constructor",
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "AtomicInt.new",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "val".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::AtomicIntNew { val: Box::new(val) },
+                        ty: Type::AtomicInt,
+                    });
+                }
+
+                if name == "AtomicBool" {
+                    if method != "new" || !receiver_type_args.is_empty() || !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            "`AtomicBool` only supports `AtomicBool.new(val)` as an associated constructor",
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "AtomicBool.new",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "val".to_string(),
+                            ty: Type::Bool,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::AtomicBoolNew { val: Box::new(val) },
+                        ty: Type::AtomicBool,
+                    });
+                }
+
                 if name == "Arena" {
                     if method != "new"
                         || !receiver_type_args.is_empty()
@@ -743,8 +799,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         let target_name = self.mono.format_type(target_ty);
 
 
-        if (matches!(target_ty, Type::Int | Type::String | Type::Ptr | Type::File | Type::Span)
-            && method_type_args.is_empty())
+        if (matches!(
+            target_ty,
+            Type::Int | Type::String | Type::Ptr | Type::File | Type::AtomicInt | Type::AtomicBool | Type::Span
+        ) && method_type_args.is_empty())
             || target_ty == Type::Arena
         {
             return self.check_builtin_instance_method(

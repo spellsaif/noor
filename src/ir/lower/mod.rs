@@ -108,7 +108,9 @@ impl<'a> LowerCtx<'a> {
             | Type::Receiver(_)
             | Type::Future(_)
             | Type::Arena
-            | Type::File => true,
+            | Type::File
+            | Type::AtomicInt
+            | Type::AtomicBool => true,
             Type::Struct(sid) => self.structs[sid.0].needs_drop,
             Type::Enum(eid) => self.enums[eid.0].needs_drop,
             _ => false,

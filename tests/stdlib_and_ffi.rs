@@ -1109,3 +1109,167 @@ fn asan_std_io() {
     assert_eq!(String::from_utf8_lossy(&out.stderr), "err1:err2\n");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asan_async_reactor_dynamic_fd_growth() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_async_fds_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("async_fds.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/net";
+
+            task fun handle_peer(move peer: net.AsyncTcpStream, move release: Shared<AtomicBool>) {
+                mut p = move peer;
+                let _ = wait net.async_read(p.fd, 16);
+                while true {
+                    mut go = false;
+                    release.with(fun(r) { go = r.load(); });
+                    if go {
+                        break;
+                    }
+                    wait Task.sleep_ms(2);
+                }
+                let _ = wait net.async_write(p.fd, "ok");
+                p.close();
+            }
+
+            task fun accept_batch(
+                listen_fd: Int,
+                count: Int,
+                move accepted: Shared<AtomicInt>,
+                move release: Shared<AtomicBool>
+            ) {
+                for _ in 0..count {
+                    match wait net.async_accept(listen_fd) {
+                        case Ok(peer) {
+                            accepted.with(fun(a) { a.fetch_add(1); });
+                            let r = release.clone();
+                            Task.spawn(handle_peer(move peer, move r));
+                        }
+                        case Err(_) {}
+                    }
+                }
+            }
+
+            task fun echo_client_shared(port: Int, move done: Shared<AtomicInt>) {
+                match net.AsyncTcpStream.connect("127.0.0.1", port) {
+                    case Ok(mut conn) {
+                        let _ = wait net.async_write(conn.fd, "hi");
+                        match wait net.async_read(conn.fd, 16) {
+                            case Ok(reply) {
+                                if reply == "ok" {
+                                    done.with(fun(a) { a.fetch_add(1); });
+                                }
+                            }
+                            case Err(_) {}
+                        }
+                        conn.close();
+                    }
+                    case Err(_) {}
+                }
+            }
+
+            task fun run_many(l1: Int, p1: Int, l2: Int, p2: Int, l3: Int, p3: Int) Int {
+                let per = 90;
+                let total_clients = 270;
+                let accepted = Shared.new(AtomicInt.new(0));
+                let done = Shared.new(AtomicInt.new(0));
+                let release = Shared.new(AtomicBool.new(false));
+
+                Task.spawn(accept_batch(l1, per, accepted.clone(), release.clone()));
+                Task.spawn(accept_batch(l2, per, accepted.clone(), release.clone()));
+                Task.spawn(accept_batch(l3, per, accepted.clone(), release.clone()));
+
+                for _ in 0..per {
+                    Task.spawn(echo_client_shared(p1, done.clone()));
+                    Task.spawn(echo_client_shared(p2, done.clone()));
+                    Task.spawn(echo_client_shared(p3, done.clone()));
+                }
+
+                // Wait until all 270 connections are accepted and clients are waiting in poll().
+                for _ in 0..2000 {
+                    mut acc = 0;
+                    accepted.with(fun(a) { acc = a.load(); });
+                    if acc >= total_clients {
+                        break;
+                    }
+                    wait Task.sleep_ms(2);
+                }
+                // Let all 270 client async_read() calls register in __noor_watch_fds (>256!).
+                wait Task.sleep_ms(10);
+                release.with(fun(r) { r.store(true); });
+
+                for _ in 0..2000 {
+                    mut cur = 0;
+                    done.with(fun(a) { cur = a.load(); });
+                    if cur >= total_clients {
+                        break;
+                    }
+                    wait Task.sleep_ms(2);
+                }
+                mut total = 0;
+                done.with(fun(a) { total = a.load(); });
+                return total;
+            }
+
+            fun run_all() Result<Int, String> {
+                mut l1 = net.AsyncTcpListener.bind("127.0.0.1", 0)?;
+                mut l2 = net.AsyncTcpListener.bind("127.0.0.1", 0)?;
+                mut l3 = net.AsyncTcpListener.bind("127.0.0.1", 0)?;
+                let p1 = l1.local_port()?;
+                let p2 = l2.local_port()?;
+                let p3 = l3.local_port()?;
+                let total = Task.run(run_many(l1.fd, p1, l2.fd, p2, l3.fd, p3));
+                l1.close();
+                l2.close();
+                l3.close();
+                return Ok(total);
+            }
+
+            fun main() {
+                match run_all() {
+                    case Ok(total) { println(total); }
+                    case Err(e) { println("err:" + e); }
+                }
+            }
+        "#,
+    )
+    .expect("write async_fds.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile async_fds.noor");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, c_code).expect("write out.c");
+
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            c_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke clang");
+    assert!(
+        cc.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let out = Command::new(&bin_path).output().expect("run async_fds binary");
+    assert!(
+        out.status.success(),
+        "async_fds binary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "270\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+

@@ -69,6 +69,8 @@ fn verify_type(ty: Type, program: &IrProgram, ctx: &str) -> Result<(), String> {
         | Type::Arena
         | Type::Ptr
         | Type::File
+        | Type::AtomicInt
+        | Type::AtomicBool
         | Type::Void => true,
     };
     if !ok {

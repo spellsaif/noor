@@ -71,7 +71,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 
 ### 3.2 Built-in Heap, Container & Handle Types
 - **`String`:** Single-owned, 24-byte Small-String Optimized (SSO: $\le 23$ bytes inline, heap-allocated above 23 bytes). Supports `+` concatenation, `.len()`, `.byte_at(i)`, `.slice(span)`, `.with_cstr(fun(p) { ... })`.
-- **`List<T>`:** Monomorphized dynamic array (`len`, `push`, `pop`, `swap`, `with_pair_mut`, `[i]`, `for x in list`).
+- **`List<T>`:** Monomorphized dynamic array (`len`, `push`, `pop`, `swap`, `with_pair_mut`, `with_split_mut`, `[i]`, `for x in list`).
 - **`Map<K, V>`:** Flat open-addressing Robin Hood hash map (`new`, `len`, `contains`, `insert`, `remove`, `with`, `with_mut`, `upsert`). Hashable keys: all integer types, `Bool`, `String`, `Span`, `ArenaRef<T>`, `Handle<T>`.
 - **`Pool<T>` & `Handle<T>`:** 3-array generational SlotMap (`slots[]`, `values[]`, `dense_to_slot[]`). `Handle<T>` is an 8-byte `Copy` handle; generation `0` is reserved so `Option<Handle<T>>` packs into 8 bytes.
 - **`Arena`, `ArenaRef<T>` & `Span`:** Lexical `with scratch = Arena.new() { ... }` bump allocator restricted to `TrivialDrop` types with $O(1)$ teardown. `Span { start: u32, len: u32 }` is an 8-byte `Copy` offset slice.
@@ -116,7 +116,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 - Conditionally moved bindings receive stack/frame boolean **drop flags** so `drop()` runs if and only if the value is still live at scope exit or early return.
 
 ### 5.3 Field-Sensitive Aliasing & Non-Escaping Callbacks
-- Calls with `mut` arguments check place paths (`a.b.c`): disjoint struct fields (`mut u.profile.age, mut u.level`) are allowed; overlapping prefixes or same-root indexed accesses (`mut data[0], mut data[1]`) are rejected (`list.swap` and `with_pair_mut` provide safe multi-element mutation).
+- Calls with `mut` arguments check place paths (`a.b.c`): disjoint struct fields (`mut u.profile.age, mut u.level`) are allowed; overlapping prefixes or same-root indexed accesses (`mut data[0], mut data[1]`) are rejected (`list.swap`, `with_pair_mut`, and `with_split_mut` provide safe multi-element / disjoint-range mutation).
 - **Scoped Callbacks (`fun(arg) { ... }`):** Non-escaping closures cannot be stored or returned. Outer variables captured by callbacks participate in aliasing and move checks.
 
 ### 5.4 Thread Safety (`Shared`, `Mutex`, `RwLock`, `Channel`)
@@ -127,6 +127,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
   - Inside synchronous `fun`, `spawn` dispatches onto a persistent OS worker thread pool (captures must be `Send`); inside `task fun`, `spawn` runs cooperatively on the thread-local async reactor and may `wait` (and cancels deterministically if the parent task is dropped).
 - **`Shared<T>` / `Weak<T>`:** Atomic reference-counted immutable sharing, with compile-time Tarjan SCC cycle warning heuristics.
 - **`Mutex<T>` / `RwLock<T>`:** Synchronized interior mutation via scoped `.lock(fun(mut v) { ... })`, `.read(...)`, `.write(...)`.
+- **`AtomicInt` / `AtomicBool`:** Lock-free atomic primitives (`new`, `load`, `store`, `swap`, `compare_exchange`, plus `fetch_add`/`fetch_sub` on `AtomicInt`). Both are `Send`, `!Copy`, `!TrivialDrop` with `in self` methods so they can be shared directly in `scope` or wrapped in `Shared<T>`.
 - **`Channel<T>` / `Sender<T>` / `Receiver<T>`:** Lock-free bounded Vyukov MPMC / unbounded MPSC typed channels (`Send`-checked).
 
 ---
@@ -137,7 +138,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 - **Parameter Rules:** To preserve zero `'a` lifetimes and zero `Pin`, `task fun` parameters must be `Copy` (`in`) or `move` (borrowing `!Copy` `in` or `mut` across suspension points is rejected).
 - **Suspension (`wait`):** `wait expr` is valid only inside `task fun` (outside synchronous callbacks).
 - **Executor & Combinators:**
-  - `Task.run(task)` — blocks the current OS thread until `task` completes, driving a **thread-local** (`NOOR_TLS`) cooperative reactor (`poll()` on POSIX, `WSAPoll()` on Windows).
+  - `Task.run(task)` — blocks the current OS thread until `task` completes, driving a **thread-local** (`NOOR_TLS`) cooperative reactor with a dynamically grown FD watch table (`poll()` on POSIX, `WSAPoll()` on Windows).
   - `Task.spawn(task)` — queues a `Task<Void>` background task on the current thread's executor.
   - `Task.select(t1, t2)` — races two `Task<Void>` tasks, returning `0` or `1` (`Task<Int>`) and immediately dropping (`noor_drop_*`) the losing task.
   - `Task.join(t1, t2)` — awaits both `Task<Void>` tasks (`Task<Void>`).

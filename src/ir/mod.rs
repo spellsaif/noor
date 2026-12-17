@@ -376,6 +376,12 @@ pub enum IrExprKind {
         elem_ty: Type,
         callback: Box<IrCallArg>,
     },
+    ListWithSplitMut {
+        list: Box<IrExpr>,
+        mid: Box<IrExpr>,
+        list_ty: Type,
+        callback: Box<IrCallArg>,
+    },
     SpanNew {
         start: Box<IrExpr>,
         len: Box<IrExpr>,
@@ -739,6 +745,52 @@ pub enum IrExprKind {
     SpawnTask {
         future: Box<IrExpr>,
         future_id: FutureId,
+    },
+    AtomicIntNew {
+        val: Box<IrExpr>,
+    },
+    AtomicIntLoad {
+        atom: Box<IrExpr>,
+    },
+    AtomicIntStore {
+        atom: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    AtomicIntSwap {
+        atom: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    AtomicIntFetchAdd {
+        atom: Box<IrExpr>,
+        delta: Box<IrExpr>,
+    },
+    AtomicIntFetchSub {
+        atom: Box<IrExpr>,
+        delta: Box<IrExpr>,
+    },
+    AtomicIntCmpExch {
+        atom: Box<IrExpr>,
+        expected: Box<IrExpr>,
+        desired: Box<IrExpr>,
+    },
+    AtomicBoolNew {
+        val: Box<IrExpr>,
+    },
+    AtomicBoolLoad {
+        atom: Box<IrExpr>,
+    },
+    AtomicBoolStore {
+        atom: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    AtomicBoolSwap {
+        atom: Box<IrExpr>,
+        val: Box<IrExpr>,
+    },
+    AtomicBoolCmpExch {
+        atom: Box<IrExpr>,
+        expected: Box<IrExpr>,
+        desired: Box<IrExpr>,
     },
 }
 

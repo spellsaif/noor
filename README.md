@@ -181,6 +181,7 @@ Structs, enums, `impl` blocks, and functions monomorphize cleanly (zero `void*` 
 
 ### 4. Built-in Containers (`Pool<T>`, `Map<K, V>`, `Arena`, `Span`, `String`)
 
+- **`List<T>`:** Monomorphized dynamic array with `with_pair_mut(i, j, fun(mut a, mut b) { ... })` and `with_split_mut(mid, fun(mut left, mut right) { ... })` for zero-clone disjoint mutation (composable with `scope`/`spawn`).
 - **`Pool<T>` & `Handle<T>`:** 3-array generational SlotMap (`for mut node in pool` emits zero generation checks; `Option<Handle<T>>` niche-packs into 8 bytes; `with_pair_mut` mutates two distinct nodes safely).
 - **`Map<K, V>`:** Flat open-addressing Robin Hood map with single-probe `with` / `with_mut` / `upsert` callbacks.
 - **`Arena` & `Span`:** `with scratch = Arena.new() { ... }` gives $O(1)$ bulk teardown for `TrivialDrop` types; `Span { start: u32, len: u32 }` is an 8-byte `Copy` offset slice.
@@ -188,9 +189,9 @@ Structs, enums, `impl` blocks, and functions monomorphize cleanly (zero `void*` 
 
 ### 5. Concurrency: OS Threads, Channels & Cooperative `task fun` / `wait`
 
-- **OS Threads & Shared State:** `spawn_thread(fun() { ... })`, `Channel<T>` (lock-free bounded Vyukov MPMC / unbounded MPSC), `Shared<T>`, `Weak<T>` (with compile-time Tarjan SCC cycle warnings), `Mutex<T>`, and `RwLock<T>`.
+- **OS Threads & Shared State:** `spawn_thread(fun() { ... })`, `Channel<T>` (lock-free bounded Vyukov MPMC / unbounded MPSC), `Shared<T>`, `Weak<T>` (with compile-time Tarjan SCC cycle warnings), `Mutex<T>`, `RwLock<T>`, `AtomicInt`, and `AtomicBool`.
 - **Structured Concurrency (`scope` / `spawn`):** `scope { spawn { ... }; spawn { ... }; }` joins all child tasks before exiting `scope` (even on early `return` / `?` / `break`). Sibling `spawn` blocks can share `in` borrows or mutate disjoint `mut` field paths (`stats.left` vs `stats.right`) with zero `.clone()`, while overlapping `mut` borrows are rejected at compile time. Runs on a persistent OS worker thread pool in `fun` and cooperatively (supporting `wait`) in `task fun`.
-- **Cooperative Tasks (`task fun` / `wait` / `Task<T>`):** Stackless C state machines with deterministic cancellation drops (`noor_drop_*`) and a thread-local (`NOOR_TLS`) `poll()` / `WSAPoll()` reactor:
+- **Cooperative Tasks (`task fun` / `wait` / `Task<T>`):** Stackless C state machines with deterministic cancellation drops (`noor_drop_*`) and a thread-local (`NOOR_TLS`) dynamically-sized `poll()` / `WSAPoll()` reactor:
   - `Task.run(task)` — runs a task to completion on the current thread's reactor.
   - `Task.spawn(task)` — spawns a background `Task<Void>` on the current executor.
   - `Task.select(t1, t2)` — races two `Task<Void>` tasks, returning `0` or `1` (`Task<Int>`) and dropping the losing task.
