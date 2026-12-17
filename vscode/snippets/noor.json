@@ -1,0 +1,98 @@
+{
+  "Function": {
+    "prefix": "fun",
+    "body": [
+      "fun ${1:name}(${2}) ${3:Void} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Define a Noor function"
+  },
+  "Async Task Function": {
+    "prefix": "tfun",
+    "body": [
+      "task fun ${1:name}(${2}) ${3:Void} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Define a Noor cooperative task function"
+  },
+  "Structured Concurrency Scope": {
+    "prefix": "scope",
+    "body": [
+      "scope {",
+      "\tspawn {",
+      "\t\t$1",
+      "\t};",
+      "\tspawn {",
+      "\t\t$0",
+      "\t};",
+      "}"
+    ],
+    "description": "Structured concurrency scope with parallel spawn blocks"
+  },
+  "Spawn Block": {
+    "prefix": "spawn",
+    "body": [
+      "spawn {",
+      "\t$0",
+      "};"
+    ],
+    "description": "Spawn a scoped child task"
+  },
+  "Struct": {
+    "prefix": "struct",
+    "body": [
+      "struct ${1:Name} {",
+      "\t${2:field}: ${3:Int},",
+      "}"
+    ],
+    "description": "Define a struct"
+  },
+  "Enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "\t${2:Variant},",
+      "}"
+    ],
+    "description": "Define an enum"
+  },
+  "Impl": {
+    "prefix": "impl",
+    "body": [
+      "impl ${1:Type} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Implement methods for a type"
+  },
+  "If Let": {
+    "prefix": "iflet",
+    "body": [
+      "if let ${1:val} = ${2:expr} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Unwrap Option or Result with if let"
+  },
+  "Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:expr} {",
+      "\tcase ${2:Some(v)} { $3 }",
+      "\tcase ${4:None} { $0 }",
+      "}"
+    ],
+    "description": "Pattern match"
+  },
+  "Test Block": {
+    "prefix": "test",
+    "body": [
+      "test \"${1:name}\" {",
+      "\t$0",
+      "}"
+    ],
+    "description": "Define a native Noor test"
+  }
+}

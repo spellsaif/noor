@@ -1,0 +1,56 @@
+{
+  "name": "noor-lang",
+  "displayName": "Noor",
+  "description": "Syntax highlighting, file icon, brackets, and snippets for the Noor programming language.",
+  "version": "0.1.0",
+  "publisher": "noor",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/spellsaif/noor.git"
+  },
+  "icon": "logo.png",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "keywords": [
+    "noor",
+    "systems",
+    "scoped-ownership"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "noor",
+        "aliases": [
+          "Noor",
+          "noor"
+        ],
+        "extensions": [
+          ".noor"
+        ],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./icon-light.png",
+          "dark": "./icon-dark.png"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "noor",
+        "scopeName": "source.noor",
+        "path": "./syntaxes/noor.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "noor",
+        "path": "./snippets/noor.json"
+      }
+    ]
+  }
+}
