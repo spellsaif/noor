@@ -1,6 +1,6 @@
 struct Node {
     value: Int,
-    next: Option<Handle<Node>>,
+    next: Handle<Node>?,
 }
 
 fun main() {
@@ -22,9 +22,10 @@ fun main() {
 
     graph.with(c, fun(nc) {
         println(nc.value);
-        match nc.next {
-            case Some(h) { println(graph.contains(h)); }
-            case None { println(false); }
+        if let h = nc.next {
+            println(graph.contains(h));
+        } else {
+            println(false);
         }
     });
 

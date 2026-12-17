@@ -1,3 +1,8 @@
+struct SplitTotals {
+    left: Int,
+    right: Int,
+}
+
 fun main() {
     // 1. Synchronized shared mutation with Shared<Mutex<T>> and RwLock<T>.
     let total_hits = Shared.new(Mutex.new(0));
@@ -52,4 +57,17 @@ fun main() {
     }
     producer.join();
     println(processed);
+
+    // 3. Structured concurrency (`scope` / `spawn`): shared `in` + disjoint `mut` fields.
+    let data = [10, 20, 30, 40];
+    mut totals = SplitTotals { left: 0, right: 0 };
+    scope {
+        spawn {
+            totals.left = data[0] + data[1];
+        };
+        spawn {
+            totals.right = data[2] + data[3];
+        };
+    }
+    println(totals.left + totals.right);
 }

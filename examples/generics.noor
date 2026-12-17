@@ -34,7 +34,7 @@ fun safe_div(a: Int, b: Int) Result<Int, Int> {
     return Ok(a / b);
 }
 
-fun find_positive(x: Int) Option<Int> {
+fun find_positive(x: Int) Int? {
     if x > 0 {
         return Some(x);
     }
@@ -50,13 +50,11 @@ fun main() {
     println(area(Shape.Rect(4.0, 5.5)));
     println(area(Shape.Point));
 
-    match safe_div(42, 2) {
-        case Ok(val) { println(val); }
-        case Err(code) { println(code); }
+    if let val = safe_div(42, 2) {
+        println(val);
+    } else {
+        println(-1);
     }
 
-    match find_positive(-5) {
-        case Some(v) { println(v); }
-        case None { println(0); }
-    }
+    println(find_positive(-5) ?? 0);
 }
