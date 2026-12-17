@@ -533,32 +533,35 @@ pub(super) fn emit_sync_scope_runtime_helpers(out: &mut String) {
 
 NOOR_UNUSED static inline NoorSyncScope noor_sync_scope_init(void) {
     NoorSyncScope s;
-    s.threads = s.inline_threads;
+    s.threads = 0;
     s.count = 0;
     s.cap = 8;
     return s;
 }
 
 NOOR_UNUSED static inline void noor_sync_scope_spawn(NoorSyncScope *s, void *(*fn)(void *), void *env) {
+    pthread_t *buf = s->threads ? s->threads : s->inline_threads;
     if (s->count == s->cap) {
         size_t new_cap = s->cap * 2;
         pthread_t *next = (pthread_t *)malloc(new_cap * sizeof(pthread_t));
         if (NOOR_UNLIKELY(!next)) noor_panic("out of memory");
-        memcpy(next, s->threads, s->count * sizeof(pthread_t));
-        if (s->threads != s->inline_threads) free(s->threads);
+        memcpy(next, buf, s->count * sizeof(pthread_t));
+        if (s->threads) free(s->threads);
         s->threads = next;
         s->cap = new_cap;
+        buf = next;
     }
-    if (NOOR_UNLIKELY(pthread_create(&s->threads[s->count], 0, fn, env) != 0)) noor_panic("pthread_create failed");
+    if (NOOR_UNLIKELY(pthread_create(&buf[s->count], 0, fn, env) != 0)) noor_panic("pthread_create failed");
     s->count++;
 }
 
 NOOR_UNUSED static inline void noor_sync_scope_join(NoorSyncScope *s) {
+    pthread_t *buf = s->threads ? s->threads : s->inline_threads;
     for (size_t i = 0; i < s->count; i++) {
-        pthread_join(s->threads[i], 0);
+        pthread_join(buf[i], 0);
     }
-    if (s->threads != s->inline_threads) free(s->threads);
-    s->threads = s->inline_threads;
+    if (s->threads) free(s->threads);
+    s->threads = 0;
     s->count = 0;
     s->cap = 8;
 }
