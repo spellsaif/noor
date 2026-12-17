@@ -511,7 +511,13 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         TypedExprKind::Index { base, index } => {
             typed_expr_has_try(base) || typed_expr_has_try(index)
         }
-        TypedExprKind::StringConcat { left, right } | TypedExprKind::Binary { left, right, .. } => {
+        TypedExprKind::StringConcat { left, right }
+        | TypedExprKind::Binary { left, right, .. }
+        | TypedExprKind::NullCoalesce {
+            expr: left,
+            fallback: right,
+            ..
+        } => {
             typed_expr_has_try(left) || typed_expr_has_try(right)
         }
         TypedExprKind::StringLen { expr: e }

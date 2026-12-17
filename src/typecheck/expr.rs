@@ -584,6 +584,49 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     ty: result_ty,
                 })
             }
+
+            ExprKind::NullCoalesce { expr: inner, fallback } => {
+                let typed_inner = self.check_expr(inner, None)?;
+                let Type::Enum(eid) = typed_inner.ty else {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "`??` requires Option<T> or Result<T, E>, found {}",
+                            self.mono.format_type(typed_inner.ty)
+                        ),
+                    ));
+                };
+                let ed = &self.mono.mono_enums[eid.0];
+                if !matches!(ed.base_name.as_str(), "Option" | "Result") || ed.variants[0].fields.len() != 1 {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "`??` requires Option<T> or Result<T, E>, found {}",
+                            ed.display_name
+                        ),
+                    ));
+                }
+                let ok_ty = ed.variants[0].fields[0];
+                let typed_fb = self.check_expr(fallback, Some(ok_ty))?;
+                if typed_fb.ty != ok_ty {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "`??` fallback type mismatch: expected {}, found {}",
+                            self.mono.format_type(ok_ty),
+                            self.mono.format_type(typed_fb.ty)
+                        ),
+                    ));
+                }
+                Ok(TypedExpr {
+                    kind: TypedExprKind::NullCoalesce {
+                        expr: Box::new(typed_inner),
+                        fallback: Box::new(typed_fb),
+                        enum_id: eid,
+                    },
+                    ty: ok_ty,
+                })
+            }
             ExprKind::Call {
                 callee,
                 type_args,

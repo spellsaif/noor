@@ -545,6 +545,39 @@ impl Parser {
     }
 
     fn parse_type_ref(&mut self) -> Result<TypeRef, String> {
+        let mut ty = self.parse_base_type_ref()?;
+        loop {
+            let span = ty.span;
+            match self.peek().kind {
+                TokenKind::Question => {
+                    self.advance();
+                    ty = TypeRef {
+                        kind: TypeRefKind::Named {
+                            name: "Option".to_string(),
+                            args: vec![ty],
+                        },
+                        span,
+                    };
+                }
+                TokenKind::QuestionQuestion => {
+                    self.advance();
+                    for _ in 0..2 {
+                        ty = TypeRef {
+                            kind: TypeRefKind::Named {
+                                name: "Option".to_string(),
+                                args: vec![ty],
+                            },
+                            span,
+                        };
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(ty)
+    }
+
+    fn parse_base_type_ref(&mut self) -> Result<TypeRef, String> {
         let span = self.span();
         if self.peek().kind == TokenKind::Fun {
             self.advance(); // consume 'fun'
@@ -776,6 +809,33 @@ impl Parser {
     fn parse_if_stmt(&mut self) -> Result<Stmt, String> {
         let span = self.span();
         self.advance(); // consume `if`
+        if self.peek().kind == TokenKind::Let {
+            self.advance(); // consume `let`
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::Equal, "'=' after pattern in 'if let'")?;
+            let expr = self.parse_expr_with_struct(false)?;
+            let then_block = self.parse_block()?;
+            let else_block = if self.peek().kind == TokenKind::Else {
+                self.advance();
+                if self.peek().kind == TokenKind::If {
+                    let nested_if = self.parse_if_stmt()?;
+                    Some(Block {
+                        statements: vec![nested_if],
+                    })
+                } else {
+                    Some(self.parse_block()?)
+                }
+            } else {
+                None
+            };
+            return Ok(Stmt::IfLet {
+                pattern,
+                expr,
+                then_block,
+                else_block,
+                span,
+            });
+        }
         let cond = self.parse_expr_with_struct(false)?;
         let then_block = self.parse_block()?;
 
@@ -1065,11 +1125,11 @@ impl Parser {
     }
 
     fn parse_expr_with_struct(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
-        let start = self.parse_or(allow_struct_lit)?;
+        let start = self.parse_coalesce(allow_struct_lit)?;
         if self.peek().kind == TokenKind::DotDot {
             let span = start.span;
             self.advance();
-            let end = self.parse_or(allow_struct_lit)?;
+            let end = self.parse_coalesce(allow_struct_lit)?;
             return Ok(Expr {
                 kind: ExprKind::Range {
                     start: Box::new(start),
@@ -1079,6 +1139,25 @@ impl Parser {
             });
         }
         Ok(start)
+    }
+
+    fn parse_coalesce(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let left = self.parse_or(allow_struct_lit)?;
+
+        if self.peek().kind == TokenKind::QuestionQuestion {
+            let span = left.span;
+            self.advance();
+            let right = self.parse_coalesce(allow_struct_lit)?;
+            return Ok(Expr {
+                kind: ExprKind::NullCoalesce {
+                    expr: Box::new(left),
+                    fallback: Box::new(right),
+                },
+                span,
+            });
+        }
+
+        Ok(left)
     }
 
     fn parse_or(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {

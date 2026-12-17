@@ -1480,5 +1480,197 @@ fn asan_audit_async_try_match_and_sized_containers() {
     );
 }
 
+#[test]
+fn asan_optional_sugar_if_let_and_null_coalesce() {
+    let out = compile_and_run_asan(
+        r#"
+            struct Node {
+                val: Int,
+                next: Handle<Node>?,
+            }
+
+            fun opt_str(some: Bool) String? {
+                if some {
+                    return Some("hello-optional-heap-string-over-23-bytes!".clone());
+                }
+                return None;
+            }
+
+            fun res_val(ok: Bool) Result<Int32, String> {
+                if ok {
+                    return Ok(42);
+                }
+                return Err("error-heap-string-over-twenty-three-bytes!".clone());
+            }
+
+            task fun async_coalesce(flag: Bool) Int32 {
+                wait Task.yield_now();
+                return res_val(flag) ?? 99;
+            }
+
+            fun bump_opt(in x: Int32?) Int32? {
+                if let v = x {
+                    return Some(v + 1);
+                }
+                return None;
+            }
+
+            fun try_fallback(ok: Bool) Result<String, String> {
+                if ok {
+                    return Ok("try-fallback-heap-string-over-23-bytes!".clone());
+                }
+                return Err("try-err-heap-string-over-twenty-3-bytes!".clone());
+            }
+
+            fun coalesce_with_try(move opt: String?, ok: Bool) Result<String, String> {
+                let s = opt ?? try_fallback(ok)?;
+                return Ok(s);
+            }
+
+            fun main() {
+                // 1. `T?` preserves 8-byte Handle niche & works in Pool<T>.
+                mut pool: Pool<Node> = Pool.new();
+                let a = pool.insert(Node { val: 10, next: None });
+                let b = pool.insert(Node { val: 20, next: Some(a) });
+                if let h = pool[b].next {
+                    println(pool[h].val);
+                }
+
+                // 2. `??` on Option<String> and Result<Int32, String> (including Err drop + lazy fallback).
+                let s1 = opt_str(true) ?? "fallback-unused";
+                let s2 = opt_str(false) ?? "fallback-used-heap-string-over-23-bytes!".clone();
+                println(s1.len());
+                println(s2.len());
+
+                let r1 = res_val(true) ?? 7;
+                let r2 = res_val(false) ?? 7;
+                println(r1);
+                println(r2);
+
+                // 3. `if let` on Option<String>, Result<Int32, String>, and explicit Some(x).
+                if let v = res_val(true) {
+                    println(v);
+                } else {
+                    println("unexpected");
+                }
+                if let v = res_val(false) {
+                    println(v);
+                } else {
+                    println("res-err-branch");
+                }
+                if let Some(s) = opt_str(true) {
+                    println(s.len());
+                }
+
+                // 4. `??` inside `task fun`.
+                println(Task.run(async_coalesce(false)));
+
+                // 5. Edge cases: chained `??`, unconsumed `(opt ?? fb).len()`,
+                // conditional fallback move + drop flag, `else if let`, `if let Err(e)`, `List<T?>`.
+                mut items: List<Int32?> = List.new();
+                items.push(bump_opt(None));
+                items.push(bump_opt(Some(4)));
+                let chained = items[0] ?? items[1] ?? 99;
+                println(chained);
+
+                println((opt_str(true) ?? "unused").len());
+                println((opt_str(false) ?? "temp-heap-fallback-string-over-23-bytes!".clone()).len());
+
+                let fb_unused = "unused-heap-fallback-string-over-23-bytes!".clone();
+                let picked_some = opt_str(true) ?? fb_unused;
+                println(picked_some.len());
+
+                let fb_used = "used-heap-fallback-string-over-23-bytes!".clone();
+                let picked_none = opt_str(false) ?? fb_used;
+                println(picked_none.len());
+
+                if let x = items[0] {
+                    println(x);
+                } else if let y = items[1] {
+                    println(y);
+                } else {
+                    println(0);
+                }
+
+                if let Err(e) = res_val(false) {
+                    println(e.len());
+                }
+
+                // 6. `??` with `?` inside fallback, plus nested `T??`.
+                if let s = coalesce_with_try(opt_str(true), false) {
+                    println(s.len());
+                }
+                if let Err(e) = coalesce_with_try(opt_str(false), false) {
+                    println(e.len());
+                }
+                let nested: Int32?? = Some(Some(77));
+                let unwrapped_opt = nested ?? None;
+                println(unwrapped_opt ?? 0);
+            }
+        "#,
+    );
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "10\n41\n40\n42\n7\n42\nres-err-branch\n41\n99\n5\n41\n40\n41\n40\n5\n42\n41\n40\n77"
+    );
+}
+
+#[test]
+fn rejects_invalid_optional_sugar() {
+    assert_compile_fails(
+        "coalesce_requires_option_or_result",
+        r#"
+            fun main() {
+                let x = 10 ?? 20;
+            }
+        "#,
+        "`??` requires Option<T> or Result<T, E>",
+    );
+
+    assert_compile_fails(
+        "coalesce_fallback_type_mismatch",
+        r#"
+            fun main() {
+                let x: Int? = None;
+                let y = x ?? "bad";
+            }
+        "#,
+        "`??` fallback type mismatch",
+    );
+
+    assert_compile_fails(
+        "if_let_non_enum_simple_binding",
+        r#"
+            fun main() {
+                if let x = 123 {
+                    println(x);
+                }
+            }
+        "#,
+        "`if let` simple binding requires Option or Result",
+    );
+
+    assert_compile_fails(
+        "coalesce_conditional_move_rejects_later_use",
+        r#"
+            fun opt_str() String? {
+                return Some("hello-optional-heap-string-over-23-bytes!".clone());
+            }
+            fun main() {
+                let fb = "fallback-heap-string-over-23-bytes!".clone();
+                let s = opt_str() ?? fb;
+                println(s);
+                println(fb);
+            }
+        "#,
+        "use of moved",
+    );
+}
+
 
 

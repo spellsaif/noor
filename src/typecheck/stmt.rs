@@ -432,6 +432,77 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ))
             }
 
+            Stmt::IfLet {
+                pattern,
+                expr,
+                then_block,
+                else_block,
+                span,
+            } => {
+                let typed_expr = self.check_expr(expr, None)?;
+                let effective_pat = if matches!(pattern.kind, PatternKind::Binding { .. }) {
+                    match typed_expr.ty {
+                        Type::Enum(eid)
+                            if self.mono.mono_enums[eid.0].base_name == "Option" =>
+                        {
+                            Pattern {
+                                kind: PatternKind::Variant {
+                                    enum_name: None,
+                                    type_args: Vec::new(),
+                                    variant: "Some".to_string(),
+                                    bindings: vec![pattern.clone()],
+                                },
+                                span: pattern.span,
+                            }
+                        }
+                        Type::Enum(eid)
+                            if self.mono.mono_enums[eid.0].base_name == "Result" =>
+                        {
+                            Pattern {
+                                kind: PatternKind::Variant {
+                                    enum_name: None,
+                                    type_args: Vec::new(),
+                                    variant: "Ok".to_string(),
+                                    bindings: vec![pattern.clone()],
+                                },
+                                span: pattern.span,
+                            }
+                        }
+                        other => {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "`if let` simple binding requires Option or Result, found {}",
+                                    self.mono.format_type(other)
+                                ),
+                            ));
+                        }
+                    }
+                } else {
+                    pattern.clone()
+                };
+                let arms = vec![
+                    ast::MatchArm {
+                        pattern: effective_pat,
+                        guard: None,
+                        body: then_block.clone(),
+                        span: *span,
+                    },
+                    ast::MatchArm {
+                        pattern: Pattern {
+                            kind: PatternKind::Wildcard,
+                            span: *span,
+                        },
+                        guard: None,
+                        body: else_block
+                            .clone()
+                            .unwrap_or(Block { statements: Vec::new() }),
+                        span: *span,
+                    },
+                ];
+                self.check_match_with_expr(typed_expr, &arms, *span)
+            }
+
             Stmt::While { cond, body, span } => {
                 let typed_cond = self.check_expr(cond, Some(Type::Bool))?;
                 if typed_cond.ty != Type::Bool {
@@ -710,6 +781,15 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
 
         let typed_expr = self.check_expr(expr, None)?;
+        self.check_match_with_expr(typed_expr, arms, span)
+    }
+
+    pub(super) fn check_match_with_expr(
+        &mut self,
+        typed_expr: TypedExpr,
+        arms: &[ast::MatchArm],
+        span: Span,
+    ) -> Result<(TypedStmt, bool), String> {
         let scrutinee_ty = typed_expr.ty;
         if scrutinee_ty == Type::Void {
             return Err(err(span, "cannot `match` on Void"));
@@ -1112,6 +1192,7 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::Assign { span, .. }
         | Stmt::Return { span, .. }
         | Stmt::If { span, .. }
+        | Stmt::IfLet { span, .. }
         | Stmt::While { span, .. }
         | Stmt::For { span, .. }
         | Stmt::Match { span, .. }

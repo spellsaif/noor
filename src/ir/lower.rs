@@ -1653,6 +1653,134 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::NullCoalesce {
+                expr: inner,
+                fallback,
+                enum_id,
+            } => {
+                is_owned_rvalue = true;
+                let src_ty = Type::Enum(*enum_id);
+                let consume_inner = self.type_needs_drop(src_ty);
+                let ir_inner = self.lower_expr(inner, consume_inner, pre, post_writes, temp_drops)?;
+                let tmp_name = self.next_temp_name("__noor_nc");
+                pre.push(IrStmt::Let {
+                    local: LocalId(usize::MAX),
+                    c_name: tmp_name.clone(),
+                    ty: src_ty,
+                    value: ir_inner,
+                    drop_flags: Vec::new(),
+                });
+                let tmp_var = IrExpr {
+                    kind: IrExprKind::Var {
+                        c_name: tmp_name.clone(),
+                        is_mut_param: false,
+                    },
+                    ty: src_ty,
+                };
+                let ok_ty = expr.ty;
+                let out_name = self.next_temp_name("__noor_nc_out");
+                pre.push(IrStmt::Let {
+                    local: LocalId(usize::MAX),
+                    c_name: out_name.clone(),
+                    ty: ok_ty,
+                    value: IrExpr {
+                        kind: IrExprKind::EnumVariantField {
+                            expr: Box::new(tmp_var.clone()),
+                            variant_idx: 0,
+                            field_idx: 0,
+                        },
+                        ty: ok_ty,
+                    },
+                    drop_flags: Vec::new(),
+                });
+                let out_var = IrExpr {
+                    kind: IrExprKind::Var {
+                        c_name: out_name.clone(),
+                        is_mut_param: false,
+                    },
+                    ty: ok_ty,
+                };
+
+                let pre_fb_states = self.states.clone();
+                let mut fb_pre = Vec::new();
+                let mut fb_post = Vec::new();
+                let mut fb_drops = Vec::new();
+                let fb_consume = self.type_needs_drop(ok_ty);
+                let ir_fb = self.lower_expr(
+                    fallback,
+                    fb_consume,
+                    &mut fb_pre,
+                    &mut fb_post,
+                    &mut fb_drops,
+                )?;
+                self.states = merge_state_maps(&pre_fb_states, &self.states, self.structs);
+
+                let mut else_branch = Vec::new();
+                // Drop `Err(e)` payload if `Result<T, E>` and `E` needs drop.
+                let enum_def = &self.enums[enum_id.0];
+                if enum_def.variants.len() > 1 && !enum_def.variants[1].fields.is_empty() {
+                    let err_ty = enum_def.variants[1].fields[0];
+                    if self.type_needs_drop(err_ty) {
+                        let err_name = self.next_temp_name("__noor_nc_err");
+                        else_branch.push(IrStmt::Let {
+                            local: LocalId(usize::MAX),
+                            c_name: err_name.clone(),
+                            ty: err_ty,
+                            value: IrExpr {
+                                kind: IrExprKind::EnumVariantField {
+                                    expr: Box::new(tmp_var.clone()),
+                                    variant_idx: 1,
+                                    field_idx: 0,
+                                },
+                                ty: err_ty,
+                            },
+                            drop_flags: Vec::new(),
+                        });
+                        else_branch.push(IrStmt::DropTemp {
+                            expr: IrExpr {
+                                kind: IrExprKind::Var {
+                                    c_name: err_name,
+                                    is_mut_param: false,
+                                },
+                                ty: err_ty,
+                            },
+                        });
+                    }
+                }
+                else_branch.extend(fb_pre);
+                else_branch.push(IrStmt::Assign {
+                    target: out_var,
+                    op: AssignOp::Assign,
+                    value: ir_fb,
+                    drop_old: false,
+                });
+                else_branch.extend(fb_post);
+                else_branch.extend(fb_drops);
+
+                pre.push(IrStmt::If {
+                    cond: IrExpr {
+                        kind: IrExprKind::Unary {
+                            op: UnaryOp::Not,
+                            expr: Box::new(IrExpr {
+                                kind: IrExprKind::EnumVariantTagIs {
+                                    expr: Box::new(tmp_var),
+                                    tag: 0,
+                                },
+                                ty: Type::Bool,
+                            }),
+                        },
+                        ty: Type::Bool,
+                    },
+                    then_body: else_branch,
+                    else_body: None,
+                });
+
+                IrExprKind::Var {
+                    c_name: out_name,
+                    is_mut_param: false,
+                }
+            }
+
             TypedExprKind::Call { c_callee, args } => {
                 is_owned_rvalue = true;
                 let ir_args = self.lower_call_args(args, pre, post_writes, temp_drops)?;

@@ -616,6 +616,11 @@ pub enum TypedExprKind {
         op: BinaryOp,
         right: Box<TypedExpr>,
     },
+    NullCoalesce {
+        expr: Box<TypedExpr>,
+        fallback: Box<TypedExpr>,
+        enum_id: EnumId,
+    },
     Call {
         c_callee: String,
         args: Vec<TypedCallArg>,

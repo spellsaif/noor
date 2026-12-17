@@ -41,6 +41,7 @@ This document specifies the implemented syntax, type system, ownership model, co
 7. Equality: `==`, `!=`
 8. Logical AND: `&&` (short-circuiting)
 9. Logical OR: `||` (short-circuiting)
+10. Coalesce: `expr ?? fallback` (short-circuiting)
 
 ---
 
@@ -80,7 +81,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 ### 3.3 Composite Types & Built-in Enums
 - **`struct Name { field: Type, ... }`** — Value type; recursive structs by value are rejected. Optional `fun drop(mut self)` destructor.
 - **`enum Name { Variant, Variant(Type, ...), ... }`** — Tagged union; recursive value enums are rejected.
-- **Prelude Enums:** `Option<T>` (`Some(T)`, `None`) and `Result<T, E>` (`Ok(T)`, `Err(E)`).
+- **Prelude Enums & Optional Sugar:** `Option<T>` (`Some(T)`, `None`, shorthand `T?`) and `Result<T, E>` (`Ok(T)`, `Err(E)`). `expr ?? fallback` lazily unwraps `Option<T>` or `Result<T, E>` (dropping any unused `Err` payload deterministically).
 
 ---
 
@@ -94,7 +95,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
   - `TrivialDrop` — no destructor (`drop`) needed; allowed in `Arena`.
   - `Eq` — supports `==` / `!=`.
   - `Clone` — supports `.clone()`.
-- **Pattern Matching (`match`):** Exhaustiveness-checked `case Pattern { ... }` arms supporting enum variants, `Int*`/`UInt*` literals (range-checked), `Bool`, `String`, `_` wildcard, `|` OR-patterns, and `if` guards.
+- **Pattern Matching (`match` & `if let`):** Exhaustiveness-checked `case Pattern { ... }` arms supporting enum variants, `Int*`/`UInt*` literals (range-checked), `Bool`, `String`, `_` wildcard, `|` OR-patterns, and `if` guards. `if let pat = expr { ... } else { ... }` unwraps `Option`/`Result` (a bare binding `if let x = expr` matches `Some(x)` / `Ok(x)`).
 - **Iteration (`for`):** Supports `a..b` integer ranges, counted `List<T>` / `Pool<T>` loops (with mutation/move protection during iteration), and custom `.next(mut self) Option<T>` iterators.
 - **Error Propagation (`?`):** Postfix `?` unwraps `Ok`/`Some` or returns `Err`/`None` early after running deterministic reverse-order `drop()` cleanup for live locals.
 
