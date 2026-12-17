@@ -632,12 +632,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
-                    if args.len() != 1 {
-                        return Err(err(
-                            span,
-                            &format!("`Arena.alloc` expects 1 argument, found {}", args.len()),
-                        ));
-                    }
+                    self.expect_arity("Arena.alloc", args, 1, span)?;
                     if args[0].mode != ArgMode::In {
                         return Err(err(
                             args[0].span,
@@ -688,12 +683,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     if method_type_args.len() > 1 {
                         return Err(err(span, "`Arena.get` takes at most 1 type argument"));
                     }
-                    if args.len() != 1 {
-                        return Err(err(
-                            span,
-                            &format!("`Arena.get` expects 1 argument, found {}", args.len()),
-                        ));
-                    }
+                    self.expect_arity("Arena.get", args, 1, span)?;
                     if args[0].mode != ArgMode::In {
                         return Err(err(args[0].span, "`Arena.get` expects an `in` ArenaRef argument"));
                     }
@@ -736,12 +726,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     if method_type_args.len() > 1 {
                         return Err(err(span, "`Arena.set` takes at most 1 type argument"));
                     }
-                    if args.len() != 2 {
-                        return Err(err(
-                            span,
-                            &format!("`Arena.set` expects 2 arguments, found {}", args.len()),
-                        ));
-                    }
+                    self.expect_arity("Arena.set", args, 2, span)?;
                     if args[0].mode != ArgMode::In {
                         return Err(err(args[0].span, "`Arena.set` expects an `in` ArenaRef argument"));
                     }
