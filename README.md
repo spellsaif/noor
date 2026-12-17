@@ -158,9 +158,14 @@ fun main() {
 - **Contextual literals:** `let port: UInt16 = 8080;` and `let delta: Int8 = -5;` typecheck directly (range-checked at compile time).
 - **Explicit `as` casts:** Implicit cross-width or signed/unsigned mixing is rejected; cast explicitly with `as` (`(b as Int) + 1`, `ratio as Float32`). `as` is numeric-only (`"Saif" as Int` is rejected at compile time).
 
-### 3. Generics, Traits (`impl Type: Trait`), `Option`/`Result` & `?`
+### 3. Generics, Traits (`impl Type: Trait`), `T?`, `??`, `if let` & `?`
 
 Structs, enums, `impl` blocks, and functions monomorphize cleanly (zero `void*` boxing). Traits use `trait Name { ... }` and `impl Type: Trait { ... }`, with `<T: Trait1 + Trait2>` bounds including built-in structural constraints (`Send`, `Copy`, `TrivialDrop`, `Eq`, `Clone`). `match` supports `|` OR-patterns and `if` guards; `?` propagates `Err`/`None` while dropping live locals in reverse order.
+
+- **Optional & Result ergonomics:**
+  - `T?` is type sugar for `Option<T>` (including `Handle<T>?`, which niche-packs into 8 bytes).
+  - `expr ?? fallback` short-circuits on `Option<T>` / `Result<T, E>` (right-associative `a ?? b ?? c`; deterministically drops any `Err(e)` payload before evaluating `fallback`).
+  - `if let` unwraps `Some`/`Ok` via `if let x = expr { ... } else { ... }` (or explicit patterns like `if let Err(e) = res`, including `else if let` chains).
 
 ### 4. Built-in Containers (`Pool<T>`, `Map<K, V>`, `Arena`, `Span`, `String`)
 

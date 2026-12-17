@@ -197,6 +197,13 @@ pub enum Stmt {
         else_block: Option<Block>,
         span: Span,
     },
+    IfLet {
+        pattern: Pattern,
+        expr: Expr,
+        then_block: Block,
+        else_block: Option<Block>,
+        span: Span,
+    },
     While {
         cond: Expr,
         body: Block,
@@ -351,6 +358,10 @@ pub enum ExprKind {
         left: Box<Expr>,
         op: BinaryOp,
         right: Box<Expr>,
+    },
+    NullCoalesce {
+        expr: Box<Expr>,
+        fallback: Box<Expr>,
     },
     Call {
         callee: String,

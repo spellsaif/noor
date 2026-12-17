@@ -971,6 +971,29 @@ impl<'a> ModuleScope<'a> {
                 },
                 span: *span,
             }),
+            Stmt::IfLet {
+                pattern,
+                expr,
+                then_block,
+                else_block,
+                span,
+            } => {
+                let expr = self.rewrite_expr(expr, generics, locals, label)?;
+                let mut then_locals = locals.clone();
+                let pattern = self.rewrite_pattern(pattern, generics, &mut then_locals, label)?;
+                let then_block = self.rewrite_block(then_block, generics, &mut then_locals, label)?;
+                let else_block = match else_block {
+                    Some(b) => Some(self.rewrite_block(b, generics, locals, label)?),
+                    None => None,
+                };
+                Ok(Stmt::IfLet {
+                    pattern,
+                    expr,
+                    then_block,
+                    else_block,
+                    span: *span,
+                })
+            }
             Stmt::While { cond, body, span } => Ok(Stmt::While {
                 cond: self.rewrite_expr(cond, generics, locals, label)?,
                 body: self.rewrite_block(body, generics, locals, label)?,
@@ -1192,6 +1215,10 @@ impl<'a> ModuleScope<'a> {
                 left: Box::new(self.rewrite_expr(left, generics, locals, label)?),
                 op: *op,
                 right: Box::new(self.rewrite_expr(right, generics, locals, label)?),
+            },
+            ExprKind::NullCoalesce { expr, fallback } => ExprKind::NullCoalesce {
+                expr: Box::new(self.rewrite_expr(expr, generics, locals, label)?),
+                fallback: Box::new(self.rewrite_expr(fallback, generics, locals, label)?),
             },
             ExprKind::Try { expr: inner } => ExprKind::Try {
                 expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),

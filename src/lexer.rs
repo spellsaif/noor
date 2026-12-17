@@ -70,6 +70,7 @@ pub enum TokenKind {
     Colon,
     Semicolon,
     Question,
+    QuestionQuestion,
 
     Eof,
 }
@@ -153,7 +154,13 @@ impl Lexer {
                         TokenKind::Dot
                     }
                 }
-                '?' => TokenKind::Question,
+                '?' => {
+                    if self.match_char('?') {
+                        TokenKind::QuestionQuestion
+                    } else {
+                        TokenKind::Question
+                    }
+                }
                 '(' => TokenKind::LParen,
                 ')' => TokenKind::RParen,
                 '{' => TokenKind::LBrace,
