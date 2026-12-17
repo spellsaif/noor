@@ -24,12 +24,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                     match method {
                         "run" => {
-                            if args.len() != 1 {
-                                return Err(err(
-                                    span,
-                                    &format!("`Task.run` expects 1 argument, found {}", args.len()),
-                                ));
-                            }
+                            self.expect_arity("Task.run", args, 1, span)?;
                             if args[0].mode == ArgMode::Mut {
                                 return Err(err(args[0].span, "`Task.run` consumes the task; do not pass `mut`"));
                             }
@@ -63,12 +58,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             });
                         }
                         "sleep_ms" => {
-                            if args.len() != 1 {
-                                return Err(err(
-                                    span,
-                                    &format!("`Task.sleep_ms` expects 1 argument, found {}", args.len()),
-                                ));
-                            }
+                            self.expect_arity("Task.sleep_ms", args, 1, span)?;
                             if args[0].mode != ArgMode::In {
                                 return Err(err(args[0].span, "`Task.sleep_ms` takes an `in` Int argument"));
                             }
@@ -89,12 +79,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             });
                         }
                         "join" => {
-                            if args.len() != 2 {
-                                return Err(err(
-                                    span,
-                                    &format!("`Task.join` expects 2 arguments, found {}", args.len()),
-                                ));
-                            }
+                            self.expect_arity("Task.join", args, 2, span)?;
                             for a in args {
                                 if a.mode == ArgMode::Mut {
                                     return Err(err(a.span, "`Task.join` consumes futures; do not pass `mut`"));
@@ -929,5 +914,20 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         })
     }
 
-
+    pub(super) fn expect_arity(
+        &self,
+        label: &str,
+        args: &[ast::CallArg],
+        expected: usize,
+        span: Span,
+    ) -> Result<(), String> {
+        if args.len() != expected {
+            let noun = if expected == 1 { "argument" } else { "arguments" };
+            return Err(err(
+                span,
+                &format!("`{label}` expects {expected} {noun}, found {}", args.len()),
+            ));
+        }
+        Ok(())
+    }
 }
