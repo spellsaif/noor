@@ -1006,6 +1006,108 @@ impl<'a> LowerCtx<'a> {
                     future_id: *future_id,
                 }
             }
+            TypedExprKind::AtomicIntNew { val } => {
+                *is_owned_rvalue = true;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntNew {
+                    val: Box::new(ir_val),
+                }
+            }
+            TypedExprKind::AtomicIntLoad { atom } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntLoad {
+                    atom: Box::new(ir_atom),
+                }
+            }
+            TypedExprKind::AtomicIntStore { atom, val } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntStore {
+                    atom: Box::new(ir_atom),
+                    val: Box::new(ir_val),
+                }
+            }
+            TypedExprKind::AtomicIntSwap { atom, val } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntSwap {
+                    atom: Box::new(ir_atom),
+                    val: Box::new(ir_val),
+                }
+            }
+            TypedExprKind::AtomicIntFetchAdd { atom, delta } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_delta = self.lower_expr(delta, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntFetchAdd {
+                    atom: Box::new(ir_atom),
+                    delta: Box::new(ir_delta),
+                }
+            }
+            TypedExprKind::AtomicIntFetchSub { atom, delta } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_delta = self.lower_expr(delta, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntFetchSub {
+                    atom: Box::new(ir_atom),
+                    delta: Box::new(ir_delta),
+                }
+            }
+            TypedExprKind::AtomicIntCmpExch {
+                atom,
+                expected,
+                desired,
+            } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_exp = self.lower_expr(expected, false, pre, post_writes, temp_drops)?;
+                let ir_des = self.lower_expr(desired, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicIntCmpExch {
+                    atom: Box::new(ir_atom),
+                    expected: Box::new(ir_exp),
+                    desired: Box::new(ir_des),
+                }
+            }
+            TypedExprKind::AtomicBoolNew { val } => {
+                *is_owned_rvalue = true;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicBoolNew {
+                    val: Box::new(ir_val),
+                }
+            }
+            TypedExprKind::AtomicBoolLoad { atom } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicBoolLoad {
+                    atom: Box::new(ir_atom),
+                }
+            }
+            TypedExprKind::AtomicBoolStore { atom, val } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicBoolStore {
+                    atom: Box::new(ir_atom),
+                    val: Box::new(ir_val),
+                }
+            }
+            TypedExprKind::AtomicBoolSwap { atom, val } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicBoolSwap {
+                    atom: Box::new(ir_atom),
+                    val: Box::new(ir_val),
+                }
+            }
+            TypedExprKind::AtomicBoolCmpExch {
+                atom,
+                expected,
+                desired,
+            } => {
+                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
+                let ir_exp = self.lower_expr(expected, false, pre, post_writes, temp_drops)?;
+                let ir_des = self.lower_expr(desired, false, pre, post_writes, temp_drops)?;
+                IrExprKind::AtomicBoolCmpExch {
+                    atom: Box::new(ir_atom),
+                    expected: Box::new(ir_exp),
+                    desired: Box::new(ir_des),
+                }
+            }
 
             TypedExprKind::TryResult {
                 expr: inner,

@@ -657,3 +657,147 @@ fn asan_map_slot_handles_recursive_value_types() {
     assert_eq!(run_asan_ok(src), "root\nleaf\n");
 }
 
+#[test]
+fn asan_list_with_split_mut_and_bounds() {
+    let src = r#"
+        fun main() {
+            mut words = [
+                "zero",
+                "one_long_heap_allocated_string_payload",
+                "two_long_heap_allocated_string_payload",
+                "three"
+            ];
+            words.with_split_mut(2, fun(mut left, mut right) {
+                left.push("inserted_left_long_heap_string_payload");
+                right[0] = "mutated_right";
+            });
+            println(words.len());
+            println(words[2]);
+            println(words[3]);
+
+            // Boundary splits: mid == 0 and mid == len
+            words.with_split_mut(0, fun(mut left, mut right) {
+                println(left.len());
+                println(right.len());
+            });
+            let n = words.len();
+            words.with_split_mut(n, fun(mut left, mut right) {
+                println(left.len());
+                println(right.len());
+            });
+        }
+    "#;
+    assert_eq!(
+        run_asan_ok(src),
+        "5\ninserted_left_long_heap_string_payload\nmutated_right\n0\n5\n5\n0\n"
+    );
+
+    let oob = r#"
+        fun main() {
+            mut xs = [1, 2, 3];
+            xs.with_split_mut(4, fun(mut l, mut r) {
+                println(l.len() + r.len());
+            });
+        }
+    "#;
+    let out = compile_and_run_asan(oob);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("noor panic: with_split_mut")
+    );
+
+    let neg = r#"
+        fun main() {
+            mut xs = [1, 2, 3];
+            xs.with_split_mut(-1, fun(mut l, mut r) {
+                println(l.len() + r.len());
+            });
+        }
+    "#;
+    let out_neg = compile_and_run_asan(neg);
+    assert!(!out_neg.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_neg.stdout).contains("noor panic: with_split_mut")
+    );
+}
+
+#[test]
+fn asan_list_with_split_mut_edge_cases_shrink_grow_nested_and_async() {
+    let src = r#"
+        task fun async_split() Int {
+            mut nums = [1, 2, 3, 4];
+            wait Task.yield_now();
+            nums.with_split_mut(2, fun(mut left, mut right) {
+                left.push(99);
+                let _ = right.pop();
+            });
+            wait Task.yield_now();
+            return nums.len();
+        }
+
+        fun main() {
+            // 1. Empty list split at 0, growing both halves.
+            mut empty: List<Int> = [];
+            empty.with_split_mut(0, fun(mut l, mut r) {
+                l.push(10);
+                r.push(20);
+            });
+            println(empty.len());
+            println(empty[0]);
+            println(empty[1]);
+
+            // 2. Non-trivial String elements: pop from left (drops heap string), grow right past cap.
+            mut strs = [
+                "keep_0_long_heap_string_payload_alpha",
+                "drop_1_long_heap_string_payload_bravo",
+                "keep_2_long_heap_string_payload_charlie"
+            ];
+            strs.with_split_mut(2, fun(mut left, mut right) {
+                let _ = left.pop();
+                for i in 0..10 {
+                    right.push("extra_" + i.to_string() + "_long_heap_payload_suffix");
+                }
+            });
+            println(strs.len());
+            println(strs[0]);
+            println(strs[1]);
+            println(strs[11]);
+
+            // 3. Nested with_split_mut.
+            mut nested = [1, 2, 3, 4, 5];
+            nested.with_split_mut(2, fun(mut l, mut r) {
+                r.with_split_mut(1, fun(mut rl, mut rr) {
+                    rl[0] = 300;
+                    rr.push(600);
+                    let _ = l.len();
+                });
+            });
+            println(nested.len());
+            println(nested[2]);
+            println(nested[5]);
+
+            // 4. Inside task fun across wait points.
+            println(Task.run(async_split()));
+        }
+    "#;
+    assert_eq!(
+        run_asan_ok(src),
+        "2\n10\n20\n12\nkeep_0_long_heap_string_payload_alpha\nkeep_2_long_heap_string_payload_charlie\nextra_9_long_heap_payload_suffix\n6\n300\n600\n4\n"
+    );
+
+    assert_compile_fails(
+        "with_split_mut_rejects_capturing_outer_list",
+        r#"
+            fun main() {
+                mut xs = [1, 2, 3];
+                xs.with_split_mut(1, fun(mut l, mut r) {
+                    println(xs.len() + l.len() + r.len());
+                });
+            }
+        "#,
+        "aliasing violation",
+    );
+}
+
+
+

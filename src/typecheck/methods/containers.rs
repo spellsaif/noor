@@ -279,6 +279,81 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::Void,
                     });
                 }
+                "with_split_mut" => {
+                    let place = extract_place(receiver).ok_or_else(|| {
+                        err(receiver.span, "`List.with_split_mut` requires a mutable List place expression")
+                    })?;
+                    let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, receiver.span)?;
+                    if !root_mutable {
+                        return Err(err(
+                            receiver.span,
+                            &format!(
+                                "cannot call `mut self` method '{target_name}.with_split_mut' on immutable binding '{}'",
+                                place.root
+                            ),
+                        ));
+                    }
+                    self.record_place_access(
+                        &place,
+                        true,
+                        receiver.span,
+                        format_place_or_expr(receiver),
+                    )?;
+                    let self_place = PlaceArg {
+                        group: 0,
+                        is_mut: true,
+                        place: Some(place),
+                        span: receiver.span,
+                        label: format_place_or_expr(receiver),
+                    };
+                    let cb_sig = CallbackSig {
+                        params: vec![
+                            CallbackParamSig {
+                                mode: ParamMode::Mut,
+                                ty: target_ty,
+                            },
+                            CallbackParamSig {
+                                mode: ParamMode::Mut,
+                                ty: target_ty,
+                            },
+                        ],
+                        return_type: Type::Void,
+                    };
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.with_split_mut"),
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "mid".to_string(),
+                                ty: Type::Int,
+                            },
+                            FuncParamSig::Callback {
+                                name: "cb".to_string(),
+                                sig: cb_sig,
+                            },
+                        ],
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    let callback = match typed_args.pop().unwrap() {
+                        TypedCallArg::Callback { expr } => expr,
+                        TypedCallArg::Value { .. } => unreachable!(),
+                    };
+                    let mid = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListWithSplitMut {
+                            list: Box::new(typed_receiver),
+                            mid: Box::new(mid),
+                            list_ty: target_ty,
+                            callback: Box::new(callback),
+                        },
+                        ty: Type::Void,
+                    });
+                }
                 _ => {
                     return Err(err(
                         span,

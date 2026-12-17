@@ -66,6 +66,8 @@ pub enum Type {
     Arena,
     Ptr,
     File,
+    AtomicInt,
+    AtomicBool,
     Void,
     Struct(StructId),
     Enum(EnumId),
@@ -641,6 +643,12 @@ pub enum TypedExprKind {
         elem_ty: Type,
         callback: Box<TypedExpr>,
     },
+    ListWithSplitMut {
+        list: Box<TypedExpr>,
+        mid: Box<TypedExpr>,
+        list_ty: Type,
+        callback: Box<TypedExpr>,
+    },
     SpanNew {
         start: Box<TypedExpr>,
         len: Box<TypedExpr>,
@@ -1006,5 +1014,51 @@ pub enum TypedExprKind {
     SpawnTask {
         future: Box<TypedExpr>,
         future_id: FutureId,
+    },
+    AtomicIntNew {
+        val: Box<TypedExpr>,
+    },
+    AtomicIntLoad {
+        atom: Box<TypedExpr>,
+    },
+    AtomicIntStore {
+        atom: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    AtomicIntSwap {
+        atom: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    AtomicIntFetchAdd {
+        atom: Box<TypedExpr>,
+        delta: Box<TypedExpr>,
+    },
+    AtomicIntFetchSub {
+        atom: Box<TypedExpr>,
+        delta: Box<TypedExpr>,
+    },
+    AtomicIntCmpExch {
+        atom: Box<TypedExpr>,
+        expected: Box<TypedExpr>,
+        desired: Box<TypedExpr>,
+    },
+    AtomicBoolNew {
+        val: Box<TypedExpr>,
+    },
+    AtomicBoolLoad {
+        atom: Box<TypedExpr>,
+    },
+    AtomicBoolStore {
+        atom: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    AtomicBoolSwap {
+        atom: Box<TypedExpr>,
+        val: Box<TypedExpr>,
+    },
+    AtomicBoolCmpExch {
+        atom: Box<TypedExpr>,
+        expected: Box<TypedExpr>,
+        desired: Box<TypedExpr>,
     },
 }

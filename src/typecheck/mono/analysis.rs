@@ -547,6 +547,8 @@ impl<'a> MonoCtx<'a> {
             | ("Span", Type::Span)
             | ("Ptr", Type::Ptr)
             | ("File", Type::File)
+            | ("AtomicInt", Type::AtomicInt)
+            | ("AtomicBool", Type::AtomicBool)
             | ("Arena", Type::Arena) => Ok(()),
             ("List", Type::List(lid)) => {
                 if pat_args.len() == 1 {

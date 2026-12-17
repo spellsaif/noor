@@ -56,7 +56,11 @@ pub fn find_in_expr<T>(
         | IrExprKind::Await { future: base, .. }
         | IrExprKind::BlockOn { future: base, .. }
         | IrExprKind::SpawnTask { future: base, .. }
-        | IrExprKind::SleepMs { ms: base, .. } => find_in_expr(base, expr_f),
+        | IrExprKind::SleepMs { ms: base, .. }
+        | IrExprKind::AtomicIntNew { val: base }
+        | IrExprKind::AtomicIntLoad { atom: base }
+        | IrExprKind::AtomicBoolNew { val: base }
+        | IrExprKind::AtomicBoolLoad { atom: base } => find_in_expr(base, expr_f),
 
         IrExprKind::Binary { left, right, .. }
         | IrExprKind::StringConcat { left, right }
@@ -85,7 +89,13 @@ pub fn find_in_expr<T>(
         | IrExprKind::ChannelSend { channel: left, val: right }
         | IrExprKind::SenderSend { sender: left, val: right }
         | IrExprKind::JoinFutures { f1: left, f2: right, .. }
-        | IrExprKind::SelectFutures { f1: left, f2: right, .. } => {
+        | IrExprKind::SelectFutures { f1: left, f2: right, .. }
+        | IrExprKind::AtomicIntStore { atom: left, val: right }
+        | IrExprKind::AtomicIntSwap { atom: left, val: right }
+        | IrExprKind::AtomicIntFetchAdd { atom: left, delta: right }
+        | IrExprKind::AtomicIntFetchSub { atom: left, delta: right }
+        | IrExprKind::AtomicBoolStore { atom: left, val: right }
+        | IrExprKind::AtomicBoolSwap { atom: left, val: right } => {
             find_in_expr(left, expr_f).or_else(|| find_in_expr(right, expr_f))
         }
 
@@ -95,7 +105,8 @@ pub fn find_in_expr<T>(
         | IrExprKind::MapWithMut { map: a, key: b, .. }
         | IrExprKind::PoolWith { pool: a, handle: b, .. }
         | IrExprKind::PoolWithMut { pool: a, handle: b, .. }
-        | IrExprKind::ArenaWithMut { arena: a, r: b, .. } => {
+        | IrExprKind::ArenaWithMut { arena: a, r: b, .. }
+        | IrExprKind::ListWithSplitMut { list: a, mid: b, .. } => {
             find_in_expr(a, expr_f).or_else(|| find_in_expr(b, expr_f))
         }
 
@@ -137,6 +148,19 @@ pub fn find_in_expr<T>(
         IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => find_in_expr(pool, expr_f)
             .or_else(|| find_in_expr(h1, expr_f))
             .or_else(|| find_in_expr(h2, expr_f)),
+
+        IrExprKind::AtomicIntCmpExch {
+            atom,
+            expected,
+            desired,
+        }
+        | IrExprKind::AtomicBoolCmpExch {
+            atom,
+            expected,
+            desired,
+        } => find_in_expr(atom, expr_f)
+            .or_else(|| find_in_expr(expected, expr_f))
+            .or_else(|| find_in_expr(desired, expr_f)),
 
         _ => None,
     }

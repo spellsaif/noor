@@ -451,6 +451,208 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
+        // Built-in `AtomicInt` methods (`in self` for lock-free sharing across `scope`/`Shared`).
+        if target_ty == Type::AtomicInt && method_type_args.is_empty() {
+            match method {
+                "load" => {
+                    self.expect_arity("AtomicInt.load", args, 0, span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::AtomicIntLoad {
+                            atom: Box::new(typed_receiver),
+                        },
+                        ty: Type::Int,
+                    });
+                }
+                "store" | "swap" | "fetch_add" | "fetch_sub" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("AtomicInt.{method}"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: if matches!(method, "fetch_add" | "fetch_sub") {
+                                "delta".to_string()
+                            } else {
+                                "val".to_string()
+                            },
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let (kind, out_ty) = match method {
+                        "store" => (
+                            TypedExprKind::AtomicIntStore {
+                                atom: Box::new(typed_receiver),
+                                val: Box::new(val),
+                            },
+                            Type::Void,
+                        ),
+                        "swap" => (
+                            TypedExprKind::AtomicIntSwap {
+                                atom: Box::new(typed_receiver),
+                                val: Box::new(val),
+                            },
+                            Type::Int,
+                        ),
+                        "fetch_add" => (
+                            TypedExprKind::AtomicIntFetchAdd {
+                                atom: Box::new(typed_receiver),
+                                delta: Box::new(val),
+                            },
+                            Type::Int,
+                        ),
+                        "fetch_sub" => (
+                            TypedExprKind::AtomicIntFetchSub {
+                                atom: Box::new(typed_receiver),
+                                delta: Box::new(val),
+                            },
+                            Type::Int,
+                        ),
+                        _ => unreachable!(),
+                    };
+                    return Ok(TypedExpr { kind, ty: out_ty });
+                }
+                "compare_exchange" => {
+                    let mut typed_args = self.check_call_args(
+                        "AtomicInt.compare_exchange",
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "expected".to_string(),
+                                ty: Type::Int,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "desired".to_string(),
+                                ty: Type::Int,
+                            },
+                        ],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let desired = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let expected = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::AtomicIntCmpExch {
+                            atom: Box::new(typed_receiver),
+                            expected: Box::new(expected),
+                            desired: Box::new(desired),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "clone" => {
+                    return Err(err(span, "cannot clone `AtomicInt`; wrap it in `Shared<AtomicInt>` instead"));
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'AtomicInt' has no method '{method}'")));
+                }
+            }
+        }
+
+        // Built-in `AtomicBool` methods.
+        if target_ty == Type::AtomicBool && method_type_args.is_empty() {
+            match method {
+                "load" => {
+                    self.expect_arity("AtomicBool.load", args, 0, span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::AtomicBoolLoad {
+                            atom: Box::new(typed_receiver),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "store" | "swap" => {
+                    let mut typed_args = self.check_call_args(
+                        &format!("AtomicBool.{method}"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "val".to_string(),
+                            ty: Type::Bool,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let val = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let (kind, out_ty) = if method == "store" {
+                        (
+                            TypedExprKind::AtomicBoolStore {
+                                atom: Box::new(typed_receiver),
+                                val: Box::new(val),
+                            },
+                            Type::Void,
+                        )
+                    } else {
+                        (
+                            TypedExprKind::AtomicBoolSwap {
+                                atom: Box::new(typed_receiver),
+                                val: Box::new(val),
+                            },
+                            Type::Bool,
+                        )
+                    };
+                    return Ok(TypedExpr { kind, ty: out_ty });
+                }
+                "compare_exchange" => {
+                    let mut typed_args = self.check_call_args(
+                        "AtomicBool.compare_exchange",
+                        &[
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "expected".to_string(),
+                                ty: Type::Bool,
+                            },
+                            FuncParamSig::Value {
+                                mode: ParamMode::In,
+                                name: "desired".to_string(),
+                                ty: Type::Bool,
+                            },
+                        ],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let desired = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let expected = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::AtomicBoolCmpExch {
+                            atom: Box::new(typed_receiver),
+                            expected: Box::new(expected),
+                            desired: Box::new(desired),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "clone" => {
+                    return Err(err(span, "cannot clone `AtomicBool`; wrap it in `Shared<AtomicBool>` instead"));
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'AtomicBool' has no method '{method}'")));
+                }
+            }
+        }
+
         // Built-in `Span` methods.
         if target_ty == Type::Span && method_type_args.is_empty() {
             match method {
