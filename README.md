@@ -1,8 +1,20 @@
-# Noor
+<p align="center">
+  <img src="./logo.png" alt="Noor logo" width="160" />
+</p>
 
-**Noor** is a statically typed systems programming language with **Scoped Ownership** that compiles to minimal-header C (via bundled TinyCC `libtcc` for instant dev iteration on Linux, or `clang`/`gcc -O3` across **Linux, macOS, and Windows**).
+<h1 align="center">Noor</h1>
 
-[Language Specification](./docs/spec.md) · [Ownership Model](./docs/ownership.md) · [Standard Library](./docs/stdlib.md) · [Benchmarks](./benches/RESULTS.md) · [Examples](./examples)
+<p align="center">
+  <strong>Noor</strong> is a statically typed systems programming language with <strong>Scoped Ownership</strong> that compiles to minimal-header C (via bundled TinyCC <code>libtcc</code> for instant dev iteration on Linux, or <code>clang</code>/<code>gcc -O3</code> across <strong>Linux, macOS, and Windows</strong>).
+</p>
+
+<p align="center">
+  <a href="./docs/spec.md">Language Specification</a> ·
+  <a href="./docs/ownership.md">Ownership Model</a> ·
+  <a href="./docs/stdlib.md">Standard Library</a> ·
+  <a href="./benches/RESULTS.md">Benchmarks</a> ·
+  <a href="./examples">Examples</a>
+</p>
 
 ---
 
