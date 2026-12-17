@@ -39,6 +39,13 @@ pub fn emit_program(program: &IrProgram) -> String {
 pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> String {
     let mut out = String::new();
 
+    writeln!(out, "#ifdef _WIN32").unwrap();
+    writeln!(out, "#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600").unwrap();
+    writeln!(out, "#undef _WIN32_WINNT").unwrap();
+    writeln!(out, "#define _WIN32_WINNT 0x0600").unwrap();
+    writeln!(out, "#endif").unwrap();
+    writeln!(out, "#endif").unwrap();
+
     if uses_pthread(program) {
         writeln!(out, "#ifdef _WIN32").unwrap();
         writeln!(out, "#ifndef WIN32_LEAN_AND_MEAN").unwrap();
