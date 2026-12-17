@@ -1,0 +1,186 @@
+@import url("https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap");
+
+:root {
+  --mono-font: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+body {
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+code, pre {
+  font-family: var(--mono-font) !important;
+}
+
+/* Light theme (default): crisp white + pure black Noor accents */
+.light,
+.rust {
+  --bg: #ffffff;
+  --fg: #111111;
+  --sidebar-bg: #f8f8f9;
+  --sidebar-fg: #3f3f46;
+  --sidebar-active: #000000;
+  --sidebar-spacer: rgba(0, 0, 0, 0.08);
+  --icons: #52525b;
+  --icons-hover: #000000;
+  --links: #000000;
+  --inline-code-color: #18181b;
+  --quote-bg: #f8f8f9;
+  --quote-border: #000000;
+  --table-border-color: #e4e4e7;
+  --table-header-bg: #f4f4f5;
+  --table-alternate-bg: #fafafa;
+  --searchbar-border-color: #d4d4d8;
+  --searchbar-bg: #ffffff;
+  --searchbar-fg: #111111;
+}
+
+/* Dark theme (coal / navy / ayu): pure #000000 + #ffffff Noor accents */
+.coal,
+.navy,
+.ayu {
+  --bg: #000000;
+  --fg: #f4f4f5;
+  --sidebar-bg: #0a0a0c;
+  --sidebar-fg: #a1a1aa;
+  --sidebar-non-existant: #52525b;
+  --sidebar-active: #ffffff;
+  --sidebar-spacer: rgba(255, 255, 255, 0.1);
+  --scrollbar: #27272a;
+  --icons: #a1a1aa;
+  --icons-hover: #ffffff;
+  --links: #ffffff;
+  --inline-code-color: #f4f4f5;
+  --theme-popup-bg: #0a0a0c;
+  --theme-popup-border: rgba(255, 255, 255, 0.15);
+  --theme-hover: #18181b;
+  --quote-bg: #0a0a0c;
+  --quote-border: #ffffff;
+  --table-border-color: rgba(255, 255, 255, 0.12);
+  --table-header-bg: #0f0f12;
+  --table-alternate-bg: #060608;
+  --searchbar-border-color: rgba(255, 255, 255, 0.18);
+  --searchbar-bg: #0a0a0c;
+  --searchbar-fg: #ffffff;
+  --searchbar-shadow-color: rgba(255, 255, 255, 0.06);
+  --searchresults-header-fg: #ffffff;
+  --searchresults-border-color: rgba(255, 255, 255, 0.16);
+  --searchresults-li-bg: #111114;
+  --search-mark-bg: rgba(255, 255, 255, 0.2);
+}
+
+/* Modern typography, spacing & rounded surfaces */
+.content main {
+  max-width: 820px;
+}
+
+.content h1 {
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  border-bottom: 1px solid var(--table-border-color);
+  padding-bottom: 0.45rem;
+}
+
+.content h2 {
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin-top: 2.2rem;
+}
+
+.content a {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.sidebar .chapter li a.active {
+  font-weight: 600;
+}
+
+.content pre {
+  border-radius: 10px;
+  border: 1px solid var(--table-border-color);
+  overflow: hidden;
+}
+
+.light .content pre > code,
+.rust .content pre > code {
+  background: #f6f8fa;
+  color: #1f2328;
+}
+
+.coal .content pre > code,
+.navy .content pre > code,
+.ayu .content pre > code {
+  background: #0b0b0e;
+  color: #e6edf3;
+}
+
+.content table {
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.content blockquote {
+  border-radius: 0 8px 8px 0;
+}
+
+/* Logo visibility per theme */
+.coal .noor-logo-light,
+.navy .noor-logo-light,
+.ayu .noor-logo-light {
+  display: none;
+}
+
+.light .noor-logo-dark,
+.rust .noor-logo-dark {
+  display: none;
+}
+
+/* Proper syntax highlighting for Noor code blocks (Light + Dark) */
+.light .hljs-keyword,
+.rust .hljs-keyword { color: #cf222e; font-weight: 600; }
+.light .hljs-type,
+.light .hljs-title.class_,
+.rust .hljs-type,
+.rust .hljs-title.class_ { color: #0550ae; font-weight: 600; }
+.light .hljs-title.function_,
+.rust .hljs-title.function_ { color: #8250df; font-weight: 600; }
+.light .hljs-built_in,
+.rust .hljs-built_in { color: #953800; }
+.light .hljs-string,
+.rust .hljs-string { color: #0a3069; }
+.light .hljs-number,
+.light .hljs-literal,
+.rust .hljs-number,
+.rust .hljs-literal { color: #0550ae; }
+.light .hljs-comment,
+.rust .hljs-comment { color: #6e7781; font-style: italic; }
+
+.coal .hljs-keyword,
+.navy .hljs-keyword,
+.ayu .hljs-keyword { color: #ff7b72; font-weight: 600; }
+.coal .hljs-type,
+.coal .hljs-title.class_,
+.navy .hljs-type,
+.navy .hljs-title.class_,
+.ayu .hljs-type,
+.ayu .hljs-title.class_ { color: #79c0ff; font-weight: 600; }
+.coal .hljs-title.function_,
+.navy .hljs-title.function_,
+.ayu .hljs-title.function_ { color: #d2a8ff; font-weight: 600; }
+.coal .hljs-built_in,
+.navy .hljs-built_in,
+.ayu .hljs-built_in { color: #ffa657; }
+.coal .hljs-string,
+.navy .hljs-string,
+.ayu .hljs-string { color: #a5d6ff; }
+.coal .hljs-number,
+.coal .hljs-literal,
+.navy .hljs-number,
+.navy .hljs-literal,
+.ayu .hljs-number,
+.ayu .hljs-literal { color: #79c0ff; }
+.coal .hljs-comment,
+.navy .hljs-comment,
+.ayu .hljs-comment { color: #8b949e; font-style: italic; }
