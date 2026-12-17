@@ -74,7 +74,8 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "#endif").unwrap();
     }
     let has_file = uses_file(program);
-    if has_file {
+    let has_io = program.externs.iter().any(|e| e.name.starts_with("noor_io_"));
+    if has_file || has_io {
         writeln!(out, "#include <stdio.h>").unwrap();
     }
     writeln!(out, "extern int printf(const char *fmt, ...);").unwrap();
@@ -104,7 +105,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
         writeln!(out, "extern void *memset(void *dst, int c, noor_usize n);").unwrap();
         writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
-        if !has_file {
+        if !has_file && !has_io {
             writeln!(out, "extern int fflush(void *stream);").unwrap();
         }
         writeln!(out, "extern void abort(void);").unwrap();
@@ -152,6 +153,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
     if program.externs.iter().any(|e| e.name.starts_with("noor_fs_")) {
         emit_fs_runtime(&mut out);
+    }
+    if has_io {
+        emit_io_runtime(&mut out);
     }
     writeln!(out).unwrap();
 

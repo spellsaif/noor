@@ -24,6 +24,7 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("path", include_str!("../std/path.noor")),
     ("time", include_str!("../std/time.noor")),
     ("fs", include_str!("../std/fs.noor")),
+    ("io", include_str!("../std/io.noor")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
