@@ -212,9 +212,9 @@ task fun run_async(move tx: Sender<String>) Int {
 
 ---
 
-## Standard Library (`std/net`, `std/http`, `std/json`, `std/path`, `std/time`, `std/fs`)
+## Standard Library (`std/net`, `std/http`, `std/json`, `std/path`, `std/time`, `std/fs`, `std/io`)
 
-Noor bundles [`std/net`](./std/net.noor) (blocking `TcpListener`/`TcpStream` and non-blocking `AsyncTcpListener`/`AsyncTcpStream` with `async_accept`, `async_read`, `async_write`), [`std/http`](./std/http.noor) (HTTP/1.1 server with `Request.has_header`, `Response.html/json/text/no_content/redirect`, `http.listen`), [`std/json`](./std/json.noor) (`json.parse`, `json.stringify`), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor) (`now_ms`, `monotonic_ms`, `sleep_ms`, `Instant`), and [`std/fs`](./std/fs.noor) (`exists`, `is_file`, `is_dir`, `create_dir`, `remove_file`, `remove_dir`) into the compiler binary. See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
+Noor bundles [`std/net`](./std/net.noor) (blocking `TcpListener`/`TcpStream` and non-blocking `AsyncTcpListener`/`AsyncTcpStream` with `async_accept`, `async_read`, `async_write`), [`std/http`](./std/http.noor) (HTTP/1.1 server with `Request.has_header`, `Response.html/json/text/no_content/redirect`, `http.listen`), [`std/json`](./std/json.noor) (`json.parse`, `json.stringify`), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor) (`now_ms`, `monotonic_ms`, `sleep_ms`, `Instant`), [`std/fs`](./std/fs.noor) (`exists`, `is_file`, `is_dir`, `create_dir`, `remove_file`, `remove_dir`), and [`std/io`](./std/io.noor) (`print`, `eprint`, `eprintln`, `flush`, `flush_err`, `read_line`) into the compiler binary. See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
 
 ---
 

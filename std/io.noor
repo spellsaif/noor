@@ -1,0 +1,51 @@
+extern fun noor_io_print_cstr(s: CStr) Void;
+extern fun noor_io_eprint_cstr(s: CStr) Void;
+extern fun noor_io_flush_stdout() Void;
+extern fun noor_io_flush_stderr() Void;
+extern fun noor_io_read_line_ptr() Ptr;
+extern fun noor_io_free_ptr(p: Ptr) Void;
+
+fun print(in s: String) {
+    s.with_cstr(fun(p) {
+        unsafe {
+            noor_io_print_cstr(p);
+        }
+    });
+}
+
+fun eprint(in s: String) {
+    s.with_cstr(fun(p) {
+        unsafe {
+            noor_io_eprint_cstr(p);
+        }
+    });
+}
+
+fun eprintln(in s: String) {
+    eprint(s);
+    eprint("\n");
+}
+
+fun flush() {
+    unsafe {
+        noor_io_flush_stdout();
+    }
+}
+
+fun flush_err() {
+    unsafe {
+        noor_io_flush_stderr();
+    }
+}
+
+fun read_line() String? {
+    mut out: String? = None;
+    unsafe {
+        let p = noor_io_read_line_ptr();
+        if !p.is_null() {
+            out = Some(p.to_string());
+            noor_io_free_ptr(p);
+        }
+    }
+    return out;
+}

@@ -1027,3 +1027,85 @@ fn asan_std_path_time_and_fs() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn asan_std_io() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let dir = std::env::temp_dir().join(format!("noor_std_io_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("io_test.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/io";
+
+            fun main() {
+                io.print("prompt:");
+                io.flush();
+                if let l1 = io.read_line() {
+                    io.print(l1 + "\n");
+                }
+                if let l2 = io.read_line() {
+                    println(l2.len());
+                }
+                println(io.read_line() ?? "eof");
+                io.eprint("err1:");
+                io.eprintln("err2");
+                io.flush_err();
+            }
+        "#,
+    )
+    .expect("write io_test.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/io test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join("out.bin");
+    fs::write(&c_path, c_code).expect("write out.c");
+
+    let cc = Command::new("clang")
+        .args([
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            c_path.to_str().unwrap(),
+            "-o",
+            bin_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("invoke clang");
+    assert!(
+        cc.status.success(),
+        "clang failed: {}",
+        String::from_utf8_lossy(&cc.stderr)
+    );
+
+    let mut child = Command::new(&bin_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn io binary");
+    {
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin
+            .write_all(b"hello-world\r\nstd-io-heap-line-over-twenty-three-bytes!\n")
+            .expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait io binary");
+    assert!(
+        out.status.success(),
+        "io binary failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "prompt:hello-world\n41\neof\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "err1:err2\n");
+    let _ = fs::remove_dir_all(&dir);
+}

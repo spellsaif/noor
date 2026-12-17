@@ -116,3 +116,30 @@ Cross-platform filesystem queries and directory/file management.
 - `fs.create_dir(in path: String) Result<Bool, String>`
 - `fs.remove_file(in path: String) Result<Bool, String>`
 - `fs.remove_dir(in path: String) Result<Bool, String>`
+
+---
+
+## `import "std/io";`
+
+Standard input/output helpers for `stdout`, `stderr`, and line-oriented `stdin` reading.
+
+- `io.print(in s: String)` — Writes `s` to `stdout` without a trailing newline.
+- `io.eprint(in s: String)` — Writes `s` to `stderr` without a trailing newline.
+- `io.eprintln(in s: String)` — Writes `s` followed by `\n` to `stderr`.
+- `io.flush()` — Flushes `stdout`.
+- `io.flush_err()` — Flushes `stderr`.
+- `io.read_line() String?` — Reads a line from `stdin` (stripping trailing `\n` / `\r\n`), returning `None` on EOF.
+
+```noor
+import "std/io";
+
+fun main() {
+    io.print("Name: ");
+    io.flush();
+    if let name = io.read_line() {
+        println("Hello, " + name);
+    } else {
+        io.eprintln("no input (EOF)");
+    }
+}
+```
