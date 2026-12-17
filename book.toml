@@ -1,0 +1,17 @@
+[book]
+title = "Noor"
+description = "Fast, memory-safe, zero-GC systems programming language"
+language = "en"
+src = "docs"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/spellsaif/noor"
+edit-url-template = "https://github.com/spellsaif/noor/edit/main/{path}"
+additional-css = ["docs/theme/custom.css"]
+additional-js = ["docs/theme/noor-highlight.js"]
+no-section-label = true
