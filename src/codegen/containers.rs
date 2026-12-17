@@ -1074,104 +1074,16 @@ pub(super) fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program
 }
 
 pub(super) fn find_map_remove_enum(map_id: MapId, program: &IrProgram) -> Option<EnumId> {
-    fn in_expr(expr: &IrExpr, map_id: MapId) -> Option<EnumId> {
-        match &expr.kind {
+    crate::ir::visit::find_in_program(
+        program,
+        &mut |_| None,
+        &mut |expr| match &expr.kind {
             IrExprKind::MapRemove {
                 map, option_enum, ..
-            } => {
-                if map.ty == Type::Map(map_id) {
-                    return Some(*option_enum);
-                }
-                in_expr(map, map_id)
-            }
-            IrExprKind::FieldAccess { base, .. }
-            | IrExprKind::Unary { expr: base, .. }
-            | IrExprKind::Cast { expr: base, .. }
-            | IrExprKind::Clone { expr: base }
-            | IrExprKind::Println { arg: base }
-            | IrExprKind::Assert { cond: base, .. }
-            | IrExprKind::StringLen { expr: base }
-            | IrExprKind::ListLen { expr: base }
-            | IrExprKind::MapLen { expr: base } => in_expr(base, map_id),
-            IrExprKind::ListLit { items, .. } => items.iter().find_map(|i| in_expr(i, map_id)),
-            IrExprKind::Index { base, index } => {
-                in_expr(base, map_id).or_else(|| in_expr(index, map_id))
-            }
-            IrExprKind::StructLit { fields, .. } => {
-                fields.iter().find_map(|f| in_expr(&f.value, map_id))
-            }
-            IrExprKind::EnumLit { fields, .. } => fields.iter().find_map(|f| in_expr(f, map_id)),
-            IrExprKind::Binary { left, right, .. }
-            | IrExprKind::StringConcat { left, right } => {
-                in_expr(left, map_id).or_else(|| in_expr(right, map_id))
-            }
-            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
-                args.iter().find_map(|a| match a {
-                    IrCallArg::Value { expr, .. } => in_expr(expr, map_id),
-                    _ => None,
-                })
-            }
-            IrExprKind::MapInsert { map, key, val } => in_expr(map, map_id)
-                .or_else(|| in_expr(key, map_id))
-                .or_else(|| in_expr(val, map_id)),
-            IrExprKind::MapContains { map, key }
-            | IrExprKind::MapWith { map, key, .. }
-            | IrExprKind::MapWithMut { map, key, .. } => {
-                in_expr(map, map_id).or_else(|| in_expr(key, map_id))
-            }
-            IrExprKind::MapUpsert {
-                map,
-                key,
-                default_val,
-                ..
-            } => in_expr(map, map_id)
-                .or_else(|| in_expr(key, map_id))
-                .or_else(|| in_expr(default_val, map_id)),
+            } if map.ty == Type::Map(map_id) => Some(*option_enum),
             _ => None,
-        }
-    }
-    fn in_stmts(stmts: &[IrStmt], map_id: MapId) -> Option<EnumId> {
-        for s in stmts {
-            let found = match s {
-                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
-                    in_expr(value, map_id)
-                }
-                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, map_id),
-                IrStmt::Return { value, drops } => value
-                    .as_ref()
-                    .and_then(|(e, _)| in_expr(e, map_id))
-                    .or_else(|| in_stmts(drops, map_id)),
-                IrStmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => in_expr(cond, map_id)
-                    .or_else(|| in_stmts(then_body, map_id))
-                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, map_id))),
-                IrStmt::While { cond, body } => {
-                    in_expr(cond, map_id).or_else(|| in_stmts(body, map_id))
-                }
-                IrStmt::For { iter, body, .. } => {
-                    in_expr(iter, map_id).or_else(|| in_stmts(body, map_id))
-                }
-                IrStmt::Match { expr, arms, .. } => in_expr(expr, map_id)
-                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, map_id))),
-                IrStmt::Scope(body)
-                | IrStmt::SyncScope { body, .. }
-                | IrStmt::AsyncScope { body, .. } => in_stmts(body, map_id),
-                _ => None,
-            };
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
-    program
-        .callbacks
-        .iter()
-        .find_map(|cb| in_stmts(&cb.body, map_id))
-        .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, map_id)))
+        },
+    )
 }
 
 pub(super) fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, program: &IrProgram) {
@@ -1353,100 +1265,15 @@ pub(super) fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, progr
 }
 
 pub(super) fn find_pool_remove_enum(pool_id: PoolId, program: &IrProgram) -> Option<EnumId> {
-    fn in_expr(expr: &IrExpr, pool_id: PoolId) -> Option<EnumId> {
-        match &expr.kind {
+    crate::ir::visit::find_in_program(
+        program,
+        &mut |_| None,
+        &mut |expr| match &expr.kind {
             IrExprKind::PoolRemove {
                 pool, option_enum, ..
-            } => {
-                if pool.ty == Type::Pool(pool_id) {
-                    return Some(*option_enum);
-                }
-                in_expr(pool, pool_id)
-            }
-            IrExprKind::FieldAccess { base, .. }
-            | IrExprKind::Unary { expr: base, .. }
-            | IrExprKind::Cast { expr: base, .. }
-            | IrExprKind::Clone { expr: base }
-            | IrExprKind::Println { arg: base }
-            | IrExprKind::Assert { cond: base, .. }
-            | IrExprKind::StringLen { expr: base }
-            | IrExprKind::ListLen { expr: base }
-            | IrExprKind::MapLen { expr: base }
-            | IrExprKind::PoolLen { expr: base } => in_expr(base, pool_id),
-            IrExprKind::ListLit { items, .. } => items.iter().find_map(|i| in_expr(i, pool_id)),
-            IrExprKind::Index { base, index } => {
-                in_expr(base, pool_id).or_else(|| in_expr(index, pool_id))
-            }
-            IrExprKind::StructLit { fields, .. } => {
-                fields.iter().find_map(|f| in_expr(&f.value, pool_id))
-            }
-            IrExprKind::EnumLit { fields, .. } => fields.iter().find_map(|f| in_expr(f, pool_id)),
-            IrExprKind::Binary { left, right, .. }
-            | IrExprKind::StringConcat { left, right } => {
-                in_expr(left, pool_id).or_else(|| in_expr(right, pool_id))
-            }
-            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
-                args.iter().find_map(|a| match a {
-                    IrCallArg::Value { expr, .. } => in_expr(expr, pool_id),
-                    _ => None,
-                })
-            }
-            IrExprKind::PoolInsert { pool, val, .. } => {
-                in_expr(pool, pool_id).or_else(|| in_expr(val, pool_id))
-            }
-            IrExprKind::PoolContains { pool, handle }
-            | IrExprKind::PoolGet { pool, handle }
-            | IrExprKind::PoolWith { pool, handle, .. }
-            | IrExprKind::PoolWithMut { pool, handle, .. } => {
-                in_expr(pool, pool_id).or_else(|| in_expr(handle, pool_id))
-            }
-            IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => in_expr(pool, pool_id)
-                .or_else(|| in_expr(h1, pool_id))
-                .or_else(|| in_expr(h2, pool_id)),
+            } if pool.ty == Type::Pool(pool_id) => Some(*option_enum),
             _ => None,
-        }
-    }
-    fn in_stmts(stmts: &[IrStmt], pool_id: PoolId) -> Option<EnumId> {
-        for s in stmts {
-            let found = match s {
-                IrStmt::Let { value, .. } | IrStmt::Assign { value, .. } => {
-                    in_expr(value, pool_id)
-                }
-                IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => in_expr(expr, pool_id),
-                IrStmt::Return { value, drops } => value
-                    .as_ref()
-                    .and_then(|(e, _)| in_expr(e, pool_id))
-                    .or_else(|| in_stmts(drops, pool_id)),
-                IrStmt::If {
-                    cond,
-                    then_body,
-                    else_body,
-                } => in_expr(cond, pool_id)
-                    .or_else(|| in_stmts(then_body, pool_id))
-                    .or_else(|| else_body.as_deref().and_then(|b| in_stmts(b, pool_id))),
-                IrStmt::While { cond, body } => {
-                    in_expr(cond, pool_id).or_else(|| in_stmts(body, pool_id))
-                }
-                IrStmt::For { iter, body, .. } => {
-                    in_expr(iter, pool_id).or_else(|| in_stmts(body, pool_id))
-                }
-                IrStmt::Match { expr, arms, .. } => in_expr(expr, pool_id)
-                    .or_else(|| arms.iter().find_map(|a| in_stmts(&a.body, pool_id))),
-                IrStmt::Scope(body)
-                | IrStmt::SyncScope { body, .. }
-                | IrStmt::AsyncScope { body, .. } => in_stmts(body, pool_id),
-                _ => None,
-            };
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
-    }
-    program
-        .callbacks
-        .iter()
-        .find_map(|cb| in_stmts(&cb.body, pool_id))
-        .or_else(|| program.functions.iter().find_map(|f| in_stmts(&f.body, pool_id)))
+        },
+    )
 }
 

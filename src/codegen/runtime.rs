@@ -44,176 +44,8 @@ pub(super) fn abi_c_type(abi: ExternAbiType) -> &'static str {
     }
 }
 
-pub(super) fn any_ir_expr_matches(expr: &IrExpr, pred: &dyn Fn(&IrExpr) -> bool) -> bool {
-    if pred(expr) {
-        return true;
-    }
-    match &expr.kind {
-        IrExprKind::FieldAccess { base, .. }
-        | IrExprKind::Unary { expr: base, .. }
-        | IrExprKind::Cast { expr: base, .. }
-        | IrExprKind::Clone { expr: base }
-        | IrExprKind::Println { arg: base }
-        | IrExprKind::Assert { cond: base, .. }
-        | IrExprKind::StringLen { expr: base }
-        | IrExprKind::ListLen { expr: base }
-        | IrExprKind::SpanStart { expr: base }
-        | IrExprKind::SpanLen { expr: base }
-        | IrExprKind::ArenaBytesUsed { arena: base }
-        | IrExprKind::PtrIsNull { ptr: base }
-        | IrExprKind::PtrReadByte { ptr: base }
-        | IrExprKind::PtrReadInt { ptr: base }
-        | IrExprKind::PtrToString { ptr: base }
-        | IrExprKind::IntToString { expr: base }
-        | IrExprKind::FileReadAll { file: base }
-        | IrExprKind::FileReadLine { file: base, .. }
-        | IrExprKind::FileFlush { file: base }
-        | IrExprKind::FileClose { file: base }
-        | IrExprKind::ReadFile { path: base, .. }
-        | IrExprKind::EnumVariantTagIs { expr: base, .. }
-        | IrExprKind::EnumVariantField { expr: base, .. }
-        | IrExprKind::ListPop { list: base, .. }
-        | IrExprKind::MapLen { expr: base }
-        | IrExprKind::PoolLen { expr: base }
-        | IrExprKind::ThreadJoin { thread: base }
-        | IrExprKind::ChannelSender { channel: base, .. }
-        | IrExprKind::ChannelReceiver { channel: base, .. }
-        | IrExprKind::ChannelRecv { channel: base, .. }
-        | IrExprKind::ChannelClose { channel: base }
-        | IrExprKind::SenderClose { sender: base }
-        | IrExprKind::ReceiverRecv { receiver: base, .. }
-        | IrExprKind::SharedDowngrade { expr: base, .. }
-        | IrExprKind::SharedStrongCount { expr: base }
-        | IrExprKind::SharedWeakCount { expr: base }
-        | IrExprKind::WeakUpgrade { weak: base, .. }
-        | IrExprKind::MutexNew { val: base, .. }
-        | IrExprKind::MutexGet { expr: base }
-        | IrExprKind::RwLockNew { val: base, .. }
-        | IrExprKind::RwLockGet { expr: base }
-        | IrExprKind::SharedWith { shared: base, .. }
-        | IrExprKind::MutexLock { mutex: base, .. }
-        | IrExprKind::RwLockRead { rwlock: base, .. }
-        | IrExprKind::RwLockWrite { rwlock: base, .. } => any_ir_expr_matches(base, pred),
-        IrExprKind::Binary { left, right, .. }
-        | IrExprKind::StringConcat { left, right }
-        | IrExprKind::StringByteAt { s: left, index: right }
-        | IrExprKind::StringSlice { s: left, span: right }
-        | IrExprKind::SpanNew { start: left, len: right }
-        | IrExprKind::PtrOffset { ptr: left, bytes: right }
-        | IrExprKind::PtrWriteByte { ptr: left, byte: right }
-        | IrExprKind::PtrWriteInt { ptr: left, val: right }
-        | IrExprKind::PtrToStringLen { ptr: left, len: right }
-        | IrExprKind::FileOpen { path: left, mode: right, .. }
-        | IrExprKind::FileWriteStr { file: left, s: right, .. }
-        | IrExprKind::WriteFile { path: left, contents: right, .. }
-        | IrExprKind::Index { base: left, index: right }
-        | IrExprKind::ListPush { list: left, item: right }
-        | IrExprKind::ArenaAllocStr { arena: left, s: right }
-        | IrExprKind::ArenaSlice { arena: left, span: right }
-        | IrExprKind::ArenaAlloc { arena: left, val: right, .. }
-        | IrExprKind::ArenaGet { arena: left, r: right, .. }
-        | IrExprKind::MapContains { map: left, key: right }
-        | IrExprKind::MapRemove { map: left, key: right, .. }
-        | IrExprKind::PoolInsert { pool: left, val: right, .. }
-        | IrExprKind::PoolContains { pool: left, handle: right }
-        | IrExprKind::PoolRemove { pool: left, handle: right, .. }
-        | IrExprKind::PoolGet { pool: left, handle: right }
-        | IrExprKind::ChannelSend { channel: left, val: right }
-        | IrExprKind::SenderSend { sender: left, val: right } => {
-            any_ir_expr_matches(left, pred) || any_ir_expr_matches(right, pred)
-        }
-        IrExprKind::StringWithCstr { s: a, .. } => any_ir_expr_matches(a, pred),
-        IrExprKind::MapWith { map: a, key: b, .. }
-        | IrExprKind::MapWithMut { map: a, key: b, .. }
-        | IrExprKind::PoolWith { pool: a, handle: b, .. }
-        | IrExprKind::PoolWithMut { pool: a, handle: b, .. }
-        | IrExprKind::ArenaWithMut { arena: a, r: b, .. } => {
-            any_ir_expr_matches(a, pred) || any_ir_expr_matches(b, pred)
-        }
-        IrExprKind::ListLit { items, .. } | IrExprKind::EnumLit { fields: items, .. } | IrExprKind::ExternCall { args: items, .. } => {
-            items.iter().any(|e| any_ir_expr_matches(e, pred))
-        }
-        IrExprKind::StructLit { fields, .. } => fields.iter().any(|f| any_ir_expr_matches(&f.value, pred)),
-        IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => args.iter().any(|a| {
-            matches!(a, IrCallArg::Value { expr, .. } if any_ir_expr_matches(expr, pred))
-        }),
-        IrExprKind::SpawnThread { captures, .. } => captures.iter().any(|c| any_ir_expr_matches(&c.value, pred)),
-        IrExprKind::ListSwap { list, i, j } => {
-            any_ir_expr_matches(list, pred) || any_ir_expr_matches(i, pred) || any_ir_expr_matches(j, pred)
-        }
-        IrExprKind::ListWithPairMut { list, i, j, .. } => {
-            any_ir_expr_matches(list, pred)
-                || any_ir_expr_matches(i, pred)
-                || any_ir_expr_matches(j, pred)
-        }
-        IrExprKind::ArenaSet { arena, r, val, .. } => {
-            any_ir_expr_matches(arena, pred) || any_ir_expr_matches(r, pred) || any_ir_expr_matches(val, pred)
-        }
-        IrExprKind::MapInsert { map, key, val } | IrExprKind::MapUpsert { map, key, default_val: val, .. } => {
-            any_ir_expr_matches(map, pred) || any_ir_expr_matches(key, pred) || any_ir_expr_matches(val, pred)
-        }
-        IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => {
-            any_ir_expr_matches(pool, pred)
-                || any_ir_expr_matches(h1, pred)
-                || any_ir_expr_matches(h2, pred)
-        }
-        _ => false,
-    }
-}
-
-pub(super) fn any_stmt_expr_matches(stmts: &[IrStmt], pred: &dyn Fn(&IrExpr) -> bool) -> bool {
-    stmts.iter().any(|s| match s {
-        IrStmt::Let { value, .. } | IrStmt::DropTemp { expr: value } | IrStmt::Expr(value) => {
-            any_ir_expr_matches(value, pred)
-        }
-        IrStmt::Assign { target, value, .. } => {
-            any_ir_expr_matches(target, pred) || any_ir_expr_matches(value, pred)
-        }
-        IrStmt::Return { value, drops } => {
-            value.as_ref().is_some_and(|(e, _)| any_ir_expr_matches(e, pred))
-                || any_stmt_expr_matches(drops, pred)
-        }
-        IrStmt::If {
-            cond,
-            then_body,
-            else_body,
-        } => {
-            any_ir_expr_matches(cond, pred)
-                || any_stmt_expr_matches(then_body, pred)
-                || else_body.as_deref().is_some_and(|b| any_stmt_expr_matches(b, pred))
-        }
-        IrStmt::While { cond, body } => {
-            any_ir_expr_matches(cond, pred) || any_stmt_expr_matches(body, pred)
-        }
-        IrStmt::For { iter, body, .. } => {
-            any_ir_expr_matches(iter, pred) || any_stmt_expr_matches(body, pred)
-        }
-        IrStmt::ForRange {
-            start, end, body, ..
-        } => {
-            any_ir_expr_matches(start, pred)
-                || any_ir_expr_matches(end, pred)
-                || any_stmt_expr_matches(body, pred)
-        }
-        IrStmt::Match { expr, arms, .. } => {
-            any_ir_expr_matches(expr, pred)
-                || arms.iter().any(|a| {
-                    a.guard.as_ref().is_some_and(|g| any_ir_expr_matches(g, pred))
-                        || any_stmt_expr_matches(&a.body, pred)
-                })
-        }
-        IrStmt::Scope(body)
-        | IrStmt::SyncScope { body, .. }
-        | IrStmt::AsyncScope { body, .. } => any_stmt_expr_matches(body, pred),
-        _ => false,
-    })
-}
-
 pub(super) fn program_has_expr(program: &IrProgram, pred: &dyn Fn(&IrExpr) -> bool) -> bool {
-    program.functions.iter().any(|f| any_stmt_expr_matches(&f.body, pred))
-        || program.callbacks.iter().any(|c| any_stmt_expr_matches(&c.body, pred))
-        || program.lifted_threads.iter().any(|t| any_stmt_expr_matches(&t.body, pred))
-        || program.lifted_scope_spawns.iter().any(|s| any_stmt_expr_matches(&s.body, pred))
+    crate::ir::visit::any_in_program(program, &mut |e| pred(e))
 }
 
 pub(super) fn uses_file(program: &IrProgram) -> bool {
@@ -851,84 +683,29 @@ pub(super) fn uses_span(program: &IrProgram) -> bool {
     fn ty_has_span(ty: Type) -> bool {
         ty == Type::Span
     }
-    fn expr_has_span(expr: &IrExpr) -> bool {
-        if ty_has_span(expr.ty) {
-            return true;
-        }
-        match &expr.kind {
-            IrExprKind::FieldAccess { base, .. }
-            | IrExprKind::Unary { expr: base, .. }
-        | IrExprKind::Cast { expr: base, .. }
-            | IrExprKind::Clone { expr: base }
-            | IrExprKind::Println { arg: base }
-        | IrExprKind::Assert { cond: base, .. }
-            | IrExprKind::StringLen { expr: base }
-            | IrExprKind::ListLen { expr: base }
-            | IrExprKind::SpanStart { expr: base }
-            | IrExprKind::SpanLen { expr: base }
-            | IrExprKind::ArenaBytesUsed { arena: base } => expr_has_span(base),
-            IrExprKind::ListLit { items, .. } => items.iter().any(expr_has_span),
-            IrExprKind::Index { base, index } => expr_has_span(base) || expr_has_span(index),
-            IrExprKind::StructLit { fields, .. } => fields.iter().any(|f| expr_has_span(&f.value)),
-            IrExprKind::EnumLit { fields, .. } => fields.iter().any(expr_has_span),
-            IrExprKind::Binary { left, right, .. }
-            | IrExprKind::StringConcat { left, right } => expr_has_span(left) || expr_has_span(right),
-            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
-                args.iter().any(|a| match a {
-                    IrCallArg::Value { expr, .. } => expr_has_span(expr),
-                    _ => false,
-                })
-            }
-            IrExprKind::SpanNew { .. }
-            | IrExprKind::StringSlice { .. }
-            | IrExprKind::ArenaAllocStr { .. }
-            | IrExprKind::ArenaSlice { .. } => true,
-            _ => false,
-        }
-    }
     fn stmts_have_span(stmts: &[IrStmt]) -> bool {
-        stmts.iter().any(|s| match s {
-            IrStmt::Let { ty, value, .. } => ty_has_span(*ty) || expr_has_span(value),
-            IrStmt::Assign { target, value, .. } => expr_has_span(target) || expr_has_span(value),
-            IrStmt::DropTemp { expr } | IrStmt::Expr(expr) => expr_has_span(expr),
-            IrStmt::Return { value, drops } => {
-                value.as_ref().is_some_and(|(e, t)| ty_has_span(*t) || expr_has_span(e))
-                    || stmts_have_span(drops)
-            }
-            IrStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                expr_has_span(cond)
-                    || stmts_have_span(then_body)
-                    || else_body.as_deref().is_some_and(stmts_have_span)
-            }
-            IrStmt::While { cond, body } => expr_has_span(cond) || stmts_have_span(body),
-            IrStmt::ForRange {
-                start, end, body, ..
-            } => expr_has_span(start) || expr_has_span(end) || stmts_have_span(body),
-            IrStmt::For {
-                elem_ty,
-                iter,
-                body,
-                ..
-            } => ty_has_span(*elem_ty) || expr_has_span(iter) || stmts_have_span(body),
-            IrStmt::Match {
-                expr,
-                scrutinee_ty,
-                arms,
-                ..
-            } => {
-                ty_has_span(*scrutinee_ty)
-                    || expr_has_span(expr)
-                    || arms.iter().any(|a| stmts_have_span(&a.body))
-            }
-            IrStmt::Scope(body)
-            | IrStmt::SyncScope { body, .. }
-            | IrStmt::AsyncScope { body, .. } => stmts_have_span(body),
-            _ => false,
-        })
+        crate::ir::visit::find_in_stmts(
+            stmts,
+            &mut |s| match s {
+                IrStmt::Let { ty, .. } if ty_has_span(*ty) => Some(()),
+                IrStmt::Return { value: Some((_, t)), .. } if ty_has_span(*t) => Some(()),
+                IrStmt::For { elem_ty, .. } if ty_has_span(*elem_ty) => Some(()),
+                IrStmt::Match { scrutinee_ty, .. } if ty_has_span(*scrutinee_ty) => Some(()),
+                _ => None,
+            },
+            &mut |e| {
+                (ty_has_span(e.ty)
+                    || matches!(
+                        e.kind,
+                        IrExprKind::SpanNew { .. }
+                            | IrExprKind::StringSlice { .. }
+                            | IrExprKind::ArenaAllocStr { .. }
+                            | IrExprKind::ArenaSlice { .. }
+                    ))
+                .then_some(())
+            },
+        )
+        .is_some()
     }
 
     program
@@ -958,26 +735,19 @@ pub(super) fn uses_span(program: &IrProgram) -> bool {
 
 pub(super) fn uses_arena(program: &IrProgram) -> bool {
     fn stmts_have_arena(stmts: &[IrStmt]) -> bool {
-        stmts.iter().any(|s| match s {
-            IrStmt::Let { ty, value, .. } => {
-                *ty == Type::Arena || matches!(value.kind, IrExprKind::ArenaNew)
-            }
-            IrStmt::If {
-                then_body,
-                else_body,
-                ..
-            } => stmts_have_arena(then_body) || else_body.as_deref().is_some_and(stmts_have_arena),
-            IrStmt::While { body, .. }
-            | IrStmt::For { body, .. }
-            | IrStmt::ForRange { body, .. }
-            | IrStmt::Scope(body)
-            | IrStmt::SyncScope { body, .. }
-            | IrStmt::AsyncScope { body, .. } => {
-                stmts_have_arena(body)
-            }
-            IrStmt::Match { arms, .. } => arms.iter().any(|a| stmts_have_arena(&a.body)),
-            _ => false,
-        })
+        crate::ir::visit::find_in_stmts(
+            stmts,
+            &mut |s| match s {
+                IrStmt::Let { ty, value, .. }
+                    if *ty == Type::Arena || matches!(value.kind, IrExprKind::ArenaNew) =>
+                {
+                    Some(())
+                }
+                _ => None,
+            },
+            &mut |_| None,
+        )
+        .is_some()
     }
     !program.arena_refs.is_empty()
         || program.functions.iter().any(|f| {
