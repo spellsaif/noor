@@ -1,0 +1,11 @@
+import "std/io";
+
+fun main() {
+    io.print("Reading stdin (or EOF): ");
+    io.flush();
+    if let line = io.read_line() {
+        println("Got: " + line);
+    } else {
+        io.eprintln("EOF reached");
+    }
+}
