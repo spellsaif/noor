@@ -524,46 +524,181 @@ pub(super) fn emit_thread_spawn_helper(out: &mut String, th: &IrLiftedThread, pr
 
 pub(super) fn emit_sync_scope_runtime_helpers(out: &mut String) {
     out.push_str(
-        r#"typedef struct {
-    pthread_t *threads;
-    size_t count;
-    size_t cap;
-    pthread_t inline_threads[8];
+        r#"#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+typedef struct NoorSyncScope {
+    pthread_mutex_t mtx;
+    pthread_cond_t done_cv;
+    size_t pending;
 } NoorSyncScope;
 
-NOOR_UNUSED static inline NoorSyncScope noor_sync_scope_init(void) {
-    NoorSyncScope s;
-    s.threads = 0;
-    s.count = 0;
-    s.cap = 8;
-    return s;
+typedef struct {
+    void *(*fn)(void *);
+    void *env;
+    NoorSyncScope *scope;
+} NoorScopeTask;
+
+typedef struct {
+    pthread_mutex_t mtx;
+    pthread_cond_t cv;
+    NoorScopeTask *items;
+    size_t head;
+    size_t count;
+    size_t cap;
+} NoorScopePool;
+
+static NoorScopePool __noor_scope_pool;
+#ifdef _WIN32
+static INIT_ONCE __noor_scope_pool_once = INIT_ONCE_STATIC_INIT;
+#else
+static pthread_once_t __noor_scope_pool_once = PTHREAD_ONCE_INIT;
+#endif
+
+NOOR_UNUSED static inline void __noor_scope_run_task(NoorScopeTask task) {
+    task.fn(task.env);
+    pthread_mutex_lock(&task.scope->mtx);
+    task.scope->pending--;
+    if (task.scope->pending == 0) {
+        pthread_cond_broadcast(&task.scope->done_cv);
+    }
+    pthread_mutex_unlock(&task.scope->mtx);
+}
+
+NOOR_UNUSED static void *__noor_scope_worker_main(void *arg) {
+    (void)arg;
+    while (1) {
+        pthread_mutex_lock(&__noor_scope_pool.mtx);
+        while (__noor_scope_pool.count == 0) {
+            pthread_cond_wait(&__noor_scope_pool.cv, &__noor_scope_pool.mtx);
+        }
+        NoorScopeTask task = __noor_scope_pool.items[__noor_scope_pool.head];
+        __noor_scope_pool.head = (__noor_scope_pool.head + 1) % __noor_scope_pool.cap;
+        __noor_scope_pool.count--;
+        pthread_mutex_unlock(&__noor_scope_pool.mtx);
+        __noor_scope_run_task(task);
+    }
+    return 0;
+}
+
+NOOR_UNUSED static void __noor_scope_pool_init_impl(void) {
+    pthread_mutex_init(&__noor_scope_pool.mtx, 0);
+    pthread_cond_init(&__noor_scope_pool.cv, 0);
+    __noor_scope_pool.cap = 64;
+    __noor_scope_pool.head = 0;
+    __noor_scope_pool.count = 0;
+    __noor_scope_pool.items = (NoorScopeTask *)malloc(__noor_scope_pool.cap * sizeof(NoorScopeTask));
+    if (NOOR_UNLIKELY(!__noor_scope_pool.items)) noor_panic("out of memory");
+
+    size_t nworkers = 4;
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    if (si.dwNumberOfProcessors > 0) nworkers = (size_t)si.dwNumberOfProcessors;
+#else
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu > 0) nworkers = (size_t)ncpu;
+#endif
+    if (nworkers < 2) nworkers = 2;
+    if (nworkers > 16) nworkers = 16;
+
+    for (size_t i = 0; i < nworkers; i++) {
+        pthread_t th;
+        if (NOOR_UNLIKELY(pthread_create(&th, 0, __noor_scope_worker_main, 0) != 0)) {
+            noor_panic("pthread_create failed");
+        }
+#ifdef _WIN32
+        CloseHandle(th);
+#else
+        pthread_detach(th);
+#endif
+    }
+}
+
+#ifdef _WIN32
+static BOOL CALLBACK __noor_scope_pool_once_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    __noor_scope_pool_init_impl();
+    return TRUE;
+}
+#endif
+
+NOOR_UNUSED static inline void __noor_ensure_scope_pool(void) {
+#ifdef _WIN32
+    InitOnceExecuteOnce(&__noor_scope_pool_once, __noor_scope_pool_once_cb, 0, 0);
+#else
+    pthread_once(&__noor_scope_pool_once, __noor_scope_pool_init_impl);
+#endif
+}
+
+NOOR_UNUSED static inline void noor_sync_scope_init(NoorSyncScope *s) {
+    __noor_ensure_scope_pool();
+    pthread_mutex_init(&s->mtx, 0);
+    pthread_cond_init(&s->done_cv, 0);
+    s->pending = 0;
 }
 
 NOOR_UNUSED static inline void noor_sync_scope_spawn(NoorSyncScope *s, void *(*fn)(void *), void *env) {
-    pthread_t *buf = s->threads ? s->threads : s->inline_threads;
-    if (s->count == s->cap) {
-        size_t new_cap = s->cap * 2;
-        pthread_t *next = (pthread_t *)malloc(new_cap * sizeof(pthread_t));
+    pthread_mutex_lock(&s->mtx);
+    s->pending++;
+    pthread_mutex_unlock(&s->mtx);
+
+    pthread_mutex_lock(&__noor_scope_pool.mtx);
+    if (__noor_scope_pool.count == __noor_scope_pool.cap) {
+        size_t new_cap = __noor_scope_pool.cap * 2;
+        NoorScopeTask *next = (NoorScopeTask *)malloc(new_cap * sizeof(NoorScopeTask));
         if (NOOR_UNLIKELY(!next)) noor_panic("out of memory");
-        memcpy(next, buf, s->count * sizeof(pthread_t));
-        if (s->threads) free(s->threads);
-        s->threads = next;
-        s->cap = new_cap;
-        buf = next;
+        for (size_t i = 0; i < __noor_scope_pool.count; i++) {
+            next[i] = __noor_scope_pool.items[(__noor_scope_pool.head + i) % __noor_scope_pool.cap];
+        }
+        free(__noor_scope_pool.items);
+        __noor_scope_pool.items = next;
+        __noor_scope_pool.head = 0;
+        __noor_scope_pool.cap = new_cap;
     }
-    if (NOOR_UNLIKELY(pthread_create(&buf[s->count], 0, fn, env) != 0)) noor_panic("pthread_create failed");
-    s->count++;
+    size_t tail = (__noor_scope_pool.head + __noor_scope_pool.count) % __noor_scope_pool.cap;
+    __noor_scope_pool.items[tail].fn = fn;
+    __noor_scope_pool.items[tail].env = env;
+    __noor_scope_pool.items[tail].scope = s;
+    __noor_scope_pool.count++;
+    pthread_cond_signal(&__noor_scope_pool.cv);
+    pthread_mutex_unlock(&__noor_scope_pool.mtx);
 }
 
 NOOR_UNUSED static inline void noor_sync_scope_join(NoorSyncScope *s) {
-    pthread_t *buf = s->threads ? s->threads : s->inline_threads;
-    for (size_t i = 0; i < s->count; i++) {
-        pthread_join(buf[i], 0);
+    while (1) {
+        pthread_mutex_lock(&s->mtx);
+        if (s->pending == 0) {
+            pthread_mutex_unlock(&s->mtx);
+            break;
+        }
+        pthread_mutex_unlock(&s->mtx);
+
+        NoorScopeTask task;
+        int got = 0;
+        pthread_mutex_lock(&__noor_scope_pool.mtx);
+        if (__noor_scope_pool.count > 0) {
+            task = __noor_scope_pool.items[__noor_scope_pool.head];
+            __noor_scope_pool.head = (__noor_scope_pool.head + 1) % __noor_scope_pool.cap;
+            __noor_scope_pool.count--;
+            got = 1;
+        }
+        pthread_mutex_unlock(&__noor_scope_pool.mtx);
+        if (got) {
+            __noor_scope_run_task(task);
+            continue;
+        }
+        pthread_mutex_lock(&s->mtx);
+        if (s->pending == 0) {
+            pthread_mutex_unlock(&s->mtx);
+            break;
+        }
+        pthread_cond_wait(&s->done_cv, &s->mtx);
+        pthread_mutex_unlock(&s->mtx);
     }
-    if (s->threads) free(s->threads);
-    s->threads = 0;
-    s->count = 0;
-    s->cap = 8;
+    pthread_cond_destroy(&s->done_cv);
+    pthread_mutex_destroy(&s->mtx);
 }
 
 "#,

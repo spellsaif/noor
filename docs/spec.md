@@ -124,7 +124,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 - **Structured Concurrency (`scope { spawn { ... }; }`):**
   - `spawn` blocks may only appear inside a `scope` block and are guaranteed to join before `scope` exits (including early exits via `return`, `?`, `break`, or `continue`).
   - Sibling `spawn` blocks may concurrently read shared `in` places or mutate disjoint `mut` place paths (e.g., `stats.left` and `stats.right`); overlapping `mut` borrows are rejected at compile time.
-  - Inside synchronous `fun`, `spawn` executes on OS threads (captures must be `Send`); inside `task fun`, `spawn` runs cooperatively on the thread-local async reactor and may `wait` (and cancels deterministically if the parent task is dropped).
+  - Inside synchronous `fun`, `spawn` dispatches onto a persistent OS worker thread pool (captures must be `Send`); inside `task fun`, `spawn` runs cooperatively on the thread-local async reactor and may `wait` (and cancels deterministically if the parent task is dropped).
 - **`Shared<T>` / `Weak<T>`:** Atomic reference-counted immutable sharing, with compile-time Tarjan SCC cycle warning heuristics.
 - **`Mutex<T>` / `RwLock<T>`:** Synchronized interior mutation via scoped `.lock(fun(mut v) { ... })`, `.read(...)`, `.write(...)`.
 - **`Channel<T>` / `Sender<T>` / `Receiver<T>`:** Lock-free bounded Vyukov MPMC / unbounded MPSC typed channels (`Send`-checked).

@@ -602,7 +602,8 @@ pub(super) fn emit_block_with_thread_ret(
                 writeln!(out, "{pad}}}").unwrap();
             }
             IrStmt::SyncScope { scope_var, body } => {
-                writeln!(out, "{pad}NoorSyncScope {scope_var} = noor_sync_scope_init();").unwrap();
+                writeln!(out, "{pad}NoorSyncScope {scope_var};").unwrap();
+                writeln!(out, "{pad}noor_sync_scope_init(&{scope_var});").unwrap();
                 writeln!(out, "{pad}{{").unwrap();
                 emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
                 writeln!(out, "{pad}}}").unwrap();
