@@ -586,9 +586,50 @@ fn asan_and_tsan_structured_scope_sync_and_async() {
             if let Err(e) = Task.run(async_scope_try(true)) {
                 println(e.len());
             }
+
+            // 6. Tight loop (200 scopes) exercising persistent worker pool reuse.
+            mut pool_sum = 0;
+            for iter_idx in 0..200 {
+                mut pair = PairStats { left: 0, right: 0, note: "" };
+                scope {
+                    spawn {
+                        pair.left = iter_idx + 1;
+                    };
+                    spawn {
+                        pair.right = 1;
+                    };
+                }
+                pool_sum += pair.left + pair.right;
+            }
+            println(pool_sum);
+
+            // 7. Edge cases: empty `scope`, multi-thread concurrent `scope`s, and >64-task queue growth.
+            scope {}
+            let th_a = spawn_thread(fun() {
+                mut s = PairStats { left: 0, right: 0, note: "" };
+                scope {
+                    spawn { s.left = 15; };
+                    spawn { s.right = 27; };
+                }
+                return s.left + s.right;
+            });
+            let th_b = spawn_thread(fun() {
+                let acc = Shared.new(Mutex.new(0));
+                scope {
+                    for _ in 0..80 {
+                        spawn {
+                            acc.with(fun(m) { m.lock(fun(mut n) { n += 1; }); });
+                        };
+                    }
+                }
+                mut res = 0;
+                acc.with(fun(m) { res = m.get(); });
+                return res;
+            });
+            println(th_a.join() + th_b.join());
         }
     "#;
-    let expected = "71\n70\n38\n999\n43\n57\n0\n35\n88\n20\n40\n";
+    let expected = "71\n70\n38\n999\n43\n57\n0\n35\n88\n20\n40\n20300\n122\n";
     assert_eq!(run_asan_ok(src), expected);
     assert_eq!(run_tsan_ok(src), expected);
 }
@@ -680,6 +721,39 @@ fn rejects_invalid_scope_and_spawn() {
             }
         "#,
         "`break` can only be used inside a loop",
+    );
+
+    assert_compile_fails(
+        "spawn_rejects_local_declared_inside_scope",
+        r#"
+            fun main() {
+                scope {
+                    for i in 0..2 {
+                        spawn {
+                            println(i);
+                        };
+                    }
+                }
+            }
+        "#,
+        "cannot capture local 'i' declared inside `scope`",
+    );
+
+    assert_compile_fails(
+        "spawn_rejects_mut_borrow_inside_loop",
+        r#"
+            fun main() {
+                mut x = 0;
+                scope {
+                    for _ in 0..2 {
+                        spawn {
+                            x += 1;
+                        };
+                    }
+                }
+            }
+        "#,
+        "cannot mutably borrow 'x' in `spawn` inside a loop",
     );
 }
 

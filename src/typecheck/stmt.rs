@@ -12,6 +12,8 @@ pub(super) struct ScopeSpawnRecord {
 
 pub(super) struct ScopeCheckState {
     pub(super) async_mode: bool,
+    pub(super) scope_depth: usize,
+    pub(super) loop_depth: usize,
     pub(super) spawns: Vec<ScopeSpawnRecord>,
 }
 
@@ -756,6 +758,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 let is_async = self.sig.async_out_ty.is_some();
                 self.scope_stack.push(ScopeCheckState {
                     async_mode: is_async,
+                    scope_depth: self.scopes.len(),
+                    loop_depth: self.loop_depth,
                     spawns: Vec::new(),
                 });
                 let res = self.check_block(body, false);
@@ -771,11 +775,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
 
             Stmt::Spawn { body, span } => {
-                let is_async = self
-                    .scope_stack
-                    .last()
-                    .ok_or_else(|| err(*span, "`spawn` can only be used inside a `scope` block"))?
-                    .async_mode;
+                let (is_async, scope_depth, scope_loop_depth) = {
+                    let st = self
+                        .scope_stack
+                        .last()
+                        .ok_or_else(|| err(*span, "`spawn` can only be used inside a `scope` block"))?;
+                    (st.async_mode, st.scope_depth, st.loop_depth)
+                };
                 let boundary = self.scopes.len();
                 self.scopes.push(HashMap::new());
                 self.capture_frames.push(CaptureFrame {
@@ -818,6 +824,39 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 self.mono.format_type(cty)
                             ),
                         ));
+                    }
+                    if let Ok((cap_scope_idx, _, _, _)) = self.lookup_value_var(&cap.name, *span) {
+                        if cap_scope_idx >= scope_depth {
+                            return Err(err(
+                                *span,
+                                &format!(
+                                    "cannot capture local '{}' declared inside `scope` (declare it before `scope`)",
+                                    cap.name
+                                ),
+                            ));
+                        }
+                    }
+                    if saved_loop > scope_loop_depth && cap.is_mut {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "cannot mutably borrow '{}' in `spawn` inside a loop",
+                                cap.name
+                            ),
+                        ));
+                    }
+                }
+                if saved_loop > scope_loop_depth {
+                    for p in &frame.places {
+                        if p.is_mut {
+                            return Err(err(
+                                p.span,
+                                &format!(
+                                    "cannot mutably borrow '{}' in `spawn` inside a loop",
+                                    p.label
+                                ),
+                            ));
+                        }
                     }
                 }
 
