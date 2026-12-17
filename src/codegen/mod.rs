@@ -789,9 +789,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         .unwrap_or(Type::Void);
 
     if has_args {
-        writeln!(out, "int main(int __argc, char **__argv) {{").unwrap();
-        writeln!(out, "    __noor_argc = __argc;").unwrap();
-        writeln!(out, "    __noor_argv = __argv;").unwrap();
+        writeln!(out, "int main(int __noor_main_argc, char **__noor_main_argv) {{").unwrap();
+        writeln!(out, "    __noor_argc = __noor_main_argc;").unwrap();
+        writeln!(out, "    __noor_argv = __noor_main_argv;").unwrap();
     } else {
         writeln!(out, "int main(void) {{").unwrap();
     }
