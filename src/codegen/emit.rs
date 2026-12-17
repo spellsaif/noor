@@ -109,6 +109,42 @@ pub(super) fn emit_lifted_thread_def(
     writeln!(out, "}}").unwrap();
 }
 
+pub(super) fn emit_lifted_scope_spawn_def(
+    out: &mut String,
+    sp: &IrLiftedScopeSpawn,
+    program: &IrProgram,
+    opts: CodegenOptions,
+) {
+    let mut temp_counter = 0usize;
+    writeln!(out, "static void *{}(void *__raw) {{", sp.fn_c_name).unwrap();
+    if sp.captures.is_empty() {
+        writeln!(out, "    (void)__raw;").unwrap();
+    } else {
+        writeln!(out, "    {0} *__env = ({0} *)__raw;", sp.env_c_type).unwrap();
+        for (local_c_name, cap) in &sp.captures {
+            if let IrCaptureKind::Value { ty, .. } = &cap.kind {
+                let ct = c_type(*ty, program);
+                writeln!(out, "    {ct} *{local_c_name} = __env->{};", cap.field_name).unwrap();
+            }
+        }
+        writeln!(out, "    free(__env);").unwrap();
+    }
+    for (_, fname) in &sp.param_drop_flags {
+        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+    }
+    emit_block_with_thread_ret(
+        out,
+        &sp.body,
+        1,
+        program,
+        &mut temp_counter,
+        Some(Type::Void),
+        opts,
+    );
+    writeln!(out, "    return 0;").unwrap();
+    writeln!(out, "}}").unwrap();
+}
+
 pub(super) fn emit_signature(func: &IrFunction, program: &IrProgram, opts: CodegenOptions) -> String {
     let ret = c_type(func.return_type, program);
     let params = if func.params.is_empty() {
@@ -561,6 +597,45 @@ pub(super) fn emit_block_with_thread_ret(
                 writeln!(out, "{pad}{{").unwrap();
                 emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
                 writeln!(out, "{pad}}}").unwrap();
+            }
+            IrStmt::SyncScope { scope_var, body } => {
+                writeln!(out, "{pad}NoorSyncScope {scope_var} = noor_sync_scope_init();").unwrap();
+                writeln!(out, "{pad}{{").unwrap();
+                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
+                writeln!(out, "{pad}}}").unwrap();
+            }
+            IrStmt::SyncScopeSpawn {
+                scope_var,
+                lifted_id,
+                captures,
+            } => {
+                let sp = &program.lifted_scope_spawns[*lifted_id];
+                if captures.is_empty() {
+                    writeln!(out, "{pad}noor_sync_scope_spawn(&{scope_var}, {}, 0);", sp.fn_c_name).unwrap();
+                } else {
+                    let env_t = &sp.env_c_type;
+                    let env_var = format!("__noor_senv_{}", *temp_counter);
+                    *temp_counter += 1;
+                    writeln!(out, "{pad}{env_t} *{env_var} = ({env_t} *)malloc(sizeof({env_t}));").unwrap();
+                    writeln!(out, "{pad}if (NOOR_UNLIKELY(!{env_var})) noor_panic(\"out of memory\");").unwrap();
+                    for cap in captures {
+                        let addr = if cap.outer_is_mut_param {
+                            cap.outer_c_name.clone()
+                        } else {
+                            format!("&{}", cap.outer_c_name)
+                        };
+                        writeln!(out, "{pad}{env_var}->{} = {addr};", cap.field_name).unwrap();
+                    }
+                    writeln!(out, "{pad}noor_sync_scope_spawn(&{scope_var}, {}, {env_var});", sp.fn_c_name).unwrap();
+                }
+            }
+            IrStmt::SyncScopeJoin { scope_var } => {
+                writeln!(out, "{pad}noor_sync_scope_join(&{scope_var});").unwrap();
+            }
+            IrStmt::AsyncScope { .. }
+            | IrStmt::AsyncScopeSpawn { .. }
+            | IrStmt::AsyncScopeJoin { .. } => {
+                unreachable!("async scope statements only occur in task fun")
             }
             IrStmt::Expr(expr) => {
                 let expr_c = emit_expr(expr, program);

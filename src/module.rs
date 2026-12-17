@@ -1060,6 +1060,14 @@ impl<'a> ModuleScope<'a> {
                     span: *span,
                 })
             }
+            Stmt::Scope { body, span } => Ok(Stmt::Scope {
+                body: self.rewrite_block(body, generics, locals, label)?,
+                span: *span,
+            }),
+            Stmt::Spawn { body, span } => Ok(Stmt::Spawn {
+                body: self.rewrite_block(body, generics, locals, label)?,
+                span: *span,
+            }),
             Stmt::Unsafe { body, span } => Ok(Stmt::Unsafe {
                 body: self.rewrite_block(body, generics, locals, label)?,
                 span: *span,

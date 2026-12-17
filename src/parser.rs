@@ -708,6 +708,21 @@ impl Parser {
             TokenKind::For => self.parse_for_stmt(),
             TokenKind::Match => self.parse_match_stmt(),
             TokenKind::With => self.parse_with_stmt(),
+            TokenKind::Scope => {
+                let span = self.span();
+                self.advance();
+                let body = self.parse_block()?;
+                Ok(Stmt::Scope { body, span })
+            }
+            TokenKind::Spawn => {
+                let span = self.span();
+                self.advance();
+                let body = self.parse_block()?;
+                if self.peek().kind == TokenKind::Semicolon {
+                    self.advance();
+                }
+                Ok(Stmt::Spawn { body, span })
+            }
             TokenKind::Unsafe => {
                 let span = self.span();
                 self.advance();
@@ -1414,12 +1429,23 @@ impl Parser {
                 continue;
             }
             self.advance(); // consume '.'
-            let member = if self.peek().kind == TokenKind::With {
-                self.advance();
-                "with".to_string()
-            } else {
-                let (name, _) = self.expect_ident("field, variant, or method name after '.'")?;
-                name
+            let member = match self.peek().kind {
+                TokenKind::With => {
+                    self.advance();
+                    "with".to_string()
+                }
+                TokenKind::Spawn => {
+                    self.advance();
+                    "spawn".to_string()
+                }
+                TokenKind::Scope => {
+                    self.advance();
+                    "scope".to_string()
+                }
+                _ => {
+                    let (name, _) = self.expect_ident("field, variant, or method name after '.'")?;
+                    name
+                }
             };
 
             let saved = self.pos;

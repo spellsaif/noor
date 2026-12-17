@@ -202,7 +202,9 @@ pub(super) fn any_stmt_expr_matches(stmts: &[IrStmt], pred: &dyn Fn(&IrExpr) -> 
                         || any_stmt_expr_matches(&a.body, pred)
                 })
         }
-        IrStmt::Scope(body) => any_stmt_expr_matches(body, pred),
+        IrStmt::Scope(body)
+        | IrStmt::SyncScope { body, .. }
+        | IrStmt::AsyncScope { body, .. } => any_stmt_expr_matches(body, pred),
         _ => false,
     })
 }
@@ -211,6 +213,7 @@ pub(super) fn program_has_expr(program: &IrProgram, pred: &dyn Fn(&IrExpr) -> bo
     program.functions.iter().any(|f| any_stmt_expr_matches(&f.body, pred))
         || program.callbacks.iter().any(|c| any_stmt_expr_matches(&c.body, pred))
         || program.lifted_threads.iter().any(|t| any_stmt_expr_matches(&t.body, pred))
+        || program.lifted_scope_spawns.iter().any(|s| any_stmt_expr_matches(&s.body, pred))
 }
 
 pub(super) fn uses_file(program: &IrProgram) -> bool {
@@ -823,6 +826,7 @@ pub(super) fn uses_pthread(program: &IrProgram) -> bool {
         || !program.threads.is_empty()
         || !program.channels.is_empty()
         || !program.lifted_threads.is_empty()
+        || !program.lifted_scope_spawns.is_empty()
 }
 
 pub(super) fn uses_string_or_list(program: &IrProgram) -> bool {
@@ -920,7 +924,9 @@ pub(super) fn uses_span(program: &IrProgram) -> bool {
                     || expr_has_span(expr)
                     || arms.iter().any(|a| stmts_have_span(&a.body))
             }
-            IrStmt::Scope(body) => stmts_have_span(body),
+            IrStmt::Scope(body)
+            | IrStmt::SyncScope { body, .. }
+            | IrStmt::AsyncScope { body, .. } => stmts_have_span(body),
             _ => false,
         })
     }
@@ -964,7 +970,9 @@ pub(super) fn uses_arena(program: &IrProgram) -> bool {
             IrStmt::While { body, .. }
             | IrStmt::For { body, .. }
             | IrStmt::ForRange { body, .. }
-            | IrStmt::Scope(body) => {
+            | IrStmt::Scope(body)
+            | IrStmt::SyncScope { body, .. }
+            | IrStmt::AsyncScope { body, .. } => {
                 stmts_have_arena(body)
             }
             IrStmt::Match { arms, .. } => arms.iter().any(|a| stmts_have_arena(&a.body)),
@@ -1183,7 +1191,9 @@ pub(super) fn uses_string(program: &IrProgram) -> bool {
                 body,
                 ..
             } => ty_has_str(*elem_ty) || expr_has_str(iter) || stmts_have_str(body),
-            IrStmt::Scope(body) => stmts_have_str(body),
+            IrStmt::Scope(body)
+            | IrStmt::SyncScope { body, .. }
+            | IrStmt::AsyncScope { body, .. } => stmts_have_str(body),
             IrStmt::Match {
                 expr,
                 scrutinee_ty,
@@ -1242,6 +1252,12 @@ pub(super) fn uses_string(program: &IrProgram) -> bool {
             ty_has_str(th.return_type)
                 || th.captures.iter().any(|(_, _, t)| ty_has_str(*t))
                 || stmts_have_str(&th.body)
+        })
+        || program.lifted_scope_spawns.iter().any(|sp| {
+            sp.captures.iter().any(|(_, c)| match &c.kind {
+                IrCaptureKind::Value { ty, .. } => ty_has_str(*ty),
+                IrCaptureKind::Callback { .. } => false,
+            }) || stmts_have_str(&sp.body)
         })
 }
 
@@ -1502,7 +1518,9 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
                     scan_expr(end, program, set);
                     scan_stmts(body, program, set);
                 }
-                IrStmt::Scope(body) => {
+                IrStmt::Scope(body)
+                | IrStmt::SyncScope { body, .. }
+                | IrStmt::AsyncScope { body, .. } => {
                     scan_stmts(body, program, set);
                 }
                 IrStmt::Match { expr, arms, .. } => {
@@ -1522,6 +1540,9 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     }
     for th in &program.lifted_threads {
         scan_stmts(&th.body, program, &mut set);
+    }
+    for sp in &program.lifted_scope_spawns {
+        scan_stmts(&sp.body, program, &mut set);
     }
     for f in &program.functions {
         scan_stmts(&f.body, program, &mut set);

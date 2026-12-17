@@ -6,6 +6,15 @@ pub(super) enum ReturnTarget {
     Infer(Option<Type>),
 }
 
+pub(super) struct ScopeSpawnRecord {
+    pub(super) places: Vec<PlaceArg>,
+}
+
+pub(super) struct ScopeCheckState {
+    pub(super) async_mode: bool,
+    pub(super) spawns: Vec<ScopeSpawnRecord>,
+}
+
 pub(super) struct FuncChecker<'a, 'b> {
     pub(super) mono: &'a mut MonoCtx<'b>,
     pub(super) sig: &'a FuncSig,
@@ -15,6 +24,7 @@ pub(super) struct FuncChecker<'a, 'b> {
     pub(super) unsafe_depth: usize,
     pub(super) return_targets: Vec<ReturnTarget>,
     pub(super) capture_frames: Vec<CaptureFrame>,
+    pub(super) scope_stack: Vec<ScopeCheckState>,
     pub(super) in_with_init: bool,
 }
 
@@ -55,6 +65,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             unsafe_depth: 0,
             return_targets: vec![ReturnTarget::Fixed(return_target_ty)],
             capture_frames: Vec::new(),
+            scope_stack: Vec::new(),
             in_with_init: false,
         };
 
@@ -741,6 +752,114 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ))
             }
 
+            Stmt::Scope { body, span: _ } => {
+                let is_async = self.sig.async_out_ty.is_some();
+                self.scope_stack.push(ScopeCheckState {
+                    async_mode: is_async,
+                    spawns: Vec::new(),
+                });
+                let res = self.check_block(body, false);
+                self.scope_stack.pop();
+                let (typed_body, definitely_returns) = res?;
+                Ok((
+                    TypedStmt::Scope {
+                        body: typed_body,
+                        is_async,
+                    },
+                    definitely_returns,
+                ))
+            }
+
+            Stmt::Spawn { body, span } => {
+                let is_async = self
+                    .scope_stack
+                    .last()
+                    .ok_or_else(|| err(*span, "`spawn` can only be used inside a `scope` block"))?
+                    .async_mode;
+                let boundary = self.scopes.len();
+                self.scopes.push(HashMap::new());
+                self.capture_frames.push(CaptureFrame {
+                    scope_boundary: boundary,
+                    vars: Vec::new(),
+                    places: Vec::new(),
+                });
+                self.return_targets.push(ReturnTarget::Fixed(Type::Void));
+                let saved_loop = self.loop_depth;
+                let saved_unsafe = self.unsafe_depth;
+                self.loop_depth = 0;
+                self.unsafe_depth = 0;
+
+                let body_res = self.check_block(body, false);
+
+                self.loop_depth = saved_loop;
+                self.unsafe_depth = saved_unsafe;
+                self.return_targets.pop();
+                let frame = self.capture_frames.pop().expect("capture frame");
+                self.scopes.pop();
+
+                let (typed_body, _) = body_res?;
+
+                for cap in &frame.vars {
+                    let Some(cty) = cap.ty else {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "cannot capture non-escaping callback parameter '{}' inside `spawn`",
+                                cap.name
+                            ),
+                        ));
+                    };
+                    if !is_async && !self.mono.is_send(cty) {
+                        return Err(err(
+                            *span,
+                            &format!(
+                                "cannot capture non-Send value '{}' of type '{}' in sync `spawn`",
+                                cap.name,
+                                self.mono.format_type(cty)
+                            ),
+                        ));
+                    }
+                }
+
+                if let Some(scope_state) = self.scope_stack.last_mut() {
+                    for prev in &scope_state.spawns {
+                        for p_new in &frame.places {
+                            let Some(pa) = &p_new.place else { continue };
+                            for p_prev in &prev.places {
+                                if !p_new.is_mut && !p_prev.is_mut {
+                                    continue;
+                                }
+                                let Some(pb) = &p_prev.place else { continue };
+                                if places_overlap(pa, pb) {
+                                    return Err(err(
+                                        p_new.span,
+                                        &format!(
+                                            "cannot {} '{}' in `spawn`: conflicts with sibling `spawn` {} '{}'",
+                                            if p_new.is_mut { "mutably borrow" } else { "borrow" },
+                                            p_new.label,
+                                            if p_prev.is_mut { "mutable borrow of" } else { "borrow of" },
+                                            p_prev.label
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    scope_state.spawns.push(ScopeSpawnRecord {
+                        places: frame.places,
+                    });
+                }
+
+                Ok((
+                    TypedStmt::Spawn {
+                        captures: frame.vars,
+                        body: typed_body,
+                        is_async,
+                    },
+                    false,
+                ))
+            }
+
             Stmt::Unsafe { body, span: _ } => {
                 self.unsafe_depth += 1;
                 let res = self.check_block(body, true);
@@ -1197,6 +1316,8 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::For { span, .. }
         | Stmt::Match { span, .. }
         | Stmt::With { span, .. }
+        | Stmt::Scope { span, .. }
+        | Stmt::Spawn { span, .. }
         | Stmt::Unsafe { span, .. }
         | Stmt::Break { span }
         | Stmt::Continue { span }

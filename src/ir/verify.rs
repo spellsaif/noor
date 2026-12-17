@@ -25,6 +25,13 @@ pub fn verify(program: &IrProgram) -> Result<(), String> {
         }
         verify_stmts(&th.body, program, &mut declared_flags, &th.fn_c_name)?;
     }
+    for sp in &program.lifted_scope_spawns {
+        let mut declared_flags = HashSet::new();
+        for (_, fname) in &sp.param_drop_flags {
+            declared_flags.insert(fname.clone());
+        }
+        verify_stmts(&sp.body, program, &mut declared_flags, &sp.fn_c_name)?;
+    }
     Ok(())
 }
 
@@ -171,9 +178,22 @@ fn verify_stmts(
                     verify_stmts(&arm.body, program, declared_flags, ctx)?;
                 }
             }
-            IrStmt::Scope(body) => {
+            IrStmt::Scope(body)
+            | IrStmt::SyncScope { body, .. }
+            | IrStmt::AsyncScope { body, .. } => {
                 verify_stmts(body, program, declared_flags, ctx)?;
             }
+            IrStmt::SyncScopeSpawn { lifted_id, .. } => {
+                if *lifted_id >= program.lifted_scope_spawns.len() {
+                    return Err(format!("IR verify ({ctx}): invalid scope spawn id {lifted_id}"));
+                }
+            }
+            IrStmt::AsyncScopeSpawn { future_id, .. } => {
+                if future_id.0 >= program.futures.len() {
+                    return Err(format!("IR verify ({ctx}): invalid async scope future id {}", future_id.0));
+                }
+            }
+            IrStmt::SyncScopeJoin { .. } | IrStmt::AsyncScopeJoin { .. } => {}
         }
     }
     Ok(())

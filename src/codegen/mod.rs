@@ -442,6 +442,21 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out).unwrap();
     }
 
+    for sp in &program.lifted_scope_spawns {
+        if sp.captures.is_empty() {
+            continue;
+        }
+        writeln!(out, "typedef struct {{").unwrap();
+        for (_, cap) in &sp.captures {
+            if let IrCaptureKind::Value { ty, .. } = &cap.kind {
+                let ct = c_type(*ty, program);
+                writeln!(out, "    {ct} *{};", cap.field_name).unwrap();
+            }
+        }
+        writeln!(out, "}} {};", sp.env_c_type).unwrap();
+        writeln!(out).unwrap();
+    }
+
     // Callback capture environment structs.
     for cb in &program.callbacks {
         if !cb.captures.is_empty() {
@@ -478,6 +493,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
     for th in &program.lifted_threads {
         writeln!(out, "static void *{}(void *__raw);", th.fn_c_name).unwrap();
+    }
+    for sp in &program.lifted_scope_spawns {
+        writeln!(out, "static void *{}(void *__raw);", sp.fn_c_name).unwrap();
     }
     writeln!(out).unwrap();
 
@@ -718,6 +736,9 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     for th in &program.lifted_threads {
         emit_thread_spawn_helper(&mut out, th, program);
     }
+    if !program.lifted_scope_spawns.is_empty() {
+        emit_sync_scope_runtime_helpers(&mut out);
+    }
 
     // ArenaRef<T> typed runtime helpers.
     for ar in &program.arena_refs {
@@ -742,6 +763,10 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
     for th in &program.lifted_threads {
         emit_lifted_thread_def(&mut out, th, program, opts);
+        writeln!(out).unwrap();
+    }
+    for sp in &program.lifted_scope_spawns {
+        emit_lifted_scope_spawn_def(&mut out, sp, program, opts);
         writeln!(out).unwrap();
     }
 

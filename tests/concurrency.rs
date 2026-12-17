@@ -436,4 +436,252 @@ fn asan_and_tsan_parallel_thread_task_run() {
     assert_eq!(run_tsan_ok(src), "33\n63\n");
 }
 
+#[test]
+fn asan_and_tsan_structured_scope_sync_and_async() {
+    let src = r#"
+        struct PairStats {
+            left: Int,
+            right: Int,
+            note: String,
+        }
+
+        fun sum_range(in items: List<Int>, start: Int, end: Int) Int {
+            mut total = 0;
+            for i in start..end {
+                total += items[i];
+            }
+            return total;
+        }
+
+        fun sync_early_exit(flag: Bool) Int {
+            mut res = 0;
+            let heap = "scope-early-exit-heap-string-over-23-bytes!".clone();
+            scope {
+                spawn {
+                    res = heap.len();
+                };
+                if flag {
+                    return 999;
+                }
+            }
+            return res;
+        }
+
+        task fun async_scope_work() Int {
+            let nums = [1, 2, 3, 4, 5, 6];
+            mut stats = PairStats { left: 0, right: 0, note: "init".clone() };
+            scope {
+                spawn {
+                    wait Task.yield_now();
+                    stats.left = sum_range(nums, 0, 3);
+                };
+                spawn {
+                    wait Task.sleep_ms(2);
+                    stats.right = sum_range(nums, 3, 6);
+                };
+                spawn {
+                    wait Task.yield_now();
+                    stats.note = "async-scope-heap-note-over-23-bytes!".clone();
+                };
+            }
+            return stats.left + stats.right + stats.note.len();
+        }
+
+        task fun slow_cancellable_scope() {
+            let msg = "cancelled-async-scope-heap-string-over-23!".clone();
+            scope {
+                spawn {
+                    let local_s = msg.clone();
+                    wait Task.sleep_ms(200);
+                    println(local_s);
+                };
+            }
+        }
+
+        fun fail_if(bad: Bool) Result<Int, String> {
+            if bad {
+                return Err("async-scope-try-err-heap-string-over-23!".clone());
+            }
+            return Ok(11);
+        }
+
+        task fun async_scope_try(bad: Bool) Result<Int, String> {
+            mut acc = 0;
+            scope {
+                spawn {
+                    wait Task.yield_now();
+                    acc = 5;
+                };
+                let v = fail_if(bad)?;
+                acc += v;
+            }
+            return Ok(acc);
+        }
+
+        fun loop_break_scope() Int {
+            mut total = 0;
+            for i in 0..3 {
+                scope {
+                    spawn {
+                        total += 10;
+                    };
+                    if i == 1 {
+                        break;
+                    }
+                }
+            }
+            return total;
+        }
+
+        fun main() {
+            // 1. Sync `scope`: shared `in` List + disjoint `mut` fields across OS threads.
+            let data = [10, 20, 30, 40];
+            let tag = "sync-scope-shared-heap-tag-over-23-bytes!".clone();
+            mut stats = PairStats { left: 0, right: 0, note: "" };
+            scope {
+                spawn {
+                    stats.left = sum_range(data, 0, 2) + tag.len();
+                };
+                spawn {
+                    stats.right = sum_range(data, 2, 4);
+                };
+                spawn {
+                    stats.note = "sync-disjoint-heap-note-over-23-bytes!".clone();
+                };
+            }
+            println(stats.left);
+            println(stats.right);
+            println(stats.note.len());
+
+            // 2. Early return inside sync `scope` joins spawned threads before unwinding.
+            println(sync_early_exit(true));
+            println(sync_early_exit(false));
+
+            // 3. Async `scope` inside `task fun` with `wait` + disjoint `mut` fields.
+            println(Task.run(async_scope_work()));
+
+            // 4. Parent cancellation via `Task.select` drops unfinished child tasks cleanly.
+            let winner = Task.run(Task.select(Task.yield_now(), slow_cancellable_scope()));
+            println(winner);
+
+            // 5. Edge cases: zero-capture `spawn`, nested `scope`, loop+`break`, async `scope`+`?`.
+            scope {
+                spawn {
+                    let z = "zero-cap-heap-string-over-23-bytes!".clone();
+                    println(z.len());
+                };
+            }
+            mut nested_v = 0;
+            scope {
+                spawn {
+                    scope {
+                        spawn {
+                            nested_v = 88;
+                        };
+                    }
+                };
+            }
+            println(nested_v);
+            println(loop_break_scope());
+            if let Err(e) = Task.run(async_scope_try(true)) {
+                println(e.len());
+            }
+        }
+    "#;
+    let expected = "71\n70\n38\n999\n43\n57\n0\n35\n88\n20\n40\n";
+    assert_eq!(run_asan_ok(src), expected);
+    assert_eq!(run_tsan_ok(src), expected);
+}
+
+#[test]
+fn rejects_invalid_scope_and_spawn() {
+    assert_compile_fails(
+        "spawn_outside_scope",
+        r#"
+            fun main() {
+                spawn {
+                    println(1);
+                };
+            }
+        "#,
+        "`spawn` can only be used inside a `scope` block",
+    );
+
+    assert_compile_fails(
+        "spawn_overlapping_mut_borrows",
+        r#"
+            struct Stats { a: Int, b: Int }
+            fun main() {
+                mut s = Stats { a: 1, b: 2 };
+                scope {
+                    spawn { s.a = 10; };
+                    spawn { s.a = 20; };
+                }
+            }
+        "#,
+        "conflicts with sibling `spawn`",
+    );
+
+    assert_compile_fails(
+        "spawn_mut_vs_in_field_conflict",
+        r#"
+            struct Stats { a: Int, b: Int }
+            fun main() {
+                mut s = Stats { a: 1, b: 2 };
+                scope {
+                    spawn { s = Stats { a: 10, b: 20 }; };
+                    spawn { println(s.a); };
+                }
+            }
+        "#,
+        "conflicts with sibling `spawn`",
+    );
+
+    assert_compile_fails(
+        "sync_spawn_rejects_non_send",
+        r#"
+            fun main() {
+                let p = Ptr.null();
+                scope {
+                    spawn {
+                        println(p.is_null());
+                    };
+                }
+            }
+        "#,
+        "cannot capture non-Send value",
+    );
+
+    assert_compile_fails(
+        "sync_spawn_rejects_wait",
+        r#"
+            fun main() {
+                scope {
+                    spawn {
+                        wait Task.yield_now();
+                    };
+                }
+            }
+        "#,
+        "`wait` can only be used inside a `task fun`",
+    );
+
+    assert_compile_fails(
+        "spawn_rejects_break_from_outer_loop",
+        r#"
+            fun main() {
+                while true {
+                    scope {
+                        spawn {
+                            break;
+                        };
+                    }
+                }
+            }
+        "#,
+        "`break` can only be used inside a loop",
+    );
+}
+
+
 
