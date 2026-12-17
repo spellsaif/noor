@@ -69,3 +69,13 @@ Run tests or compile an optimized release binary:
 noor test
 noor build --release
 ```
+
+---
+
+## About & Motivation
+
+Noor was created by **Saif** ([GitHub](https://github.com/spellsaif) · [X @oxnanasi](https://x.com/oxnanasi)) out of a simple question: *can a systems language give you Rust-grade compile-time memory and data-race safety, zero-GC C performance, and deterministic cleanup—without `'a` lifetimes, `Pin`, or heavyweight ceremony?*
+
+Instead of fighting borrow-checker lifetimes across structs and async boundaries, Noor bets on **The Golden Simplification**: scoped `in`/`mut` borrows, non-escaping callbacks, generational `Pool<T>` / `Span` handles, and unified `scope`/`spawn` concurrency that compiles straight to clean C.
+
+*Built with AI-assisted engineering as a pair-programmer for compiler implementation, sanitizer testing, and documentation.*
