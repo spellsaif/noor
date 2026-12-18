@@ -582,7 +582,9 @@ fn differential_o3_restrict_vs_no_restrict_and_niche_handle_layout() {
         common::compile_c_file(&c_path, &bin_path, &c_code, None, Some("-O3"));
         let run = Command::new(&bin_path).output().expect("run diff bin");
         assert!(run.status.success());
-        String::from_utf8(run.stdout).expect("utf8 stdout")
+        String::from_utf8(run.stdout)
+            .expect("utf8 stdout")
+            .replace("\r\n", "\n")
     };
 
     let expected = "19\n39\n125\n14\n7\n0\n";

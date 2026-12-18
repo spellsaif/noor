@@ -130,7 +130,9 @@ pub fn run_tsan_ok(src: &str) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).expect("utf8 stdout")
+    String::from_utf8(out.stdout)
+        .expect("utf8 stdout")
+        .replace("\r\n", "\n")
 }
 
 #[allow(dead_code)]
@@ -143,5 +145,7 @@ pub fn run_asan_ok(src: &str) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    String::from_utf8(out.stdout).expect("utf8 stdout")
+    String::from_utf8(out.stdout)
+        .expect("utf8 stdout")
+        .replace("\r\n", "\n")
 }

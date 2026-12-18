@@ -382,7 +382,7 @@ fn asan_multi_file_imports_and_program_args() {
         .output()
         .expect("run multi-file binary");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout").replace("\r\n", "\n");
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(
         stdout,
@@ -541,7 +541,7 @@ fn asan_std_http_server_and_net_client_loopback() {
     compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run http loopback");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout").replace("\r\n", "\n");
     let _ = fs::remove_dir_all(&dir);
 
     assert!(stdout.contains("HTTP/1.1 200 OK\r\n"), "stdout:\n{stdout}");
@@ -655,7 +655,7 @@ fn asan_std_http_helpers() {
         "binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(out.trim(), "true\nfalse\n204\n302\n1");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -748,7 +748,7 @@ fn asan_std_json_parse_and_stringify() {
         "json binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(out.trim(), "5\n1\ntrue\ntrue\nbad-err");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -848,7 +848,7 @@ fn asan_async_net_loopback() {
         "async net binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(out.trim(), "ping\npong:ping");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -923,7 +923,7 @@ fn asan_std_path_time_and_fs() {
         "ptf binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(
         out.trim(),
         "hello.noor\nnoor\nhello\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nmkdir-dup-err\nrmdir-nonempty-err\nfalse\ntrue\ntrue\nb\nc.tar"
@@ -989,7 +989,7 @@ fn asan_std_io() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         "prompt:hello-world\n41\neof\n"
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "err1:err2\n");
@@ -1138,7 +1138,7 @@ fn asan_async_reactor_dynamic_fd_growth() {
         "async_fds binary failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "270\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "270\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
