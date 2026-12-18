@@ -29,6 +29,10 @@ jobs:
           cargo run -- run examples/concurrency.noor
           cargo run -- run examples/async_net.noor
           cargo run -- build --release examples/pool_graph.noor
+      - name: Dogfood task_tracker project (noor test & release build)
+        run: |
+          cargo build
+          (cd examples/task_tracker && "$OLDPWD/target/debug/noor" test && "$OLDPWD/target/debug/noor" build --release)
 
   macos:
     name: macOS (Unit + ASan/UBSan + Clang Examples)
@@ -37,19 +41,25 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Run full test suite (Unit + MinGW gcc -Wall -Wextra -Werror)
-        run: cargo test
-      - name: Run ASan/UBSan ownership, container & stdlib suites
+      - name: Run unit tests
+        run: cargo test --lib
+      - name: Run ASan/UBSan ownership, container, stdlib, fuzz & tooling suites
         run: |
           cargo test --test ownership
           cargo test --test containers
           cargo test --test stdlib_and_ffi
+          cargo test --test fuzz
+          cargo test --test tooling
       - name: Smoke-test CLI examples with Apple Clang
         run: |
           cargo run -- run --cc clang examples/hello.noor
           cargo run -- run --cc clang examples/concurrency.noor
           cargo run -- run --cc clang examples/async_net.noor
           cargo run -- build --release --cc clang examples/pool_graph.noor
+      - name: Dogfood task_tracker project (noor test & release build)
+        run: |
+          cargo build
+          (cd examples/task_tracker && "$OLDPWD/target/debug/noor" test --cc clang && "$OLDPWD/target/debug/noor" build --release --cc clang)
 
   windows:
     name: Windows (Unit + Win32 Threads + WSAPoll Async + MinGW)
@@ -67,6 +77,11 @@ jobs:
           cargo run -- run --cc gcc examples/concurrency.noor
           cargo run -- run --cc gcc examples/async_net.noor
           cargo run -- build --release --cc gcc examples/pool_graph.noor
+      - name: Dogfood task_tracker project (noor test & release build)
+        shell: bash
+        run: |
+          cargo build
+          (cd examples/task_tracker && "$OLDPWD/target/debug/noor.exe" test --cc gcc && "$OLDPWD/target/debug/noor.exe" build --release --cc gcc)
       - name: Smoke-test noor init, noor test, and std/path, std/time, std/fs on Windows
         shell: bash
         run: |
