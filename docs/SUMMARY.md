@@ -9,6 +9,7 @@
 - [Basics & Sized Numerics](basics.md)
 - [Structs, Enums & Pattern Matching](types-and-matching.md)
 - [Generics & Traits](generics-and-traits.md)
+- [How Noor Manages Memory (Visual Guide)](memory-model.md)
 - [Ownership & Borrowing](ownership.md)
 
 ---
