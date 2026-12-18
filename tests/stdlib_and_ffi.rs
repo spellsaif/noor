@@ -216,7 +216,7 @@ fn asan_file_io_raii_drop_and_question_mark_cleanup() {
             }}
             f.close();
 
-            mut f2 = File.open(path, "a")?;
+            mut f2 = File.open(path, "ab")?;
             let _n = f2.write_str("appended\n")?;
             f2.flush();
             // f2 closed deterministically via RAII drop on scope exit!
@@ -541,7 +541,7 @@ fn asan_std_http_server_and_net_client_loopback() {
     compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run http loopback");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout").replace("\r\r\n", "\r\n");
     let _ = fs::remove_dir_all(&dir);
 
     assert!(stdout.contains("HTTP/1.1 200 OK\r\n"), "stdout:\n{stdout}");
@@ -992,7 +992,7 @@ fn asan_std_io() {
         String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         "prompt:hello-world\n41\neof\n"
     );
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "err1:err2\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"), "err1:err2\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
