@@ -876,6 +876,11 @@ pub(super) fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program
         "    long long new_cap = (old_cap == 0LL) ? 16LL : (old_cap * 2LL);"
     )
     .unwrap();
+    writeln!(
+        out,
+        "    if (NOOR_UNLIKELY(new_cap <= 0LL)) noor_panic(\"out of memory\");"
+    )
+    .unwrap();
     writeln!(out, "    while (1) {{").unwrap();
     writeln!(
         out,

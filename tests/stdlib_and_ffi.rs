@@ -216,7 +216,7 @@ fn asan_file_io_raii_drop_and_question_mark_cleanup() {
             }}
             f.close();
 
-            mut f2 = File.open(path, "a")?;
+            mut f2 = File.open(path, "ab")?;
             let _n = f2.write_str("appended\n")?;
             f2.flush();
             // f2 closed deterministically via RAII drop on scope exit!
@@ -374,26 +374,15 @@ fn asan_multi_file_imports_and_program_args() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile multi-file program");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
     fs::write(&c_path, &c_code).expect("write out.c");
-    let cc = Command::new("clang")
-        .args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-O1"])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("clang compile");
-    assert!(
-        cc.status.success(),
-        "clang failed:\n{}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path)
         .args(["alpha-cli-arg-over-twenty-three-bytes!", "beta"])
         .output()
         .expect("run multi-file binary");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout").replace("\r\n", "\n");
     let _ = fs::remove_dir_all(&dir);
     assert_eq!(
         stdout,
@@ -547,28 +536,12 @@ fn asan_std_http_server_and_net_client_loopback() {
     assert!(disk_prog.functions.iter().any(|f| f.name == "main"));
 
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
     fs::write(&c_path, &c_code).expect("write out.c");
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-lpthread",
-        ])
-        .arg(&c_path)
-        .arg("-o")
-        .arg(&bin_path)
-        .output()
-        .expect("clang compile http loopback");
-    assert!(
-        cc.status.success(),
-        "clang failed:\n{}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run http loopback");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout").replace("\r\r\n", "\r\n");
     let _ = fs::remove_dir_all(&dir);
 
     assert!(stdout.contains("HTTP/1.1 200 OK\r\n"), "stdout:\n{stdout}");
@@ -673,34 +646,16 @@ fn asan_std_http_helpers() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/http helpers");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
     fs::write(&c_path, &c_code).expect("write out.c");
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-Wall",
-            "-Wextra",
-            "-pthread",
-            c_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke clang");
-    assert!(
-        cc.status.success(),
-        "clang failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run binary");
     assert!(
         run.status.success(),
         "binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(out.trim(), "true\nfalse\n204\n302\n1");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -784,33 +739,16 @@ fn asan_std_json_parse_and_stringify() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/json test");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
     fs::write(&c_path, &c_code).expect("write out.c");
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-Wall",
-            "-Wextra",
-            c_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke clang");
-    assert!(
-        cc.status.success(),
-        "clang failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run json binary");
     assert!(
         run.status.success(),
         "json binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(out.trim(), "5\n1\ntrue\ntrue\nbad-err");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -898,28 +836,10 @@ fn asan_async_net_loopback() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile async std/net test");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
-    fs::write(&c_path, c_code).expect("write out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
 
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-Wall",
-            "-Wextra",
-            "-pthread",
-            c_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke clang");
-    assert!(
-        cc.status.success(),
-        "clang failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path)
         .output()
         .expect("run async net binary");
@@ -928,7 +848,7 @@ fn asan_async_net_loopback() {
         "async net binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(out.trim(), "ping\npong:ping");
     let _ = fs::remove_dir_all(&dir);
 }
@@ -993,34 +913,17 @@ fn asan_std_path_time_and_fs() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile std path/time/fs test");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
-    fs::write(&c_path, c_code).expect("write out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
 
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-Wall",
-            "-Wextra",
-            c_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke clang");
-    assert!(
-        cc.status.success(),
-        "clang failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run ptf binary");
     assert!(
         run.status.success(),
         "ptf binary failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let out = String::from_utf8_lossy(&run.stdout);
+    let out = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
     assert_eq!(
         out.trim(),
         "hello.noor\nnoor\nhello\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nmkdir-dup-err\nrmdir-nonempty-err\nfalse\ntrue\ntrue\nb\nc.tar"
@@ -1062,27 +965,10 @@ fn asan_std_io() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/io test");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
-    fs::write(&c_path, c_code).expect("write out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
 
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-Wall",
-            "-Wextra",
-            c_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke clang");
-    assert!(
-        cc.status.success(),
-        "clang failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
 
     let mut child = Command::new(&bin_path)
         .stdin(Stdio::piped())
@@ -1103,10 +989,10 @@ fn asan_std_io() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         "prompt:hello-world\n41\neof\n"
     );
-    assert_eq!(String::from_utf8_lossy(&out.stderr), "err1:err2\n");
+    assert_eq!(String::from_utf8_lossy(&out.stderr).replace("\r\n", "\n"), "err1:err2\n");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1241,27 +1127,10 @@ fn asan_async_reactor_dynamic_fd_growth() {
 
     let c_code = noor::compile_file_to_c(&entry_path).expect("compile async_fds.noor");
     let c_path = dir.join("out.c");
-    let bin_path = dir.join("out.bin");
-    fs::write(&c_path, c_code).expect("write out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
 
-    let cc = Command::new("clang")
-        .args([
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            "-O1",
-            "-Wall",
-            "-Wextra",
-            c_path.to_str().unwrap(),
-            "-o",
-            bin_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("invoke clang");
-    assert!(
-        cc.status.success(),
-        "clang failed: {}",
-        String::from_utf8_lossy(&cc.stderr)
-    );
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
 
     let out = Command::new(&bin_path).output().expect("run async_fds binary");
     assert!(
@@ -1269,7 +1138,7 @@ fn asan_async_reactor_dynamic_fd_growth() {
         "async_fds binary failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "270\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "270\n");
     let _ = fs::remove_dir_all(&dir);
 }
 

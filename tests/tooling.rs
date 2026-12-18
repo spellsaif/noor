@@ -165,15 +165,17 @@ test "c_helper multiplies via declarative c_deps" {
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
     assert!(app_dir.join("noor.lock").is_file());
 
-    // 4. `noor test --asan`
+    // 4. `noor test --asan` (or `noor test` on Windows where MinGW lacks ASan)
+    let test_args: &[&str] = if cfg!(windows) { &["test"] } else { &["test", "--asan"] };
     let test_cmd = Command::new(noor_bin())
-        .args(["test", "--asan"])
+        .args(test_args)
         .current_dir(&app_dir)
         .output()
-        .expect("run noor test --asan");
+        .expect("run noor test");
     assert!(
         test_cmd.status.success(),
-        "noor test --asan failed: {}",
+        "noor {:?} failed: {}",
+        test_args,
         String::from_utf8_lossy(&test_cmd.stderr)
     );
     let test_out = String::from_utf8_lossy(&test_cmd.stdout);

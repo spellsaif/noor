@@ -958,6 +958,128 @@ fn asan_tsan_atomic_edge_cases_cas_loop_structs_and_async_drop() {
     assert_eq!(run_tsan_ok(src), expected);
 }
 
+#[test]
+fn asan_tsan_drop_tracker_exact_drop_invariants() {
+    let src = r#"
+        struct DropTracker {
+            id: Int,
+            live: Shared<AtomicInt>,
+        }
+
+        impl DropTracker {
+            fun new(id: Int, in live: Shared<AtomicInt>) DropTracker {
+                live.with(fun(a) { a.fetch_add(1); });
+                return DropTracker { id: id, live: live.clone() };
+            }
+
+            fun drop(mut self) {
+                self.live.with(fun(a) { a.fetch_sub(1); });
+            }
+        }
+
+        struct WeakNode {
+            tracker: DropTracker,
+            peer: Option<Weak<WeakNode>>,
+        }
+
+        fun live_count(in live: Shared<AtomicInt>) Int {
+            mut n = 0;
+            live.with(fun(a) { n = a.load(); });
+            return n;
+        }
+
+        fun maybe_fail(flag: Bool) Result<Int, String> {
+            if flag {
+                return Err("fail");
+            }
+            return Ok(10);
+        }
+
+        fun test_try_early_return(in live: Shared<AtomicInt>, flag: Bool) Result<Int, String> {
+            let t1 = DropTracker.new(1, live);
+            let t2 = DropTracker.new(2, live);
+            let v = maybe_fail(flag)?;
+            return Ok(v + t1.id + t2.id);
+        }
+
+        task fun loser_with_tracker(move t: DropTracker) {
+            wait Task.sleep_ms(100);
+            let _ = t.id;
+        }
+
+        task fun fast_winner() {
+            wait Task.yield_now();
+        }
+
+        fun test_containers_and_cycles(in live: Shared<AtomicInt>) {
+            // Map overwrite + remove
+            mut m = Map<Int, DropTracker>.new();
+            m.insert(1, DropTracker.new(10, live));
+            m.insert(1, DropTracker.new(11, live));
+            m.insert(2, DropTracker.new(12, live));
+            let _ = m.remove(1);
+
+            // Pool insert + remove + slot reuse
+            mut p = Pool<DropTracker>.new();
+            let h1 = p.insert(DropTracker.new(20, live));
+            let h2 = p.insert(DropTracker.new(21, live));
+            let _ = p.remove(h1);
+            let _ = p.insert(DropTracker.new(22, live));
+            let _ = p.remove(h2);
+
+            // Shared/Weak cycle-free drop
+            let s1 = Shared.new(WeakNode { tracker: DropTracker.new(30, live), peer: None });
+            let w1 = s1.downgrade();
+            let s2 = Shared.new(WeakNode { tracker: DropTracker.new(31, live), peer: Some(move w1) });
+            s2.with(fun(n) { let _ = n.tracker.id; });
+        }
+
+        fun main() {
+            let live = Shared.new(AtomicInt.new(0));
+
+            // 1. ? early return vs Ok return
+            let _ = test_try_early_return(live, true);
+            println(live_count(live));
+            let _ = test_try_early_return(live, false);
+            println(live_count(live));
+
+            // 2. break/continue inside scope + loop
+            for i in 0..4 {
+                let outer_t = DropTracker.new(i, live);
+                scope {
+                    spawn {
+                        let inner_t = DropTracker.new(i + 100, live);
+                        let _ = inner_t.id;
+                    };
+                }
+                if i == 1 {
+                    let _ = outer_t.id;
+                    continue;
+                }
+                if i == 2 {
+                    let _ = outer_t.id;
+                    break;
+                }
+                let _ = outer_t.id;
+            }
+            println(live_count(live));
+
+            // 3. Task.select cancellation
+            let winner = Task.run(Task.select(fast_winner(), loser_with_tracker(DropTracker.new(99, live))));
+            println(winner);
+            println(live_count(live));
+
+            // 4. Map overwrites, Pool reuse, and Shared/Weak
+            test_containers_and_cycles(live);
+            println(live_count(live));
+        }
+    "#;
+    let expected = "0\n0\n0\n0\n0\n0\n";
+    assert_eq!(run_asan_ok(src), expected);
+    assert_eq!(run_tsan_ok(src), expected);
+}
+
+
 
 
 

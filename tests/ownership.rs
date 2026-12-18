@@ -1270,7 +1270,7 @@ fn asan_task_spawn_and_select() {
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1\n2");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim(), "1\n2");
 }
 
 #[test]
@@ -1342,7 +1342,7 @@ fn asan_sized_numerics_and_as_casts() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim(),
         "1000000\n-128\n250\n-32000\n11\n5\n8999999995\n2\n258\ntrue"
     );
 }
@@ -1475,7 +1475,7 @@ fn asan_audit_async_try_match_and_sized_containers() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim(),
         "16\nfailed-with:49\n200\n77\n2"
     );
 }
@@ -1615,7 +1615,7 @@ fn asan_optional_sugar_if_let_and_null_coalesce() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout).trim(),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n").trim(),
         "10\n41\n40\n42\n7\n42\nres-err-branch\n41\n99\n5\n41\n40\n41\n40\n5\n42\n41\n40\n77"
     );
 }

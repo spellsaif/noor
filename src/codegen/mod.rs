@@ -525,7 +525,17 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                 writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.enums[eid.0].c_name).unwrap();
             }
             TypeDecl::List(lid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.lists[lid.0].c_name).unwrap();
+                if let Some(canon) = canonical_list_for(*lid, program) {
+                    writeln!(
+                        out,
+                        "#define noor_drop_{0} noor_drop_{1}",
+                        program.lists[lid.0].c_name,
+                        program.lists[canon.0].c_name
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.lists[lid.0].c_name).unwrap();
+                }
             }
             TypeDecl::Map(mid) => {
                 writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.maps[mid.0].c_name).unwrap();
