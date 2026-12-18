@@ -9,6 +9,10 @@ impl<'a> LowerCtx<'a> {
                 let (root, _) = self.extract_root_for_assign(base)?;
                 Some((root, true))
             }
+            TypedExprKind::PoolGet { pool, .. } => {
+                let (root, _) = self.extract_root_for_assign(pool)?;
+                Some((root, true))
+            }
             _ => None,
         }
     }

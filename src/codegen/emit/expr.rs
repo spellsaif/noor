@@ -54,6 +54,15 @@ pub(in crate::codegen) fn emit_place_addr(expr: &IrExpr, program: &IrProgram) ->
             let idx_c = emit_expr(index, program);
             format!("noor_list_at_{lc}({ptr_c}, {idx_c})")
         }
+        IrExprKind::PoolGet { pool, handle } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr_c = emit_place_or_temp_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            format!("noor_pool_ptr_{pc}({ptr_c}, {h_c})")
+        }
         _ => format!("&{}", emit_lvalue(expr, program)),
     }
 }
