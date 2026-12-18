@@ -54,6 +54,10 @@ enum Mode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
+    if args.len() == 2 && matches!(args[1].as_str(), "--version" | "-V" | "version") {
+        println!("noor {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let error_format = args
         .windows(2)
         .find_map(|w| (w[0] == "--error-format").then_some(w[1].as_str()))
@@ -84,7 +88,7 @@ fn main() -> ExitCode {
 fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Option<String>), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} init [dir]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]\n  {0} build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} test [--asan] [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
+            "Usage:\n  {0} --version | -V\n  {0} init [dir]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]\n  {0} build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} test [--asan] [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
             args[0]
         )
     };

@@ -36,7 +36,7 @@ The compiler binary is at `target/release/noor` (add it to your `PATH` or run it
 
 ### Prebuilt Releases & VS Code Extension
 
-- **Binaries:** Prebuilt archives on [GitHub Releases](https://github.com/spellsaif/noor/releases) *(Coming Soon)*.
+- **Binaries:** Download prebuilt archives from [GitHub Releases](https://github.com/spellsaif/noor/releases).
 - **Editor Support (VS Code):** Install the `vscode/` extension for Noor syntax highlighting, snippets, and theme-aware `.noor` file icons:
   ```bash
   mkdir -p ~/.vscode/extensions
