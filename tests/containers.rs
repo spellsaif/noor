@@ -573,25 +573,13 @@ fn differential_o3_restrict_vs_no_restrict_and_niche_handle_layout() {
         let pid = std::process::id();
         let dir = std::env::temp_dir();
         let c_path = dir.join(format!("noor_diff_{pid}_{id}.c"));
-        let bin_path = dir.join(format!("noor_diff_{pid}_{id}.bin"));
+        let bin_path = dir.join(format!("noor_diff_{pid}_{id}.{}", common::exe_ext()));
         let _guard = TempFiles {
             c_path: c_path.clone(),
             bin_path: bin_path.clone(),
         };
         fs::write(&c_path, &c_code).expect("write diff C");
-        let cc = Command::new("clang")
-            .args(["-O3", "-Wall", "-Wextra", "-Werror"])
-            .arg(&c_path)
-            .arg("-o")
-            .arg(&bin_path)
-            .arg("-lpthread")
-            .output()
-            .expect("invoke clang -O3");
-        assert!(
-            cc.status.success(),
-            "clang -O3 failed:\n{}",
-            String::from_utf8_lossy(&cc.stderr)
-        );
+        common::compile_c_file(&c_path, &bin_path, &c_code, None, Some("-O3"));
         let run = Command::new(&bin_path).output().expect("run diff bin");
         assert!(run.status.success());
         String::from_utf8(run.stdout).expect("utf8 stdout")
