@@ -184,3 +184,40 @@ code, pre {
 .coal .hljs-comment,
 .navy .hljs-comment,
 .ayu .hljs-comment { color: #8b949e; font-style: italic; }
+
+/* Theme-adaptive SVG memory diagrams */
+.noor-diagram {
+  margin: 1.5rem 0;
+  padding: 1rem;
+  border: 1px solid var(--table-border-color);
+  border-radius: 10px;
+  overflow-x: auto;
+}
+
+.light .noor-diagram,
+.rust .noor-diagram {
+  background: #fafafa;
+  color: #111111;
+}
+
+.coal .noor-diagram,
+.navy .noor-diagram,
+.ayu .noor-diagram {
+  background: #0a0a0d;
+  color: #f4f4f5;
+}
+
+.noor-diagram svg {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+  font-family: var(--mono-font);
+}
+
+.noor-diagram figcaption {
+  margin-top: 0.65rem;
+  text-align: center;
+  font-size: 0.85rem;
+  opacity: 0.78;
+}
