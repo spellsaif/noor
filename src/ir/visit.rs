@@ -15,6 +15,7 @@ pub fn find_in_expr<T>(
         | IrExprKind::Println { arg: base }
         | IrExprKind::Assert { cond: base, .. }
         | IrExprKind::StringLen { expr: base }
+        | IrExprKind::StringTrim { s: base }
         | IrExprKind::ListLen { expr: base }
         | IrExprKind::SpanStart { expr: base }
         | IrExprKind::SpanLen { expr: base }
@@ -66,6 +67,10 @@ pub fn find_in_expr<T>(
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }
         | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringContains { s: left, arg: right }
+        | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringEndsWith { s: left, arg: right }
+        | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::SpanNew { start: left, len: right }
         | IrExprKind::PtrOffset { ptr: left, bytes: right }
         | IrExprKind::PtrWriteByte { ptr: left, byte: right }

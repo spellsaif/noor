@@ -16,6 +16,14 @@ fun main() {
     let s = Span { start: 7, len: 4 };
     println(greeting.slice(s));    // "Noor"
 
+    // Search, prefix/suffix, trim, and split
+    println(greeting.contains("Noor"));      // true
+    println(greeting.starts_with("Hello"));  // true
+    println(greeting.ends_with("!"));        // true
+    println("  hi  ".trim());                // "hi"
+    let parts = "a,b,c".split(",");
+    println(parts.len());                    // 3
+
     // Convert numbers to String
     println(42.to_string());
 

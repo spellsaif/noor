@@ -73,7 +73,9 @@ Zero-dependency JSON parser and serializer using `Span` slicing.
 - `val.as_bool(in self) Option<Bool>`
 - `val.as_int(in self) Option<Int>`
 - `val.as_str(in self) Option<String>`
+- `val.has_field(in self, in key: String) Bool`
 - `val.with_field(in self, in key: String, f: fun(in JsonValue))`
+- `val.with_array(in self, f: fun(in List<JsonValue>))`
 - `val.to_string(in self) String`
 
 ### Functions

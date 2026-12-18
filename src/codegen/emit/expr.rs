@@ -246,6 +246,31 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let sp_c = emit_expr(span, program);
             format!("noor_str_slice({ptr}, {sp_c})")
         }
+        IrExprKind::StringContains { s, arg } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let arg_ptr = emit_place_or_temp_addr(arg, program);
+            format!("noor_str_contains({ptr}, {arg_ptr})")
+        }
+        IrExprKind::StringStartsWith { s, arg } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let arg_ptr = emit_place_or_temp_addr(arg, program);
+            format!("noor_str_starts_with({ptr}, {arg_ptr})")
+        }
+        IrExprKind::StringEndsWith { s, arg } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let arg_ptr = emit_place_or_temp_addr(arg, program);
+            format!("noor_str_ends_with({ptr}, {arg_ptr})")
+        }
+        IrExprKind::StringTrim { s } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            format!("noor_str_trim({ptr})")
+        }
+        IrExprKind::StringSplit { s, arg, list_id } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let arg_ptr = emit_place_or_temp_addr(arg, program);
+            let lc = &program.lists[list_id.0].c_name;
+            format!("noor_str_split_{lc}({ptr}, {arg_ptr})")
+        }
         IrExprKind::ArenaNew => "noor_arena_new()".to_string(),
         IrExprKind::ArenaAllocStr { arena, s } => {
             let a_c = emit_expr(arena, program);

@@ -105,6 +105,10 @@ impl TcpStream {
             }
         }
     }
+
+    fun drop(mut self) {
+        self.close();
+    }
 }
 
 impl TcpListener {
@@ -161,6 +165,10 @@ impl TcpListener {
             }
         }
     }
+
+    fun drop(mut self) {
+        self.close();
+    }
 }
 
 struct AsyncTcpStream {
@@ -173,6 +181,9 @@ struct AsyncTcpListener {
 
 impl AsyncTcpStream {
     fun connect(in host: String, port: Int) Result<AsyncTcpStream, String> {
+        if port < 0 || port > 65535 {
+            return Err("port out of range (expected 0..=65535)");
+        }
         mut fd = -1;
         host.with_cstr(fun(c_host) {
             unsafe {
@@ -197,10 +208,17 @@ impl AsyncTcpStream {
             }
         }
     }
+
+    fun drop(mut self) {
+        self.close();
+    }
 }
 
 impl AsyncTcpListener {
     fun bind(in host: String, port: Int) Result<AsyncTcpListener, String> {
+        if port < 0 || port > 65535 {
+            return Err("port out of range (expected 0..=65535)");
+        }
         mut fd = -1;
         host.with_cstr(fun(c_host) {
             unsafe {
@@ -235,6 +253,10 @@ impl AsyncTcpListener {
                 noor_net_tcp_close(fd);
             }
         }
+    }
+
+    fun drop(mut self) {
+        self.close();
     }
 }
 

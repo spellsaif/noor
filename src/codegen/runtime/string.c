@@ -130,3 +130,51 @@ NOOR_UNUSED static inline noor_String noor_int_to_string(long long v) {
     return noor_str_from_bytes(buf + pos, (unsigned long long)(32 - pos));
 }
 
+NOOR_UNUSED static inline _Bool noor_str_contains(const noor_String *s, const noor_String *sub) {
+    long long slen = noor_str_len(s);
+    long long sublen = noor_str_len(sub);
+    if (sublen == 0LL) return 1;
+    if (sublen > slen) return 0;
+    const char *sp = noor_str_ptr(s);
+    const char *subp = noor_str_ptr(sub);
+    for (long long i = 0LL; i <= slen - sublen; i++) {
+        if (memcmp(sp + i, subp, (noor_usize)sublen) == 0) return 1;
+    }
+    return 0;
+}
+
+NOOR_UNUSED static inline _Bool noor_str_starts_with(const noor_String *s, const noor_String *prefix) {
+    long long slen = noor_str_len(s);
+    long long plen = noor_str_len(prefix);
+    if (plen == 0LL) return 1;
+    if (plen > slen) return 0;
+    return memcmp(noor_str_ptr(s), noor_str_ptr(prefix), (noor_usize)plen) == 0 ? 1 : 0;
+}
+
+NOOR_UNUSED static inline _Bool noor_str_ends_with(const noor_String *s, const noor_String *suffix) {
+    long long slen = noor_str_len(s);
+    long long xlen = noor_str_len(suffix);
+    if (xlen == 0LL) return 1;
+    if (xlen > slen) return 0;
+    return memcmp(noor_str_ptr(s) + (slen - xlen), noor_str_ptr(suffix), (noor_usize)xlen) == 0 ? 1 : 0;
+}
+
+NOOR_UNUSED static inline noor_String noor_str_trim(const noor_String *s) {
+    long long n = noor_str_len(s);
+    const char *sp = noor_str_ptr(s);
+    long long start = 0LL;
+    while (start < n) {
+        char c = sp[start];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') start++;
+        else break;
+    }
+    long long end = n;
+    while (end > start) {
+        char c = sp[end - 1LL];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') end--;
+        else break;
+    }
+    return noor_str_from_bytes(sp + start, (unsigned long long)(end - start));
+}
+
+

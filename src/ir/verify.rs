@@ -233,6 +233,7 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         | IrExprKind::Println { arg: base }
         | IrExprKind::Assert { cond: base, .. }
         | IrExprKind::StringLen { expr: base }
+        | IrExprKind::StringTrim { s: base }
         | IrExprKind::IntToString { expr: base }
         | IrExprKind::ListLen { expr: base } => verify_expr(base, program, ctx)?,
         IrExprKind::Await { future, future_id }
@@ -284,6 +285,10 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }
         | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringContains { s: left, arg: right }
+        | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringEndsWith { s: left, arg: right }
+        | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right }
         | IrExprKind::PtrOffset { ptr: left, bytes: right }
         | IrExprKind::PtrWriteByte { ptr: left, byte: right }

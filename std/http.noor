@@ -110,7 +110,11 @@ fun parse_nonneg_int(in s: String) Option<Int> {
         if b < 48 || b > 57 {
             return None;
         }
-        acc = acc * 10 + (b - 48);
+        let digit = b - 48;
+        if acc > (9223372036854775807 - digit) / 10 {
+            return None;
+        }
+        acc = acc * 10 + digit;
         i += 1;
     }
     return Some(acc);
@@ -318,7 +322,7 @@ fun format_http_response(in resp: Response) String {
 impl Server {
     fun bind(in host: String, port: Int) Result<Server, String> {
         let listener = net.TcpListener.bind(host, port)?;
-        return Ok(Server { listener: listener });
+        return Ok(Server { listener: move listener });
     }
 
     fun local_port(in self) Result<Int, String> {

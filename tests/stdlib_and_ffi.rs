@@ -1142,3 +1142,95 @@ fn asan_async_reactor_dynamic_fd_growth() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn asan_string_helpers_and_stdlib_audit_fixes() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_audit_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("std_audit.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/net";
+            import "std/json";
+            import "std/path";
+
+            task fun async_str_check() Int {
+                let s = "  alpha::beta::gamma  ".trim();
+                let parts = s.split("::");
+                wait Task.yield_now();
+                return parts.len();
+            }
+
+            fun main() {
+                // 1. String helpers (SSO & heap)
+                let long = "hello_noor_long_heap_string_over_23_bytes!";
+                println(long.contains("long_heap"));
+                println(long.contains("missing"));
+                println(long.starts_with("hello_noor"));
+                println(long.ends_with("23_bytes!"));
+                println("".contains(""));
+                println("  \t  noor_trimmed_long_heap_string_over_23_bytes! \r\n ".trim());
+
+                let csv = "one,two,,four";
+                let parts = csv.split(",");
+                println(parts.len());
+                println(parts[0]);
+                println(parts[2]);
+                println(parts[3]);
+                println(Task.run(async_str_check()));
+
+                // 2. std/net async port validation + RAII drop without .close()
+                if let Err(_) = net.AsyncTcpListener.bind("127.0.0.1", -1) {
+                    println("bad-bind-port");
+                }
+                if let Err(_) = net.AsyncTcpStream.connect("127.0.0.1", 70000) {
+                    println("bad-conn-port");
+                }
+                if let Ok(_l) = net.TcpListener.bind("127.0.0.1", 0) {
+                    println("raii-listener-ok");
+                }
+
+                // 3. std/json has_field, with_array, and Int64 overflow guard
+                if let Ok(v) = json.parse("{\"ok\":true,\"arr\":[10,20,30]}") {
+                    println(v.has_field("ok"));
+                    println(v.has_field("nope"));
+                    v.with_field("arr", fun(a) {
+                        a.with_array(fun(items) {
+                            println(items.len());
+                        });
+                    });
+                }
+                if let Err(_) = json.parse("99999999999999999999999999") {
+                    println("json-overflow-caught");
+                }
+
+                // 4. std/path drive root parent
+                println(path.parent("C:\\"));
+                println(path.parent("C:\\foo"));
+            }
+        "#,
+    )
+    .expect("write std_audit.noor");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std_audit.noor");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std_audit");
+    assert!(
+        out.status.success(),
+        "std_audit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        stdout,
+        "true\nfalse\ntrue\ntrue\ntrue\nnoor_trimmed_long_heap_string_over_23_bytes!\n4\none\n\nfour\n3\nbad-bind-port\nbad-conn-port\nraii-listener-ok\ntrue\nfalse\n3\njson-overflow-caught\nC:\\\nC:\\\n"
+    );
+}
+
+

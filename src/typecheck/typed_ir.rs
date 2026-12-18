@@ -663,6 +663,26 @@ pub enum TypedExprKind {
         s: Box<TypedExpr>,
         span: Box<TypedExpr>,
     },
+    StringContains {
+        s: Box<TypedExpr>,
+        arg: Box<TypedExpr>,
+    },
+    StringStartsWith {
+        s: Box<TypedExpr>,
+        arg: Box<TypedExpr>,
+    },
+    StringEndsWith {
+        s: Box<TypedExpr>,
+        arg: Box<TypedExpr>,
+    },
+    StringTrim {
+        s: Box<TypedExpr>,
+    },
+    StringSplit {
+        s: Box<TypedExpr>,
+        arg: Box<TypedExpr>,
+        list_id: ListId,
+    },
     ArenaNew,
     ArenaAllocStr {
         arena: Box<TypedExpr>,
