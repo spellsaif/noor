@@ -37,7 +37,6 @@ fun greet() {
     <line x1="360" y1="38" x2="360" y2="82" stroke="currentColor" stroke-width="1" stroke-dasharray="4 3"/>
     <text x="35" y="65" fill="currentColor" font-size="13">inline bytes: ['n','o','o','r', 0, ... 23 bytes]</text>
     <text x="372" y="65" fill="currentColor" font-size="12">flag/len = 4</text>
-
     <text x="20" y="114" fill="currentColor" font-size="13" font-weight="700">Heap String (&gt; 23 bytes) — freed deterministically on drop()</text>
     <rect x="20" y="128" width="320" height="44" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <line x1="125" y1="128" x2="125" y2="172" stroke="currentColor" stroke-width="1"/>
@@ -45,7 +44,6 @@ fun greet() {
     <text x="48" y="155" fill="currentColor" font-size="13">ptr</text>
     <text x="152" y="155" fill="currentColor" font-size="13">len: 38</text>
     <text x="248" y="155" fill="currentColor" font-size="13">cap: 64</text>
-
     <line x1="340" y1="150" x2="418" y2="150" stroke="currentColor" stroke-width="1.5"/>
     <polygon points="418,145 428,150 418,155" fill="currentColor"/>
     <rect x="430" y="128" width="265" height="44" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
@@ -92,16 +90,13 @@ fun main() {
     <text x="36" y="96" fill="currentColor" font-size="12">1. Lends mut downward</text>
     <text x="36" y="118" fill="currentColor" font-size="12">2. Callee finishes</text>
     <text x="36" y="140" fill="currentColor" font-size="12">3. Drops user at exit</text>
-
     <line x1="220" y1="84" x2="295" y2="84" stroke="currentColor" stroke-width="1.5"/>
     <polygon points="295,79 305,84 295,89" fill="currentColor"/>
     <text x="232" y="74" fill="currentColor" font-size="11">mut borrow</text>
-
     <rect x="308" y="34" width="180" height="96" rx="8" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <text x="322" y="60" fill="currentColor" font-size="13" font-weight="700">Callee / Callback</text>
     <text x="322" y="84" fill="currentColor" font-size="12">T * restrict ptr</text>
     <text x="322" y="106" fill="currentColor" font-size="12">Cannot store/return</text>
-
     <rect x="520" y="34" width="180" height="96" rx="8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="5 4"/>
     <text x="536" y="60" fill="currentColor" font-size="13" font-weight="700">Blocked by Compiler</text>
     <text x="536" y="84" fill="currentColor" font-size="12">X  return &amp;user</text>
@@ -142,21 +137,16 @@ fun process(send_it: Bool, move tx: Sender<String>) {
     <rect x="20" y="24" width="175" height="52" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <text x="34" y="47" fill="currentColor" font-size="12" font-weight="700">let msg = ...</text>
     <text x="34" y="65" fill="currentColor" font-size="12">__drop_msg = 1</text>
-
     <line x1="195" y1="50" x2="245" y2="35" stroke="currentColor" stroke-width="1.5"/>
     <line x1="195" y1="50" x2="245" y2="98" stroke="currentColor" stroke-width="1.5"/>
-
     <rect x="248" y="12" width="210" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <text x="262" y="34" fill="currentColor" font-size="12">if send_it: tx.send(move msg)</text>
     <text x="262" y="51" fill="currentColor" font-size="12">__drop_msg = 0  (moved)</text>
-
     <rect x="248" y="76" width="210" height="48" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <text x="262" y="98" fill="currentColor" font-size="12">else: untouched</text>
     <text x="262" y="115" fill="currentColor" font-size="12">__drop_msg = 1  (still live)</text>
-
     <line x1="458" y1="36" x2="508" y2="64" stroke="currentColor" stroke-width="1.5"/>
     <line x1="458" y1="100" x2="508" y2="64" stroke="currentColor" stroke-width="1.5"/>
-
     <rect x="510" y="34" width="190" height="60" rx="6" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <text x="524" y="58" fill="currentColor" font-size="12" font-weight="700">Scope Exit / ? / break</text>
     <text x="524" y="78" fill="currentColor" font-size="12">if (__drop_msg) drop(&amp;msg)</text>
@@ -203,7 +193,6 @@ fun main() {
     <text x="38" y="56" fill="currentColor" font-size="12">idx: u32 = 1</text>
     <text x="148" y="56" fill="currentColor" font-size="12">gen: u32 = 2</text>
     <text x="266" y="56" fill="currentColor" font-size="12">(gen == 0 is reserved for None)</text>
-
     <text x="20" y="96" fill="currentColor" font-size="12" font-weight="700">1. slots[] (sparse indirection + generation check)</text>
     <rect x="20" y="106" width="210" height="34" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <rect x="230" y="106" width="210" height="34" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
@@ -211,7 +200,6 @@ fun main() {
     <text x="32" y="128" fill="currentColor" font-size="11">[0] gen:1 -&gt; dense:0</text>
     <text x="242" y="128" fill="currentColor" font-size="11">[1] gen:2 -&gt; dense:1</text>
     <text x="452" y="128" fill="currentColor" font-size="11">[2] FREE (next: -1)</text>
-
     <text x="20" y="166" fill="currentColor" font-size="12" font-weight="700">2. values[] (tightly packed, zero holes) &amp; 3. dense_to_slot[]</text>
     <rect x="20" y="176" width="210" height="34" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <rect x="230" y="176" width="210" height="34" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
@@ -258,7 +246,6 @@ fun main() {
     <text x="46" y="56" fill="currentColor" font-size="12">Token #1</text>
     <text x="200" y="56" fill="currentColor" font-size="12">Token #2</text>
     <text x="360" y="56" fill="currentColor" font-size="12">free space ---&gt; (bump ptr)</text>
-
     <text x="20" y="96" fill="currentColor" font-size="12" font-weight="700">Span { start: 4, len: 4 } into String "let noor = 1;"</text>
     <rect x="20" y="104" width="190" height="30" rx="5" fill="none" stroke="currentColor" stroke-width="1.5"/>
     <text x="32" y="124" fill="currentColor" font-size="12">start: 4 | len: 4</text>
