@@ -541,7 +541,7 @@ fn asan_std_http_server_and_net_client_loopback() {
     compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
     let run = Command::new(&bin_path).output().expect("run http loopback");
     assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
-    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout").replace("\r\n", "\n");
+    let stdout = String::from_utf8(run.stdout).expect("utf8 stdout");
     let _ = fs::remove_dir_all(&dir);
 
     assert!(stdout.contains("HTTP/1.1 200 OK\r\n"), "stdout:\n{stdout}");
