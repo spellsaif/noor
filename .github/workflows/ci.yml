@@ -22,7 +22,7 @@ jobs:
       - name: Run integration sanitizer suites at -O2
         env:
           NOOR_TEST_OPT: -O2
-        run: cargo test --test ownership --test containers --test concurrency --test stdlib_and_ffi
+        run: cargo test --test ownership --test containers --test concurrency --test stdlib_and_ffi --test memory_audit
       - name: Smoke-test CLI (bundled TCC dev run & clang -O3 release build)
         run: |
           cargo run -- run examples/hello.noor
@@ -48,6 +48,7 @@ jobs:
           cargo test --test ownership
           cargo test --test containers
           cargo test --test stdlib_and_ffi
+          cargo test --test memory_audit
           cargo test --test fuzz
           cargo test --test tooling
       - name: Smoke-test CLI examples with Apple Clang
