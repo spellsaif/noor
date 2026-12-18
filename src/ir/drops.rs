@@ -529,6 +529,7 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
             typed_expr_has_try(left) || typed_expr_has_try(right)
         }
         TypedExprKind::StringLen { expr: e }
+        | TypedExprKind::StringTrim { s: e }
         | TypedExprKind::ListLen { expr: e }
         | TypedExprKind::ListPop { list: e, .. }
         | TypedExprKind::FieldAccess { base: e, .. }
@@ -571,6 +572,10 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
         | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
         | TypedExprKind::StringSlice { s: a, span: b }
+        | TypedExprKind::StringContains { s: a, arg: b }
+        | TypedExprKind::StringStartsWith { s: a, arg: b }
+        | TypedExprKind::StringEndsWith { s: a, arg: b }
+        | TypedExprKind::StringSplit { s: a, arg: b, .. }
         | TypedExprKind::AtomicIntStore { atom: a, val: b }
         | TypedExprKind::AtomicIntSwap { atom: a, val: b }
         | TypedExprKind::AtomicIntFetchAdd { atom: a, delta: b }

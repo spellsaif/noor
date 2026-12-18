@@ -56,6 +56,81 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::String,
                     });
                 }
+                "trim" => {
+                    if !method_type_args.is_empty() || !args.is_empty() {
+                        return Err(err(span, "`String.trim` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringTrim {
+                            s: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                "contains" | "starts_with" | "ends_with" | "split" => {
+                    if !method_type_args.is_empty() {
+                        return Err(err(
+                            span,
+                            &format!("`String.{method}` does not take type arguments"),
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        &format!("String.{method}"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "s".to_string(),
+                            ty: Type::String,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let str_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    match method {
+                        "contains" => {
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::StringContains {
+                                    s: Box::new(typed_receiver),
+                                    arg: Box::new(str_arg),
+                                },
+                                ty: Type::Bool,
+                            });
+                        }
+                        "starts_with" => {
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::StringStartsWith {
+                                    s: Box::new(typed_receiver),
+                                    arg: Box::new(str_arg),
+                                },
+                                ty: Type::Bool,
+                            });
+                        }
+                        "ends_with" => {
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::StringEndsWith {
+                                    s: Box::new(typed_receiver),
+                                    arg: Box::new(str_arg),
+                                },
+                                ty: Type::Bool,
+                            });
+                        }
+                        "split" => {
+                            let list_id = self.mono.instantiate_list(Type::String);
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::StringSplit {
+                                    s: Box::new(typed_receiver),
+                                    arg: Box::new(str_arg),
+                                    list_id,
+                                },
+                                ty: Type::List(list_id),
+                            });
+                        }
+                        _ => unreachable!(),
+                    }
+                }
                 "byte_at" => {
                     let mut typed_args = self.check_call_args(
                         "String.byte_at",

@@ -109,7 +109,11 @@ impl ParserState {
         while self.pos < self.len {
             let b = self.src.byte_at(self.pos);
             if b >= 48 && b <= 57 {
-                val = val * 10 + (b - 48);
+                let digit = b - 48;
+                if val > (9223372036854775807 - digit) / 10 {
+                    return Err("JSON integer overflow at offset " + start.to_string());
+                }
+                val = val * 10 + digit;
                 digits += 1;
                 self.pos += 1;
             } else {
@@ -330,6 +334,20 @@ impl JsonValue {
         }
     }
 
+    fun has_field(in self, in key: String) Bool {
+        match self.clone() {
+            case JsonValue.Object(obj) {
+                for field in obj {
+                    if field.key == key {
+                        return true;
+                    }
+                }
+            }
+            case _ {}
+        }
+        return false;
+    }
+
     fun with_field(in self, in key: String, f: fun(in JsonValue)) {
         match self.clone() {
             case JsonValue.Object(obj) {
@@ -339,6 +357,15 @@ impl JsonValue {
                         return;
                     }
                 }
+            }
+            case _ {}
+        }
+    }
+
+    fun with_array(in self, f: fun(in List<JsonValue>)) {
+        match self.clone() {
+            case JsonValue.Array(items) {
+                f(items);
             }
             case _ {}
         }

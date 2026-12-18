@@ -396,6 +396,26 @@ pub enum IrExprKind {
         s: Box<IrExpr>,
         span: Box<IrExpr>,
     },
+    StringContains {
+        s: Box<IrExpr>,
+        arg: Box<IrExpr>,
+    },
+    StringStartsWith {
+        s: Box<IrExpr>,
+        arg: Box<IrExpr>,
+    },
+    StringEndsWith {
+        s: Box<IrExpr>,
+        arg: Box<IrExpr>,
+    },
+    StringTrim {
+        s: Box<IrExpr>,
+    },
+    StringSplit {
+        s: Box<IrExpr>,
+        arg: Box<IrExpr>,
+        list_id: ListId,
+    },
     ArenaNew,
     ArenaAllocStr {
         arena: Box<IrExpr>,

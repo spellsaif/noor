@@ -760,6 +760,49 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
         writeln!(out, "}}").unwrap();
     }
 
+    if l.elem_ty == Type::String {
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{lc} noor_str_split_{lc}(const noor_String *s, const noor_String *sep) {{"
+        )
+        .unwrap();
+        writeln!(out, "    noor_{lc} out = noor_list_new_{lc}();").unwrap();
+        writeln!(out, "    long long slen = noor_str_len(s);").unwrap();
+        writeln!(out, "    long long seplen = noor_str_len(sep);").unwrap();
+        writeln!(out, "    const char *sp = noor_str_ptr(s);").unwrap();
+        writeln!(out, "    if (seplen == 0LL) {{").unwrap();
+        writeln!(
+            out,
+            "        noor_list_push_{lc}(&out, noor_str_from_bytes(sp, (unsigned long long)slen));"
+        )
+        .unwrap();
+        writeln!(out, "        return out;").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    const char *sepp = noor_str_ptr(sep);").unwrap();
+        writeln!(out, "    long long start = 0LL;").unwrap();
+        writeln!(out, "    long long pos = 0LL;").unwrap();
+        writeln!(out, "    while (pos + seplen <= slen) {{").unwrap();
+        writeln!(out, "        if (memcmp(sp + pos, sepp, (noor_usize)seplen) == 0) {{").unwrap();
+        writeln!(
+            out,
+            "            noor_list_push_{lc}(&out, noor_str_from_bytes(sp + start, (unsigned long long)(pos - start)));"
+        )
+        .unwrap();
+        writeln!(out, "            pos += seplen;").unwrap();
+        writeln!(out, "            start = pos;").unwrap();
+        writeln!(out, "        }} else {{").unwrap();
+        writeln!(out, "            pos++;").unwrap();
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(
+            out,
+            "    noor_list_push_{lc}(&out, noor_str_from_bytes(sp + start, (unsigned long long)(slen - start)));"
+        )
+        .unwrap();
+        writeln!(out, "    return out;").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
     writeln!(out).unwrap();
 }
 

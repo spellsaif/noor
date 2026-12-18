@@ -45,6 +45,50 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::StringContains { s, arg } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringContains {
+                    s: Box::new(ir_s),
+                    arg: Box::new(ir_arg),
+                }
+            }
+
+            TypedExprKind::StringStartsWith { s, arg } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringStartsWith {
+                    s: Box::new(ir_s),
+                    arg: Box::new(ir_arg),
+                }
+            }
+
+            TypedExprKind::StringEndsWith { s, arg } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringEndsWith {
+                    s: Box::new(ir_s),
+                    arg: Box::new(ir_arg),
+                }
+            }
+
+            TypedExprKind::StringTrim { s } => {
+                *is_owned_rvalue = true;
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringTrim { s: Box::new(ir_s) }
+            }
+
+            TypedExprKind::StringSplit { s, arg, list_id } => {
+                *is_owned_rvalue = true;
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringSplit {
+                    s: Box::new(ir_s),
+                    arg: Box::new(ir_arg),
+                    list_id: *list_id,
+                }
+            }
+
             TypedExprKind::ArenaNew => IrExprKind::ArenaNew,
 
             TypedExprKind::ArenaAllocStr { arena, s } => {

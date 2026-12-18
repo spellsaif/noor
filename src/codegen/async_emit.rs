@@ -205,6 +205,7 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::StringLen { expr: e }
+        | IrExprKind::StringTrim { s: e }
         | IrExprKind::IntToString { expr: e }
         | IrExprKind::ListLen { expr: e }
         | IrExprKind::ListPop { list: e, .. }
@@ -214,6 +215,10 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }
         | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringContains { s: left, arg: right }
+        | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringEndsWith { s: left, arg: right }
+        | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right } => {
             collect_awaits_in_expr(left, awaits);
             collect_awaits_in_expr(right, awaits);
@@ -687,6 +692,7 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
             | IrExprKind::StringLen { expr: e }
+        | IrExprKind::StringTrim { s: e }
             | IrExprKind::IntToString { expr: e }
             | IrExprKind::ListLen { expr: e }
             | IrExprKind::ListPop { list: e, .. }
@@ -805,6 +811,10 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::StringConcat { left, right }
             | IrExprKind::StringByteAt { s: left, index: right }
             | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringContains { s: left, arg: right }
+        | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringEndsWith { s: left, arg: right }
+        | IrExprKind::StringSplit { s: left, arg: right, .. }
             | IrExprKind::Index { base: left, index: right }
             | IrExprKind::SpanNew { start: left, len: right }
             | IrExprKind::ArenaAllocStr { arena: left, s: right }
@@ -1398,6 +1408,7 @@ fn expr_has_await(expr: &IrExpr) -> bool {
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::StringLen { expr: e }
+        | IrExprKind::StringTrim { s: e }
         | IrExprKind::IntToString { expr: e }
         | IrExprKind::ListLen { expr: e }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
@@ -1406,6 +1417,10 @@ fn expr_has_await(expr: &IrExpr) -> bool {
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }
         | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringContains { s: left, arg: right }
+        | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringEndsWith { s: left, arg: right }
+        | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right } => {
             expr_has_await(left) || expr_has_await(right)
         }
