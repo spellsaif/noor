@@ -1,0 +1,139 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Noor",
+  "scopeName": "source.noor",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.noor",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.noor",
+          "begin": "/\\*",
+          "end": "\\*/"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.other.raw.noor",
+          "begin": "`",
+          "end": "`"
+        },
+        {
+          "name": "string.quoted.double.noor",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.noor",
+              "match": "\\\\([nrt\\\\\"0]|\\{\\{|\\}\\})"
+            },
+            {
+              "name": "meta.interpolation.noor",
+              "begin": "\\{(?!\\{)",
+              "end": "\\}",
+              "beginCaptures": {
+                "0": { "name": "punctuation.section.interpolation.begin.noor" }
+              },
+              "endCaptures": {
+                "0": { "name": "punctuation.section.interpolation.end.noor" }
+              },
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.noor",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.noor",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.noor",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.noor",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.noor",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.noor",
+          "match": "\\b(if|else|while|for|match|case|return|break|continue|with|scope|spawn|wait|test)\\b"
+        },
+        {
+          "name": "keyword.other.declaration.noor",
+          "match": "\\b(fun|task|struct|enum|trait|impl|let|const|import|extern|as|unsafe)\\b"
+        },
+        {
+          "name": "storage.modifier.noor",
+          "match": "\\b(in|mut|move)\\b"
+        },
+        {
+          "name": "constant.language.boolean.noor",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "variable.language.self.noor",
+          "match": "\\bself\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "support.type.builtin.noor",
+          "match": "\\b(Int|Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Float|Float32|Float64|Bool|String|Void|Ptr|File|Span|Arena|ArenaRef|List|Map|Pool|Handle|Option|Result|Shared|Weak|Mutex|RwLock|AtomicInt|AtomicBool|Channel|Sender|Receiver|Thread|Task)\\b"
+        },
+        {
+          "name": "entity.name.type.noor",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.noor",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.noor",
+          "match": "(\\?\\?|\\?\\.|&&|\\|\\||==|!=|<=|>=|<<|>>|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=|\\.\\.|[+\\-*/%&|^~!<>?=])"
+        }
+      ]
+    }
+  }
+}
