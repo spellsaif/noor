@@ -1084,3 +1084,108 @@ fn asan_tsan_drop_tracker_exact_drop_invariants() {
 
 
 
+
+
+#[test]
+fn asan_tsan_channel_try_recv_sync_and_async() {
+    let src = r#"
+        task fun async_producer(move tx: Sender<String>) {
+            wait Task.yield_now();
+            tx.send("hello-from-async-task-0123456789".clone());
+            tx.send("second-from-async-task-0123456789".clone());
+        }
+
+        task fun async_consumer(move rx: Receiver<String>) Int {
+            mut got = 0;
+            while got < 2 {
+                match rx.try_recv() {
+                    case Some(msg) {
+                        println(msg);
+                        got += 1;
+                    }
+                    case None {
+                        wait Task.yield_now();
+                    }
+                }
+            }
+            return got;
+        }
+
+        fun main() {
+            // Unbounded Channel.try_recv()
+            let ch = Channel<String>.new();
+            match ch.try_recv() {
+                case Some(_) { println("unexpected"); }
+                case None { println("empty-unbounded"); }
+            }
+            ch.send("sync-unbounded-payload-0123456789".clone());
+            match ch.try_recv() {
+                case Some(v) { println(v); }
+                case None { println("missed"); }
+            }
+
+            // Bounded Receiver.try_recv() inside async task fun
+            let bch = Channel<String>.bounded(4);
+            let tx = bch.sender();
+            let rx = bch.receiver();
+            match rx.try_recv() {
+                case Some(_) { println("unexpected"); }
+                case None { println("empty-bounded"); }
+            }
+            let total = Task.run(async_consumer(move rx));
+            // Wait — spawn producer before consumer!
+            println(total);
+        }
+    "#;
+    // Fix main so producer is spawned inside a driver task!
+    let src = src.replace(
+        "            let total = Task.run(async_consumer(move rx));\n            // Wait — spawn producer before consumer!\n            println(total);",
+        "            let total = Task.run(async_driver(move tx, move rx));\n            println(total);",
+    ).replace(
+        "        fun main() {",
+        "        task fun async_driver(move tx: Sender<String>, move rx: Receiver<String>) Int {\n            Task.spawn(async_producer(move tx));\n            return wait async_consumer(move rx);\n        }\n\n        fun main() {",
+    );
+    let out = run_asan_ok(&src);
+    assert_eq!(
+        out.trim(),
+        "empty-unbounded\nsync-unbounded-payload-0123456789\nempty-bounded\nhello-from-async-task-0123456789\nsecond-from-async-task-0123456789\n2"
+    );
+    let tsan_out = run_tsan_ok(&src);
+    assert_eq!(tsan_out.trim(), out.trim());
+}
+
+#[test]
+fn rejects_blocking_recv_and_join_inside_task_fun() {
+    assert_compile_fails(
+        "blocking Channel.recv inside task fun",
+        r#"
+        task fun bad(move ch: Channel<Int>) {
+            let _ = ch.recv();
+        }
+        fun main() {}
+        "#,
+        "cannot call blocking `Channel.recv()` inside `task fun`",
+    );
+
+    assert_compile_fails(
+        "blocking Receiver.recv inside task fun",
+        r#"
+        task fun bad(move rx: Receiver<Int>) {
+            let _ = rx.recv();
+        }
+        fun main() {}
+        "#,
+        "cannot call blocking `Receiver.recv()` inside `task fun`",
+    );
+
+    assert_compile_fails(
+        "blocking Thread.join inside task fun",
+        r#"
+        task fun bad(move th: Thread<Int>) {
+            let _ = th.join();
+        }
+        fun main() {}
+        "#,
+        "cannot call blocking `Thread.join()` inside `task fun`",
+    );
+}

@@ -256,3 +256,39 @@ fn rejects_generic_arena_send_and_iterator_invalidation() {
         "borrowed by a `for` loop",
     );
 }
+
+#[test]
+fn asan_for_list_and_pool_loop_local_drops() {
+    let src = r#"
+        struct Entry {
+            name: String,
+        }
+
+        fun main() {
+            let items = [
+                "alpha-heap-allocated-string-0123456789".clone(),
+                "beta-heap-allocated-string-0123456789".clone(),
+                "gamma-heap-allocated-string-0123456789".clone(),
+            ];
+            mut total = 0;
+            for s in items {
+                let copy = s.clone() + "-suffix-heap-allocated-0123456789";
+                if copy.len() == 0 {
+                    continue;
+                }
+                total += copy.len();
+            }
+
+            mut pool = Pool<Entry>.new();
+            let _h1 = pool.insert(Entry { name: "pool-entry-one-01234567890123456789".clone() });
+            let _h2 = pool.insert(Entry { name: "pool-entry-two-01234567890123456789".clone() });
+            for entry in pool {
+                let buf = entry.name.clone() + "-packed-heap-allocated-0123456789";
+                total += buf.len();
+            }
+            println(total);
+        }
+    "#;
+    let out = run_asan_ok(src);
+    assert!(out.trim().parse::<i64>().unwrap() > 0);
+}

@@ -1,0 +1,205 @@
+import "std/crypto";
+import "std/json";
+import "std/net";
+import "std/time";
+
+struct RpcReq {
+    id: Int,
+    op: String,
+    payload: String,
+}
+
+struct RpcResp {
+    id: Int,
+    ok: Bool,
+    digest: String,
+}
+
+struct ArenaMetric {
+    id: Int,
+    bytes: Int,
+}
+
+task fun handle_client(move peer: net.AsyncTcpStream, move handled: Shared<AtomicInt>) {
+    match wait net.async_read(peer.fd, 4096) {
+        case Ok(raw) {
+            let resp = match json.decode<RpcReq>(raw) {
+                case Ok(req) {
+                    let digest = crypto.sha256(req.op + ":" + req.payload);
+                    RpcResp {
+                        id: req.id,
+                        ok: true,
+                        digest: move digest,
+                    }
+                }
+                case Err(e) {
+                    RpcResp {
+                        id: -1,
+                        ok: false,
+                        digest: move e,
+                    }
+                }
+            };
+            let wire = json.encode(resp);
+            let _ = wait net.async_write(peer.fd, move wire);
+            handled.with(fun(a) { let _ = a.fetch_add(1); });
+        }
+        case Err(_e) {}
+    }
+}
+
+task fun rpc_client(port: Int, req_id: Int, move ok_cnt: Shared<AtomicInt>, move done_cnt: Shared<AtomicInt>) {
+    wait Task.yield_now();
+    match net.AsyncTcpStream.connect("127.0.0.1", port) {
+        case Ok(conn) {
+            let payload = "async-stress-payload-{req_id}-0123456789abcdef";
+            let expected = crypto.sha256("hash:" + payload);
+            let req = RpcReq {
+                id: req_id,
+                op: "hash".clone(),
+                payload: move payload,
+            };
+            let wire = json.encode(req);
+            match wait net.async_write(conn.fd, move wire) {
+                case Ok(_n) {
+                    match wait net.async_read(conn.fd, 4096) {
+                        case Ok(reply) {
+                            match json.decode<RpcResp>(reply) {
+                                case Ok(resp) {
+                                    if resp.ok && resp.id == req_id && crypto.constant_time_eq(resp.digest, expected) {
+                                        ok_cnt.with(fun(a) { let _ = a.fetch_add(1); });
+                                    } else {
+                                        println("mismatch:{req_id}");
+                                    }
+                                }
+                                case Err(e) { println("decode-err:{req_id}:{e}"); }
+                            }
+                        }
+                        case Err(e) { println("read-err:{req_id}:{e}"); }
+                    }
+                }
+                case Err(e) { println("write-err:{req_id}:{e}"); }
+            }
+        }
+        case Err(e) {
+            println("connect-err:{req_id}:{e}");
+        }
+    }
+    done_cnt.with(fun(a) { let _ = a.fetch_add(1); });
+}
+
+task fun slow_cancellable_worker(move cancelled_check: Shared<AtomicInt>) {
+    let owned_a = "heap-allocated-async-frame-string-alpha-0123456789".clone();
+    mut owned_list = List<String>.new();
+    owned_list.push(owned_a.clone());
+    owned_list.push("heap-allocated-async-frame-string-beta-0123456789".clone());
+    wait Task.sleep_ms(500);
+    // Should never be reached when cancelled by Task.select(10ms).
+    cancelled_check.with(fun(a) { let _ = a.fetch_add(owned_list.len()); });
+}
+
+task fun fast_timeout(ms: Int) {
+    wait Task.sleep_ms(ms);
+}
+
+task fun run_rpc_wave(listen_fd: Int, port: Int, count: Int) Int {
+    let handled = Shared.new(AtomicInt.new(0));
+    let ok_cnt = Shared.new(AtomicInt.new(0));
+    let done_cnt = Shared.new(AtomicInt.new(0));
+
+    mut i = 0;
+    while i < count {
+        Task.spawn(rpc_client(port, i, ok_cnt.clone(), done_cnt.clone()));
+        i += 1;
+    }
+
+    mut accepted = 0;
+    while accepted < count {
+        match wait net.async_accept(listen_fd) {
+            case Ok(peer) {
+                let h = handled.clone();
+                Task.spawn(handle_client(move peer, move h));
+                accepted += 1;
+            }
+            case Err(_e) {
+                break;
+            }
+        }
+    }
+
+    mut finished = 0;
+    while finished < count {
+        done_cnt.with(fun(a) { finished = a.load(); });
+        if finished < count {
+            wait Task.sleep_ms(1);
+        }
+    }
+
+    // Exercise Task.select cancellation drop safety on heap-bearing async frames.
+    let cancel_flag = Shared.new(AtomicInt.new(0));
+    wait Task.select(slow_cancellable_worker(cancel_flag.clone()), fast_timeout(10));
+
+    mut ok_total = 0;
+    ok_cnt.with(fun(a) { ok_total = a.load(); });
+    return ok_total;
+}
+
+fun arena_batch_checksum(count: Int) Int {
+    mut total = 0;
+    with arena = Arena.new() {
+        mut refs = List<ArenaRef<ArenaMetric>>.new();
+        mut i = 0;
+        while i < count {
+            let r = arena.alloc(ArenaMetric {
+                id: i,
+                bytes: (i * 17) ^ 0x5A,
+            });
+            refs.push(r);
+            i += 1;
+        }
+        for r in refs {
+            let m = arena.get(r);
+            total += m.bytes;
+        }
+    }
+    return total;
+}
+
+fun main() {
+    let started = time.Instant.now();
+    let count = 24;
+    match net.AsyncTcpListener.bind("127.0.0.1", 0) {
+        case Ok(listener) {
+            match listener.local_port() {
+                case Ok(port) {
+                    let ok = Task.run(run_rpc_wave(listener.fd, port, count));
+                    let arena_sum = arena_batch_checksum(256);
+                    let elapsed_ms = started.elapsed_ms();
+                    println("async_load_test: {ok}/{count} JSON-RPC tasks ok in {elapsed_ms} ms (arena checksum={arena_sum})");
+                }
+                case Err(e) { println("port error: {e}"); }
+            }
+        }
+        case Err(e) { println("bind error: {e}"); }
+    }
+}
+
+test "async json rpc wave and select cancellation" {
+    let listener = match net.AsyncTcpListener.bind("127.0.0.1", 0) {
+        case Ok(l) { l }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    let port = match listener.local_port() {
+        case Ok(p) { p }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    let ok = Task.run(run_rpc_wave(listener.fd, port, 16));
+    assert_eq(ok, 16);
+    assert(arena_batch_checksum(128) > 0);
+}

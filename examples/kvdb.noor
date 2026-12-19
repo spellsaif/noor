@@ -1,0 +1,637 @@
+import "std/bytes";
+import "std/cli";
+import "std/crypto";
+import "std/fs";
+import "std/json";
+import "std/path";
+import "std/rand";
+import "std/time";
+
+const WAL_MAGIC: Int = 0x4E4B5631;
+const WAL_VERSION: Int = 1;
+const OP_PUT: Int = 1;
+const OP_DEL: Int = 2;
+
+struct KvEntry {
+    key: String,
+    value: String,
+    version: Int,
+    updated_ms: Int,
+}
+
+struct ExportItem {
+    key: String,
+    value: String,
+    version: Int,
+}
+
+struct ExportDump {
+    count: Int,
+    digest: String,
+    items: List<ExportItem>,
+}
+
+enum WalOp {
+    Put(String, String, Int),
+    Del(String, Int),
+}
+
+fun encode_frame(in op: WalOp) bytes.ByteBuf {
+    mut payload = bytes.ByteBuf.new();
+    payload.push_u32_le(WAL_MAGIC);
+    payload.push(WAL_VERSION);
+    match op {
+        case WalOp.Put(k, v, ts) {
+            payload.push(OP_PUT);
+            payload.push_i64_le(ts);
+            payload.push_u32_le(k.len());
+            payload.push_u32_le(v.len());
+            payload.push_str(k);
+            payload.push_str(v);
+        }
+        case WalOp.Del(k, ts) {
+            payload.push(OP_DEL);
+            payload.push_i64_le(ts);
+            payload.push_u32_le(k.len());
+            payload.push_u32_le(0);
+            payload.push_str(k);
+        }
+    }
+    let checksum = payload.crc32();
+    payload.push_u32_le(checksum);
+    return payload;
+}
+
+fun decode_next_frame(mut reader: bytes.ByteReader) Result<Option<WalOp>, String> {
+    if reader.is_eof() {
+        return Result.Ok(Option.None);
+    }
+    let start_pos = reader.position();
+    let magic = match reader.read_u32_le() {
+        case Some(m) { m }
+        case None { return Result.Err("truncated WAL frame magic at offset {start_pos}"); }
+    };
+    if magic != WAL_MAGIC {
+        return Result.Err("invalid WAL magic at offset {start_pos}");
+    }
+    let version = match reader.read_u8() {
+        case Some(v) { v }
+        case None { return Result.Err("truncated WAL version at offset {start_pos}"); }
+    };
+    if version != WAL_VERSION {
+        return Result.Err("unsupported WAL version {version}");
+    }
+    let op_tag = match reader.read_u8() {
+        case Some(t) { t }
+        case None { return Result.Err("truncated WAL op at offset {start_pos}"); }
+    };
+    let ts = match reader.read_i64_le() {
+        case Some(t) { t }
+        case None { return Result.Err("truncated WAL timestamp at offset {start_pos}"); }
+    };
+    let klen = match reader.read_u32_le() {
+        case Some(n) { n }
+        case None { return Result.Err("truncated key length at offset {start_pos}"); }
+    };
+    let vlen = match reader.read_u32_le() {
+        case Some(n) { n }
+        case None { return Result.Err("truncated value length at offset {start_pos}"); }
+    };
+    let kbuf = match reader.read_bytes(klen) {
+        case Some(b) { b }
+        case None { return Result.Err("truncated key bytes at offset {start_pos}"); }
+    };
+    let vbuf = match reader.read_bytes(vlen) {
+        case Some(b) { b }
+        case None { return Result.Err("truncated value bytes at offset {start_pos}"); }
+    };
+    let stored_crc = match reader.read_u32_le() {
+        case Some(c) { c }
+        case None { return Result.Err("truncated CRC32 at offset {start_pos}"); }
+    };
+
+    // Recompute CRC over the decoded payload to verify integrity.
+    mut check = bytes.ByteBuf.new();
+    check.push_u32_le(magic);
+    check.push(version);
+    check.push(op_tag);
+    check.push_i64_le(ts);
+    check.push_u32_le(klen);
+    check.push_u32_le(vlen);
+    check.push_buf(kbuf);
+    check.push_buf(vbuf);
+    let actual_crc = check.crc32();
+    if actual_crc != stored_crc {
+        return Result.Err("CRC32 mismatch at offset {start_pos}");
+    }
+
+    let key = kbuf.to_string();
+    let val = vbuf.to_string();
+    if op_tag == OP_PUT {
+        return Result.Ok(Option.Some(WalOp.Put(move key, move val, ts)));
+    }
+    if op_tag == OP_DEL {
+        return Result.Ok(Option.Some(WalOp.Del(move key, ts)));
+    }
+    return Result.Err("unknown WAL op tag {op_tag} at offset {start_pos}");
+}
+
+fun sort_strings(mut items: List<String>) {
+    let n = items.len();
+    mut i = 1;
+    while i < n {
+        mut j = i;
+        while j > 0 {
+            if items[j - 1].compare(items[j]) > 0 {
+                items.swap(j - 1, j);
+                j -= 1;
+            } else {
+                j = 0;
+            }
+        }
+        i += 1;
+    }
+}
+
+struct KvEngine {
+    wal_path: String,
+    entries: Pool<KvEntry>,
+    index: Map<String, Handle<KvEntry>>,
+    writes: Int,
+    deletes: Int,
+    compactions: Int,
+}
+
+impl KvEngine {
+    fun open(in wal_path: String) Result<KvEngine, String> {
+        mut db = KvEngine {
+            wal_path: wal_path.clone(),
+            entries: Pool<KvEntry>.new(),
+            index: Map<String, Handle<KvEntry>>.new(),
+            writes: 0,
+            deletes: 0,
+            compactions: 0,
+        };
+        if fs.exists(wal_path) {
+            let f = File.open(wal_path, "rb")?;
+            let raw = f.read_all();
+            if !raw.is_empty() {
+                let buf = bytes.ByteBuf.from_string(raw);
+                mut reader = bytes.ByteReader.from_buf(move buf);
+                mut done = false;
+                while !done {
+                    let next = decode_next_frame(mut reader)?;
+                    match next {
+                        case Some(op) {
+                            db.apply_in_memory(op);
+                        }
+                        case None {
+                            done = true;
+                        }
+                    }
+                }
+            }
+        }
+        return Result.Ok(move db);
+    }
+
+    fun apply_in_memory(mut self, in op: WalOp) {
+        match op {
+            case WalOp.Put(k, v, ts) {
+                if self.index.contains(k) {
+                    self.index.with(k, fun(h) {
+                        self.entries[h].value = v.clone();
+                        self.entries[h].version += 1;
+                        self.entries[h].updated_ms = ts;
+                    });
+                } else {
+                    let h = self.entries.insert(KvEntry {
+                        key: k.clone(),
+                        value: v.clone(),
+                        version: 1,
+                        updated_ms: ts,
+                    });
+                    self.index.insert(k.clone(), h);
+                }
+                self.writes += 1;
+            }
+            case WalOp.Del(k, _ts) {
+                match self.index.remove(k) {
+                    case Some(h) {
+                        let _removed = self.entries.remove(h);
+                    }
+                    case None {}
+                }
+                self.deletes += 1;
+            }
+        }
+    }
+
+    fun append_wal(in self, in op: WalOp) Result<Bool, String> {
+        let frame = encode_frame(op);
+        let raw = frame.to_string();
+        mut f = File.open(self.wal_path, "ab")?;
+        let _ = f.write_str(raw);
+        return Result.Ok(true);
+    }
+
+    fun put(mut self, in key: String, in value: String) Result<Bool, String> {
+        let ts = time.now_ms();
+        let op = WalOp.Put(key.clone(), value.clone(), ts);
+        self.append_wal(op)?;
+        self.apply_in_memory(op);
+        return Result.Ok(true);
+    }
+
+    fun del(mut self, in key: String) Result<Bool, String> {
+        let existed = self.index.contains(key);
+        if !existed {
+            return Result.Ok(false);
+        }
+        let ts = time.now_ms();
+        let op = WalOp.Del(key.clone(), ts);
+        self.append_wal(op)?;
+        self.apply_in_memory(op);
+        return Result.Ok(true);
+    }
+
+    fun get(in self, in key: String) Option<String> {
+        mut found: Option<String> = Option.None;
+        self.index.with(key, fun(h) {
+            found = Option.Some(self.entries[h].value.clone());
+        });
+        return found;
+    }
+
+    fun len(in self) Int {
+        return self.entries.len();
+    }
+
+    fun is_empty(in self) Bool {
+        return self.entries.is_empty();
+    }
+
+    fun keys(in self) List<String> {
+        mut ks = self.index.keys();
+        sort_strings(mut ks);
+        return ks;
+    }
+
+    fun compact(mut self) Result<Int, String> {
+        mut combined = bytes.ByteBuf.new();
+        mut count = 0;
+        for entry in self.entries {
+            let op = WalOp.Put(entry.key.clone(), entry.value.clone(), entry.updated_ms);
+            let frame = encode_frame(op);
+            combined.push_buf(frame);
+            count += 1;
+        }
+        let raw = combined.to_string();
+        mut f = File.open(self.wal_path, "wb")?;
+        let _ = f.write_str(raw);
+        self.compactions += 1;
+        return Result.Ok(count);
+    }
+
+    fun digest(in self) String {
+        let ks = self.keys();
+        mut acc = "".clone();
+        for k in ks {
+            self.index.with(k, fun(h) {
+                acc = acc + k + "=" + self.entries[h].value + "\n";
+            });
+        }
+        return crypto.sha256(acc);
+    }
+
+    fun export_json(in self) String {
+        let ks = self.keys();
+        mut items = List<ExportItem>.new();
+        for k in ks {
+            self.index.with(k, fun(h) {
+                items.push(ExportItem {
+                    key: self.entries[h].key.clone(),
+                    value: self.entries[h].value.clone(),
+                    version: self.entries[h].version,
+                });
+            });
+        }
+        let dump = ExportDump {
+            count: items.len(),
+            digest: self.digest(),
+            items: move items,
+        };
+        return json.encode(dump);
+    }
+}
+
+fun run_concurrent_bench(in db_path: String, threads: Int, ops_per_thread: Int, seed: Int) Result<Int, String> {
+    if fs.exists(db_path) {
+        let _ = fs.remove_file(db_path);
+    }
+    let db = KvEngine.open(db_path)?;
+    let shared_db = Shared.new(RwLock.new(move db));
+    let total_reads = Shared.new(AtomicInt.new(0));
+    let total_writes = Shared.new(AtomicInt.new(0));
+    let total_hits = Shared.new(AtomicInt.new(0));
+    let reports = Channel<String>.bounded(threads + 1);
+    let started = time.Instant.now();
+
+    mut handles = List<Thread<Int>>.new();
+    mut t = 0;
+    while t < threads {
+        let tid = t;
+        let db_ref = shared_db.clone();
+        let r_cnt = total_reads.clone();
+        let w_cnt = total_writes.clone();
+        let h_cnt = total_hits.clone();
+        let tx = reports.sender();
+        let th = spawn_thread(fun() {
+            mut rng = rand.Rng.seed(seed + tid * 7919 + 17);
+            mut local_ops = 0;
+            mut i = 0;
+            while i < ops_per_thread {
+                let roll = rng.int_range(0, 100);
+                let bucket = rng.int_range(0, 64);
+                let key = "key-{bucket}";
+                if roll < 65 {
+                    db_ref.with(fun(rw) {
+                        rw.read(fun(eng) {
+                            match eng.get(key) {
+                                case Some(_v) {
+                                    h_cnt.with(fun(a) { let _ = a.fetch_add(1); });
+                                }
+                                case None {}
+                            }
+                        });
+                    });
+                    r_cnt.with(fun(a) { let _ = a.fetch_add(1); });
+                } else if roll < 92 {
+                    let val = "t{tid}-op{i}-r{rng.int_range(0, 10000)}";
+                    db_ref.with(fun(rw) {
+                        rw.write(fun(mut eng) {
+                            let _ = eng.put(key, val);
+                        });
+                    });
+                    w_cnt.with(fun(a) { let _ = a.fetch_add(1); });
+                } else {
+                    db_ref.with(fun(rw) {
+                        rw.write(fun(mut eng) {
+                            let _ = eng.del(key);
+                        });
+                    });
+                    w_cnt.with(fun(a) { let _ = a.fetch_add(1); });
+                }
+                local_ops += 1;
+                i += 1;
+            }
+            tx.send("worker-{tid}: {local_ops} ops");
+            return local_ops;
+        });
+        handles.push(move th);
+        t += 1;
+    }
+
+    mut completed = 0;
+    while !handles.is_empty() {
+        match handles.pop() {
+            case Some(th) {
+                completed += th.join();
+            }
+            case None {}
+        }
+    }
+
+    let elapsed_ms = started.elapsed_ms();
+    mut reads = 0;
+    mut writes = 0;
+    mut hits = 0;
+    total_reads.with(fun(a) { reads = a.load(); });
+    total_writes.with(fun(a) { writes = a.load(); });
+    total_hits.with(fun(a) { hits = a.load(); });
+
+    mut final_keys = 0;
+    mut final_digest = "".clone();
+    shared_db.with(fun(rw) {
+        rw.write(fun(mut eng) {
+            let _ = eng.compact();
+            final_keys = eng.len();
+            final_digest = eng.digest();
+        });
+    });
+
+    // Verify WAL replay matches in-memory state digest after compaction.
+    let replayed = KvEngine.open(db_path)?;
+    let replay_digest = replayed.digest();
+    if !crypto.constant_time_eq(final_digest, replay_digest) {
+        return Result.Err("WAL replay digest mismatch after concurrent bench!");
+    }
+
+    println("kvdb bench complete: {completed} ops ({reads} reads, {hits} hits, {writes} writes) in {elapsed_ms} ms");
+    println("live keys: {final_keys}, digest: {final_digest}");
+    return Result.Ok(completed);
+}
+
+fun main() {
+    let parser = cli.Parser.new("kvdb", "Persistent WAL key-value store & concurrent bench")
+        .option("db", "d", "/tmp/noor_kvdb.wal", "Path to WAL database file")
+        .option("threads", "t", "4", "Worker threads for bench")
+        .option("ops", "n", "120", "Operations per thread for bench")
+        .option("seed", "s", "42", "PRNG seed for bench")
+        .flag("help", "h", "Show help");
+
+    let matches = match parser.parse() {
+        case Ok(m) { m }
+        case Err(e) {
+            println("cli error: {e}");
+            return;
+        }
+    };
+
+    if matches.has_flag("help") {
+        println(parser.help_text());
+        return;
+    }
+
+    let db_path = matches.get_or("db", "/tmp/noor_kvdb.wal");
+    let cmd = match matches.positional_at(0) {
+        case Some(c) { c }
+        case None { "bench".clone() }
+    };
+
+    if cmd == "bench" {
+        let threads = match matches.get_int("threads") {
+            case Ok(Some(n)) { n }
+            case Ok(None) { 4 }
+            case Err(e) {
+                println("invalid --threads: {e}");
+                return;
+            }
+        };
+        let ops = match matches.get_int("ops") {
+            case Ok(Some(n)) { n }
+            case Ok(None) { 120 }
+            case Err(e) {
+                println("invalid --ops: {e}");
+                return;
+            }
+        };
+        let seed = match matches.get_int("seed") {
+            case Ok(Some(n)) { n }
+            case Ok(None) { 42 }
+            case Err(e) {
+                println("invalid --seed: {e}");
+                return;
+            }
+        };
+        match run_concurrent_bench(db_path, threads, ops, seed) {
+            case Ok(_n) {}
+            case Err(e) { println("bench failed: {e}"); }
+        }
+        return;
+    }
+
+    mut db = match KvEngine.open(db_path) {
+        case Ok(d) { d }
+        case Err(e) {
+            println("open failed: {e}");
+            return;
+        }
+    };
+
+    if cmd == "put" {
+        let k = matches.positional_at(1) ?? "";
+        let v = matches.positional_at(2) ?? "";
+        if k.is_empty() {
+            println("usage: kvdb put <key> <value>");
+            return;
+        }
+        match db.put(k, v) {
+            case Ok(_) { println("ok"); }
+            case Err(e) { println("put failed: {e}"); }
+        }
+    } else if cmd == "get" {
+        let k = matches.positional_at(1) ?? "";
+        match db.get(k) {
+            case Some(v) { println(v); }
+            case None { println("(nil)"); }
+        }
+    } else if cmd == "del" {
+        let k = matches.positional_at(1) ?? "";
+        match db.del(k) {
+            case Ok(true) { println("deleted"); }
+            case Ok(false) { println("not found"); }
+            case Err(e) { println("del failed: {e}"); }
+        }
+    } else if cmd == "keys" {
+        for k in db.keys() {
+            println(k);
+        }
+    } else if cmd == "compact" {
+        match db.compact() {
+            case Ok(n) { println("compacted {n} live entries"); }
+            case Err(e) { println("compact failed: {e}"); }
+        }
+    } else if cmd == "export" {
+        println(db.export_json());
+    } else {
+        println("unknown command: {cmd}");
+    }
+}
+
+test "wal encode decode and corruption detection" {
+    let op1 = WalOp.Put("alpha".clone(), "one".clone(), 1001);
+    let op2 = WalOp.Del("alpha".clone(), 1002);
+    mut buf = encode_frame(op1);
+    let f2 = encode_frame(op2);
+    buf.push_buf(f2);
+
+    mut reader = bytes.ByteReader.from_buf(buf.clone_buf());
+    let first = match decode_next_frame(mut reader) {
+        case Ok(Some(op)) { op }
+        case _ {
+            assert(false);
+            WalOp.Del("".clone(), 0)
+        }
+    };
+    match first {
+        case WalOp.Put(k, v, ts) {
+            assert_eq(k, "alpha");
+            assert_eq(v, "one");
+            assert_eq(ts, 1001);
+        }
+        case _ { assert(false); }
+    }
+
+    // Corrupt a byte inside the buffer and verify CRC32 rejects it.
+    mut bad = buf.clone_buf();
+    let _ = bad.set(bad.len() - 1, 0xFF);
+    mut bad_reader = bytes.ByteReader.from_buf(move bad);
+    let _ = decode_next_frame(mut bad_reader);
+    match decode_next_frame(mut bad_reader) {
+        case Err(_msg) { assert(true); }
+        case _ { assert(false); }
+    }
+}
+
+test "kv engine persistence replay and compaction" {
+    let p = path.join("/tmp", "noor_kvdb_test_replay.wal");
+    if fs.exists(p) {
+        let _ = fs.remove_file(p);
+    }
+    mut db = match KvEngine.open(p) {
+        case Ok(d) { d }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    assert(db.is_empty());
+    let _ = db.put("user:1", "alice");
+    let _ = db.put("user:2", "bob");
+    let _ = db.put("user:1", "alice-v2");
+    let _ = db.del("user:2");
+    assert_eq(db.len(), 1);
+    let d1 = db.digest();
+    let exported = db.export_json();
+    assert(exported.contains("alice-v2"));
+
+    // Replay from WAL and verify exact state match.
+    mut db2 = match KvEngine.open(p) {
+        case Ok(d) { d }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    assert_eq(db2.len(), 1);
+    assert_eq(db2.get("user:1") ?? "", "alice-v2");
+    assert(crypto.constant_time_eq(d1, db2.digest()));
+
+    // Compact and replay again.
+    let compacted = match db2.compact() {
+        case Ok(n) { n }
+        case Err(_) { -1 }
+    };
+    assert_eq(compacted, 1);
+    let db3 = match KvEngine.open(p) {
+        case Ok(d) { d }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    assert_eq(db3.len(), 1);
+    assert(crypto.constant_time_eq(d1, db3.digest()));
+    let _ = fs.remove_file(p);
+}
+
+test "kv engine concurrent rwlock stress" {
+    let p = path.join("/tmp", "noor_kvdb_test_bench.wal");
+    let res = run_concurrent_bench(p, 4, 60, 1337);
+    match res {
+        case Ok(n) { assert_eq(n, 240); }
+        case Err(_) { assert(false); }
+    }
+    let _ = fs.remove_file(p);
+}

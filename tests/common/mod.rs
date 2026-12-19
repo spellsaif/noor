@@ -58,20 +58,43 @@ pub fn compile_c_file(
         return;
     }
 
-    let mut cmd = Command::new("clang");
-    cmd.args(["-Wall", "-Wextra", "-Werror", &opt_flag]);
-    if let Some(flag) = sanitizer_flag {
-        cmd.args([flag, "-fno-omit-frame-pointer"]);
+    let mut last_err = None;
+    let mut chosen_cc = "clang";
+    let mut cc_out = None;
+    for cc in ["clang", "gcc"] {
+        let mut cmd = Command::new(cc);
+        cmd.args(["-Wall", "-Wextra", "-Werror", &opt_flag]);
+        if let Some(flag) = sanitizer_flag {
+            cmd.args([flag, "-fno-omit-frame-pointer"]);
+            if flag.contains("undefined") {
+                cmd.arg("-fno-sanitize-recover=undefined");
+            }
+        }
+        cmd.arg(c_path).arg("-o").arg(bin_path);
+        if c_code.contains("<pthread.h>") {
+            cmd.arg("-lpthread");
+        }
+        if c_code.contains("<math.h>") {
+            cmd.arg("-lm");
+        }
+        match cmd.output() {
+            Ok(out) => {
+                chosen_cc = cc;
+                cc_out = Some(out);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                last_err = Some(e);
+                continue;
+            }
+            Err(e) => panic!("invoke {cc}: {e}"),
+        }
     }
-    cmd.arg(c_path).arg("-o").arg(bin_path);
-    if c_code.contains("<pthread.h>") {
-        cmd.arg("-lpthread");
-    }
-    let cc_out = cmd.output().expect("invoke clang");
+    let cc_out = cc_out.unwrap_or_else(|| panic!("invoke clang/gcc: {:?}", last_err));
 
     assert!(
         cc_out.status.success(),
-        "clang ({opt_flag}, {:?}) build failed:\nstderr: {}\nC code:\n{}",
+        "{chosen_cc} ({opt_flag}, {:?}) build failed:\nstderr: {}\nC code:\n{}",
         sanitizer_flag,
         String::from_utf8_lossy(&cc_out.stderr),
         c_code

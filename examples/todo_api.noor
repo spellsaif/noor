@@ -1,0 +1,227 @@
+// Todo JSON REST API in Noor
+// Showcases: std/http, compile-time json.encode / json.decode<T>,
+// std/cli, std/crypto (constant-time API key check), const, if/match expressions,
+// and string interpolation.
+//
+// Run:
+//   noor run examples/todo_api.noor -- --port 8080 --api-key secret
+//
+// Endpoints:
+//   GET  /health         -> {"ok":true,"version":"1.0","count":0}
+//   GET  /todos          -> {"total":1,"items":[...]}
+//   POST /todos          -> body: {"title":"Ship Noor","priority":"High","notes":"optional"}
+//   POST /todos/toggle   -> body: {"id":1}
+//   POST /todos/clear    -> removes completed todos
+
+import "std/http";
+import "std/http" { Request, Response, Server };
+import "std/json";
+import "std/cli";
+import "std/crypto";
+
+const DEFAULT_HOST = "127.0.0.1";
+const DEFAULT_PORT = 8080;
+const API_VERSION = "1.0";
+
+enum Priority {
+    Low,
+    Medium,
+    High,
+}
+
+struct Todo {
+    id: Int,
+    title: String,
+    done: Bool,
+    priority: Priority,
+    notes: Option<String>,
+}
+
+struct CreateTodoReq {
+    title: String,
+    priority: Option<Priority>,
+    notes: Option<String>,
+}
+
+struct ToggleReq {
+    id: Int,
+}
+
+struct HealthResp {
+    ok: Bool,
+    version: String,
+    count: Int,
+}
+
+struct TodoListResp {
+    total: Int,
+    items: List<Todo>,
+}
+
+struct ClearResp {
+    removed: Int,
+    remaining: Int,
+}
+
+struct ErrorResp {
+    error: String,
+}
+
+struct Store {
+    next_id: Int,
+    items: List<Todo>,
+}
+
+fun json_err(status: Int, in msg: String) Response {
+    let body = json.encode(ErrorResp { error: msg.clone() });
+    return Response.json(status, body);
+}
+
+fun is_authorized(in req: Request, in api_key: String) Bool {
+    if api_key.len() == 0 {
+        return true;
+    }
+    return match req.header("x-api-key") {
+        case Some(provided) { crypto.constant_time_eq(provided, api_key) }
+        case None { false }
+    };
+}
+
+fun handle(mut store: Store, in req: Request, in api_key: String) Response {
+    if req.method == "GET" && req.path == "/health" {
+        let resp = HealthResp {
+            ok: true,
+            version: API_VERSION,
+            count: store.items.len(),
+        };
+        return Response.json(200, json.encode(resp));
+    }
+
+    if !is_authorized(req, api_key) {
+        return json_err(401, "unauthorized: missing or invalid X-Api-Key header");
+    }
+
+    let route = "{req.method} {req.path}";
+    match route {
+        case "GET /todos" {
+            let resp = TodoListResp {
+                total: store.items.len(),
+                items: store.items.clone(),
+            };
+            return Response.json(200, json.encode(resp));
+        }
+        case "POST /todos" {
+            match json.decode<CreateTodoReq>(req.body) {
+                case Ok(payload) {
+                    let clean_title = payload.title.trim();
+                    if clean_title.len() == 0 {
+                        return json_err(400, "field 'title' must not be empty");
+                    }
+                    let prio = match payload.priority {
+                        case Some(p) { p }
+                        case None { Priority.Medium }
+                    };
+                    let todo = Todo {
+                        id: store.next_id,
+                        title: clean_title,
+                        done: false,
+                        priority: prio,
+                        notes: payload.notes,
+                    };
+                    store.next_id += 1;
+                    let body = json.encode(todo);
+                    store.items.push(move todo);
+                    return Response.json(201, body);
+                }
+                case Err(e) {
+                    return json_err(400, "invalid JSON: {e}");
+                }
+            }
+        }
+        case "POST /todos/toggle" {
+            match json.decode<ToggleReq>(req.body) {
+                case Ok(payload) {
+                    let n = store.items.len();
+                    for i in 0..n {
+                        if store.items[i].id == payload.id {
+                            store.items[i].done = !store.items[i].done;
+                            return Response.json(200, json.encode(store.items[i]));
+                        }
+                    }
+                    return json_err(404, "todo #{payload.id} not found");
+                }
+                case Err(e) {
+                    return json_err(400, "invalid JSON: {e}");
+                }
+            }
+        }
+        case "POST /todos/clear" {
+            mut kept: List<Todo> = List<Todo>.new();
+            mut removed = 0;
+            let n = store.items.len();
+            for i in 0..n {
+                if store.items[i].done {
+                    removed += 1;
+                } else {
+                    kept.push(store.items[i].clone());
+                }
+            }
+            let remaining = kept.len();
+            store.items = move kept;
+            let resp = ClearResp { removed: removed, remaining: remaining };
+            return Response.json(200, json.encode(resp));
+        }
+        case _ {
+            return json_err(404, "route not found: {route}");
+        }
+    }
+}
+
+fun main() {
+    let parser = cli.Parser.new("todo_api", "JSON Todo REST API built with Noor")
+        .option("host", "H", DEFAULT_HOST, "Bind address")
+        .option("port", "p", DEFAULT_PORT.to_string(), "Port to listen on")
+        .option("api-key", "k", "", "Optional X-Api-Key secret");
+
+    match parser.parse() {
+        case Err(e) {
+            println("CLI error: {e}");
+            println(parser.help_text());
+        }
+        case Ok(m) {
+            if m.help_requested {
+                println(parser.help_text());
+                return;
+            }
+            let host = m.get_or("host", DEFAULT_HOST);
+            let port = match m.get_int("port") {
+                case Ok(Some(p)) { p }
+                case Ok(None) { DEFAULT_PORT }
+                case Err(e) {
+                    println("Invalid --port: {e}");
+                    return;
+                }
+            };
+            let api_key = m.get_or("api-key", "");
+            let auth_mode = if api_key.len() > 0 { "X-Api-Key enabled" } else { "open (no API key)" };
+
+            match Server.bind(host, port) {
+                case Err(e) {
+                    println("Failed to bind {host}:{port}: {e}");
+                }
+                case Ok(server) {
+                    println("Todo API v{API_VERSION} listening on http://{host}:{port} ({auth_mode})");
+                    mut store = Store { next_id: 1, items: List<Todo>.new() };
+                    match server.serve(fun(in req) {
+                        return handle(mut store, req, api_key);
+                    }) {
+                        case Ok(_) {}
+                        case Err(e) {
+                            println("Server stopped: {e}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
