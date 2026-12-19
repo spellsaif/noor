@@ -41,7 +41,7 @@ fun main() {
 ## OS Threads & Channels (`spawn_thread`, `Channel<T>`)
 
 - `spawn_thread(fun() { ... }) Thread<T>` spawns an OS thread (captures must be `Send`; non-`Copy` captures are moved in). Call `.join()` to await the result.
-- `Channel<T>.new()` (unbounded MPSC) and `Channel<T>.bounded(cap)` (lock-free Vyukov MPMC) provide `.sender()` / `.receiver()` handles with `.send(val)` and `.recv()` (`Option<T>`).
+- `Channel<T>.new()` (unbounded MPSC) and `Channel<T>.bounded(cap)` (lock-free Vyukov MPMC) provide `.sender()` / `.receiver()` handles with `.send(val)`, blocking `.recv()` (`Option<T>`), and non-blocking `.try_recv()` (`Option<T>`, safe inside `task fun`).
 
 ```noor
 fun main() {
