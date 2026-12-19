@@ -81,6 +81,7 @@ NOOR_TLS static __NoorTaskNode *__noor_task_tail = 0;
 
 NOOR_UNUSED static void __noor_spawn_task(void *frame, int (*poll)(void *), void (*drop)(void *)) {
     __NoorTaskNode *node = (__NoorTaskNode *)malloc(sizeof(__NoorTaskNode));
+    if (NOOR_UNLIKELY(!node)) abort();
     node->frame = frame;
     node->poll = poll;
     node->drop = drop;
@@ -98,9 +99,10 @@ NOOR_UNUSED static void __noor_reactor_poll_tasks(void) {
     __NoorTaskNode *prev = 0;
     __NoorTaskNode *cur = __noor_task_head;
     while (cur) {
-        __NoorTaskNode *next = cur->next;
         int reached_stop = (cur == stop_at);
-        if (cur->poll(cur->frame)) {
+        int done = cur->poll(cur->frame);
+        __NoorTaskNode *next = cur->next;
+        if (done) {
             if (prev) prev->next = next;
             else __noor_task_head = next;
             if (__noor_task_tail == cur) __noor_task_tail = prev;

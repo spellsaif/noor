@@ -92,6 +92,20 @@ NOOR_UNUSED static inline _Bool noor_str_eq_lit(noor_String a, const char *lit, 
     return memcmp(noor_str_ptr(&a), lit, (noor_usize)len) == 0;
 }
 
+NOOR_UNUSED static inline long long noor_str_compare(const noor_String *a, const noor_String *b) {
+    long long la = noor_str_len(a);
+    long long lb = noor_str_len(b);
+    long long min_l = (la < lb) ? la : lb;
+    if (min_l > 0LL) {
+        int c = memcmp(noor_str_ptr(a), noor_str_ptr(b), (noor_usize)min_l);
+        if (c < 0) return -1LL;
+        if (c > 0) return 1LL;
+    }
+    if (la < lb) return -1LL;
+    if (la > lb) return 1LL;
+    return 0LL;
+}
+
 NOOR_UNUSED static inline long long noor_str_byte_at(const noor_String *s, long long idx) {
     long long n = noor_str_len(s);
     if (NOOR_UNLIKELY(idx < 0LL || idx >= n)) noor_panic("String.byte_at index out of bounds");
@@ -130,6 +144,35 @@ NOOR_UNUSED static inline noor_String noor_int_to_string(long long v) {
     return noor_str_from_bytes(buf + pos, (unsigned long long)(32 - pos));
 }
 
+NOOR_UNUSED static inline noor_String noor_uint_to_string(unsigned long long u) {
+    char buf[32];
+    int pos = 32;
+    do { buf[--pos] = (char)('0' + (int)(u % 10ULL)); u /= 10ULL; } while (u != 0ULL);
+    return noor_str_from_bytes(buf + pos, (unsigned long long)(32 - pos));
+}
+
+NOOR_UNUSED static inline noor_String noor_bool_to_string(_Bool b) {
+    return b ? noor_str_from_bytes("true", 4ULL) : noor_str_from_bytes("false", 5ULL);
+}
+
+NOOR_UNUSED static inline noor_String noor_float_to_string(double v) {
+    if (v != v) return noor_str_from_bytes("NaN", 3ULL);
+    if (v > 1.7976931348623157e+308) return noor_str_from_bytes("inf", 3ULL);
+    if (v < -1.7976931348623157e+308) return noor_str_from_bytes("-inf", 4ULL);
+    if (v == 0.0) return noor_str_from_bytes("0", 1ULL);
+    char buf[64];
+    int n = snprintf(buf, sizeof(buf), "%.17g", v);
+    if (n <= 0) return noor_str_from_bytes("0", 1ULL);
+    if ((noor_usize)n >= sizeof(buf)) n = (int)sizeof(buf) - 1;
+    return noor_str_from_bytes(buf, (unsigned long long)n);
+}
+
+NOOR_UNUSED static inline noor_String noor_str_from_byte(long long b) {
+    if (NOOR_UNLIKELY(b < 0LL || b > 255LL)) noor_panic("String.from_byte out of range 0..255");
+    char c = (char)(unsigned char)b;
+    return noor_str_from_bytes(&c, 1ULL);
+}
+
 NOOR_UNUSED static inline _Bool noor_str_contains(const noor_String *s, const noor_String *sub) {
     long long slen = noor_str_len(s);
     long long sublen = noor_str_len(sub);
@@ -137,8 +180,14 @@ NOOR_UNUSED static inline _Bool noor_str_contains(const noor_String *s, const no
     if (sublen > slen) return 0;
     const char *sp = noor_str_ptr(s);
     const char *subp = noor_str_ptr(sub);
-    for (long long i = 0LL; i <= slen - sublen; i++) {
-        if (memcmp(sp + i, subp, (noor_usize)sublen) == 0) return 1;
+    unsigned char first = (unsigned char)subp[0];
+    const char *end = sp + (slen - sublen);
+    const char *cur = sp;
+    while (cur <= end) {
+        const char *hit = (const char *)memchr(cur, (int)first, (noor_usize)(end - cur + 1));
+        if (!hit) return 0;
+        if (sublen == 1LL || memcmp(hit + 1, subp + 1, (noor_usize)(sublen - 1LL)) == 0) return 1;
+        cur = hit + 1;
     }
     return 0;
 }

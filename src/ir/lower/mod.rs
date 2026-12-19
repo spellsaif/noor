@@ -404,7 +404,7 @@ impl<'a> LowerCtx<'a> {
                             value: ir_val,
                             drop_flags: Vec::new(),
                         });
-                        out.extend(temp_drops.drain(..));
+                        out.append(&mut temp_drops);
                         IrExpr {
                             kind: IrExprKind::Var {
                                 c_name: tmp_c,
@@ -754,10 +754,13 @@ impl<'a> LowerCtx<'a> {
                         break_states: Vec::new(),
                     },
                 ));
-                let (ir_body, body_term) = self.lower_block(body, false)?;
+                let (mut ir_body, body_term) = self.lower_block(body, false)?;
                 let (_, mut exits) = self.loop_stack.pop().unwrap();
                 let loop_scope_locals = self.scopes.pop().unwrap();
                 self.name_scopes.pop().unwrap();
+                if !body_term {
+                    ir_body.extend(self.emit_drops_for_locals(&loop_scope_locals));
+                }
                 for id in loop_scope_locals {
                     self.states.remove(&id);
                 }
@@ -1251,17 +1254,23 @@ impl<'a> LowerCtx<'a> {
                         }
                         let mut active_flags = HashSet::new();
                         collect_active_flags(&sp_body, &mut active_flags);
-                        prune_unused_flags(&mut sp_body, &active_flags);
-                        for p in &sp_params {
-                            if let IrParam::Value { c_name, .. } = p {
-                                let lid = sp_ctx.lookup_local(c_name).unwrap_or(LocalId(0));
-                                for (fk, fname) in sp_ctx.all_flag_decls_for_local(lid) {
-                                    if active_flags.contains(&fname) {
-                                        sp_param_drop_flags.push((fk, fname));
-                                    }
-                                }
+                        for idx in 0..sp_ctx.locals.len() {
+                            for (_, fname) in sp_ctx.all_flag_decls_for_local(LocalId(idx)) {
+                                active_flags.insert(fname);
                             }
                         }
+                        prune_unused_flags(&mut sp_body, &active_flags);
+                        for p in &sp_params {
+                            if let IrParam::Value { local, mode, .. } = p
+                                && *mode == ParamMode::Move {
+                                    for (fk, fname) in sp_ctx.all_flag_decls_for_local(*local) {
+                                        if active_flags.contains(&fname) {
+                                            sp_param_drop_flags.push((fk, fname));
+                                        }
+                                    }
+                                }
+                        }
+                        attach_let_and_arm_flags(&mut sp_body, &sp_ctx, &active_flags);
                     }
 
                     self.extra_functions_out.push(IrFunction {
@@ -1429,7 +1438,12 @@ impl<'a> LowerCtx<'a> {
         out: &mut Vec<IrStmt>,
     ) -> Result<bool, String> {
         let has_guard = arms.iter().any(|a| a.guard.is_some());
-        let moves_scrutinee = !has_guard && arms.iter().any(|arm| pattern_binds_non_copy(&arm.pattern));
+        let is_borrowed_in = self
+            .extract_place(expr)
+            .is_some_and(|p| self.locals[p.local.0].is_borrowed_param && !self.locals[p.local.0].is_mut_param);
+        let moves_scrutinee = !has_guard
+            && !is_borrowed_in
+            && arms.iter().any(|arm| pattern_binds_non_copy(&arm.pattern));
         let mut pre = Vec::new();
         let mut post_writes = Vec::new();
         let mut temp_drops = Vec::new();
@@ -1444,16 +1458,14 @@ impl<'a> LowerCtx<'a> {
         out.extend(post_writes);
 
         // Disallow moving non-Copy payload out of a borrowed parameter (`in`/`mut`).
-        if moves_scrutinee {
-            if let Some(place) = self.extract_place(expr) {
-                if self.locals[place.local.0].is_borrowed_param {
+        if moves_scrutinee
+            && let Some(place) = self.extract_place(expr)
+                && self.locals[place.local.0].is_borrowed_param {
                     return Err(format!(
                         "{}: cannot move out of borrowed binding '{}' inside `match` (use `.clone()`)",
                         self.err_prefix(), place.label
                     ));
                 }
-            }
-        }
 
         let base_states = self.states.clone();
         let mut arm_results: Vec<(IrMatchArm, bool, HashMap<LocalId, InitState>)> =

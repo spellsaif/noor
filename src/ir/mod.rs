@@ -297,6 +297,7 @@ pub enum IrExprKind {
     Float(f64),
     Bool(bool),
     StringLit(String),
+    ZeroInit,
     Var {
         c_name: String,
         is_mut_param: bool,
@@ -356,6 +357,11 @@ pub enum IrExprKind {
         list: Box<IrExpr>,
         option_enum: EnumId,
     },
+    ListTryGet {
+        list: Box<IrExpr>,
+        index: Box<IrExpr>,
+        option_enum: EnumId,
+    },
     ListSwap {
         list: Box<IrExpr>,
         i: Box<IrExpr>,
@@ -396,11 +402,20 @@ pub enum IrExprKind {
         s: Box<IrExpr>,
         span: Box<IrExpr>,
     },
+    StringTrySlice {
+        s: Box<IrExpr>,
+        span: Box<IrExpr>,
+        option_enum: EnumId,
+    },
     StringContains {
         s: Box<IrExpr>,
         arg: Box<IrExpr>,
     },
     StringStartsWith {
+        s: Box<IrExpr>,
+        arg: Box<IrExpr>,
+    },
+    StringCompare {
         s: Box<IrExpr>,
         arg: Box<IrExpr>,
     },
@@ -457,6 +472,11 @@ pub enum IrExprKind {
     MapLen {
         expr: Box<IrExpr>,
     },
+    MapKeys {
+        map: Box<IrExpr>,
+        map_id: MapId,
+        list_id: ListId,
+    },
     MapContains {
         map: Box<IrExpr>,
         key: Box<IrExpr>,
@@ -467,6 +487,11 @@ pub enum IrExprKind {
         val: Box<IrExpr>,
     },
     MapRemove {
+        map: Box<IrExpr>,
+        key: Box<IrExpr>,
+        option_enum: EnumId,
+    },
+    MapTryGet {
         map: Box<IrExpr>,
         key: Box<IrExpr>,
         option_enum: EnumId,
@@ -510,6 +535,11 @@ pub enum IrExprKind {
     PoolGet {
         pool: Box<IrExpr>,
         handle: Box<IrExpr>,
+    },
+    PoolTryGet {
+        pool: Box<IrExpr>,
+        handle: Box<IrExpr>,
+        option_enum: EnumId,
     },
     PoolWith {
         pool: Box<IrExpr>,
@@ -615,6 +645,7 @@ pub enum IrExprKind {
     ChannelRecv {
         channel: Box<IrExpr>,
         option_enum: EnumId,
+        non_blocking: bool,
     },
     ChannelClose {
         channel: Box<IrExpr>,
@@ -629,9 +660,13 @@ pub enum IrExprKind {
     ReceiverRecv {
         receiver: Box<IrExpr>,
         option_enum: EnumId,
+        non_blocking: bool,
     },
     Clone {
         expr: Box<IrExpr>,
+    },
+    Print {
+        arg: Box<IrExpr>,
     },
     Println {
         arg: Box<IrExpr>,
@@ -679,6 +714,18 @@ pub enum IrExprKind {
     },
     IntToString {
         expr: Box<IrExpr>,
+    },
+    UIntToString {
+        expr: Box<IrExpr>,
+    },
+    FloatToString {
+        expr: Box<IrExpr>,
+    },
+    BoolToString {
+        expr: Box<IrExpr>,
+    },
+    StringFromByte {
+        byte: Box<IrExpr>,
     },
     ExternCall {
         name: String,
@@ -903,6 +950,7 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
     Ok(ir_program)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_function(
     func: &TypedFunction,
     structs: &[MonoStructDef],
@@ -982,24 +1030,31 @@ pub(super) fn lower_function(
         body.extend(drops);
     }
 
-    // Collect only the drop flags actually checked by `DropIfFlag`.
+    // Collect drop flags checked by `DropIfFlag`, plus all leaf drop flags in async functions
+    // so task cancellation accurately drops only live (unmoved) locals and struct fields.
     let mut active_flags: HashSet<String> = HashSet::new();
     collect_active_flags(&body, &mut active_flags);
+    if func.is_async {
+        for idx in 0..ctx.locals.len() {
+            for (_, fname) in ctx.all_flag_decls_for_local(LocalId(idx)) {
+                active_flags.insert(fname);
+            }
+        }
+    }
 
     // Prune unused `SetDropFlag` instructions and attach active flag declarations to their `Let` / params / arms.
     prune_unused_flags(&mut body, &active_flags);
 
     let mut param_drop_flags = Vec::new();
     for p in &ir_params {
-        if let IrParam::Value { local, mode, .. } = p {
-            if *mode == ParamMode::Move {
+        if let IrParam::Value { local, mode, .. } = p
+            && *mode == ParamMode::Move {
                 for (fk, fname) in ctx.all_flag_decls_for_local(*local) {
                     if active_flags.contains(&fname) {
                         param_drop_flags.push((fk, fname));
                     }
                 }
             }
-        }
     }
     attach_let_and_arm_flags(&mut body, &ctx, &active_flags);
 

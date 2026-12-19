@@ -84,6 +84,7 @@ impl Parser {
     fn parse_program(&mut self) -> Result<Program, String> {
         let mut imports = Vec::new();
         let mut externs = Vec::new();
+        let mut consts = Vec::new();
         let mut traits = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
@@ -95,6 +96,7 @@ impl Parser {
             match self.peek().kind {
                 TokenKind::Import => imports.push(self.parse_import_decl()?),
                 TokenKind::Extern => externs.push(self.parse_extern_func()?),
+                TokenKind::Const => consts.push(self.parse_const_def()?),
                 TokenKind::Trait => traits.push(self.parse_trait_def()?),
                 TokenKind::Struct => structs.push(self.parse_struct_def()?),
                 TokenKind::Enum => enums.push(self.parse_enum_def()?),
@@ -120,12 +122,37 @@ impl Parser {
         Ok(Program {
             imports,
             externs,
+            consts,
             traits,
             structs,
             enums,
             impls,
             functions,
             tests,
+        })
+    }
+
+    fn parse_const_def(&mut self) -> Result<crate::ast::ConstDef, String> {
+        let kw = self.expect(&TokenKind::Const, "'const'")?;
+        let span = Span {
+            line: kw.line,
+            col: kw.col,
+        };
+        let (name, _) = self.expect_ident("constant name after 'const'")?;
+        let ty = if self.peek().kind == TokenKind::Colon {
+            self.advance();
+            Some(self.parse_type_ref()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Equal, "'=' in const declaration")?;
+        let value = self.parse_expr()?;
+        self.expect(&TokenKind::Semicolon, "';' after const declaration")?;
+        Ok(crate::ast::ConstDef {
+            name,
+            ty,
+            value,
+            span,
         })
     }
 

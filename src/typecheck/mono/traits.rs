@@ -180,7 +180,7 @@ impl<'a> MonoCtx<'a> {
         args: &[Type],
         span: Span,
     ) -> Result<EnumId, String> {
-        if args.iter().any(|&t| t == Type::Arena) {
+        if args.contains(&Type::Arena) {
             return Err(err(span, "scoped `Arena` cannot be used as an enum generic argument"));
         }
         let key = (name.to_string(), args.to_vec());
@@ -491,8 +491,8 @@ impl<'a> MonoCtx<'a> {
             return false;
         }
         for (pat, &conc) in pattern_args.iter().zip(concrete_args.iter()) {
-            if let Some((pat_name, pat_args)) = pat.as_named() {
-                if impl_params.contains(pat_name) && pat_args.is_empty() {
+            if let Some((pat_name, pat_args)) = pat.as_named()
+                && impl_params.contains(pat_name) && pat_args.is_empty() {
                     if let Some(&prev) = env.get(pat_name) {
                         if prev != conc {
                             return false;
@@ -502,7 +502,6 @@ impl<'a> MonoCtx<'a> {
                     }
                     continue;
                 }
-            }
             let Ok(resolved) = self.resolve_type_ref(pat, env) else {
                 return false;
             };

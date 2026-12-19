@@ -1,6 +1,7 @@
 use super::super::*;
 
 impl<'a, 'b> FuncChecker<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_concurrency_instance_method(
         &mut self,
         receiver: &Expr,
@@ -384,6 +385,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     if !args.is_empty() {
                         return Err(err(span, "`Thread.join` expects 0 arguments"));
                     }
+                    if self.sig.is_async {
+                        return Err(err(
+                            span,
+                            "cannot call blocking `Thread.join()` inside `task fun`; join OS threads outside the async executor",
+                        ));
+                    }
                     if let Some(p) = extract_place(receiver) {
                         self.record_place_access(&p, true, receiver.span, format_place_or_expr(receiver))?;
                     }
@@ -474,15 +481,23 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::Void,
                     });
                 }
-                "recv" => {
+                "recv" | "try_recv" => {
+                    let non_blocking = method == "try_recv";
                     if !args.is_empty() {
-                        return Err(err(span, "`Channel.recv` expects 0 arguments"));
+                        return Err(err(span, &format!("`Channel.{method}` expects 0 arguments")));
+                    }
+                    if !non_blocking && self.sig.is_async {
+                        return Err(err(
+                            span,
+                            "cannot call blocking `Channel.recv()` inside `task fun`; use `.try_recv()` with `wait Task.yield_now()` or receive outside `Task.run`",
+                        ));
                     }
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ChannelRecv {
                             channel: Box::new(typed_receiver),
                             option_enum: opt_eid,
+                            non_blocking,
                         },
                         ty: Type::Enum(opt_eid),
                     });
@@ -587,15 +602,23 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: target_ty,
                     });
                 }
-                "recv" => {
+                "recv" | "try_recv" => {
+                    let non_blocking = method == "try_recv";
                     if !args.is_empty() {
-                        return Err(err(span, "`Receiver.recv` expects 0 arguments"));
+                        return Err(err(span, &format!("`Receiver.{method}` expects 0 arguments")));
+                    }
+                    if !non_blocking && self.sig.is_async {
+                        return Err(err(
+                            span,
+                            "cannot call blocking `Receiver.recv()` inside `task fun`; use `.try_recv()` with `wait Task.yield_now()` or receive outside `Task.run`",
+                        ));
                     }
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ReceiverRecv {
                             receiver: Box::new(typed_receiver),
                             option_enum: opt_eid,
+                            non_blocking,
                         },
                         ty: Type::Enum(opt_eid),
                     });

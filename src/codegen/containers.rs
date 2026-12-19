@@ -742,6 +742,20 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
     writeln!(out, "}}").unwrap();
 
     // Emit pop helper if Option<Elem> was instantiated.
+    if let Some(opt_eid) = find_list_try_get_enum(l.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "l->data[idx]", program);
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_list_try_get_{lc}(const noor_{lc} *l, long long idx) {{"
+        )
+        .unwrap();
+        writeln!(out, "    if (idx < 0LL || idx >= l->len) return {none_c};").unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
     let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
     if let Some(opt_eid) = pop_opt {
         let opt_c = &program.enums[opt_eid.0].c_name;
@@ -808,6 +822,27 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
 
 pub(super) fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program: &IrProgram) {
     let mc = &m.c_name;
+    if let Some(key_list) = program.lists.iter().find(|l| l.elem_ty == m.key_ty) {
+        let lc = &key_list.c_name;
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{lc} noor_{mc}_keys(const noor_{mc} *m) {{"
+        )
+        .unwrap();
+        writeln!(out, "    noor_{lc} out = noor_list_new_{lc}();").unwrap();
+        writeln!(out, "    for (long long i = 0LL; i < m->cap; i++) {{").unwrap();
+        writeln!(out, "        if (m->dists[i] != 0U) {{").unwrap();
+        if type_needs_clone_helper(m.key_ty) {
+            let ck = clone_fn_name(m.key_ty, program);
+            writeln!(out, "            noor_list_push_{lc}(&out, {ck}(m->slots[i].key));").unwrap();
+        } else {
+            writeln!(out, "            noor_list_push_{lc}(&out, m->slots[i].key);").unwrap();
+        }
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    return out;").unwrap();
+        writeln!(out, "}}\n").unwrap();
+    }
     let key_c = c_type(m.key_ty, program);
     let val_c = c_type(m.val_ty, program);
     let drop_k = type_needs_drop(m.key_ty, program);
@@ -1165,6 +1200,21 @@ pub(super) fn emit_map_runtime_helpers(out: &mut String, m: &MonoMapDef, program
     writeln!(out, "    noor_map_insert_{mc}(m, key, def_val);").unwrap();
     writeln!(out, "}}").unwrap();
 
+    if let Some(opt_eid) = find_map_try_get_enum(m.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "m->slots[found].val", program);
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_map_try_get_{mc}(const noor_{mc} *m, {key_c} key) {{"
+        )
+        .unwrap();
+        writeln!(out, "    long long found = noor_map_find_{mc}(m, &key);").unwrap();
+        writeln!(out, "    if (found < 0LL) return {none_c};").unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
     if let Some(opt_eid) = find_map_remove_enum(m.id, program) {
         let opt_c = &program.enums[opt_eid.0].c_name;
         let none_c = emit_option_none_c(opt_eid, program);
@@ -1355,6 +1405,24 @@ pub(super) fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, progr
     writeln!(out, "    __cb(__env, p1, p2);").unwrap();
     writeln!(out, "}}").unwrap();
 
+    if let Some(opt_eid) = find_pool_try_get_enum(p.id, program) {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "p->values[p->slots[h.idx].dense_idx]", program);
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_pool_try_get_{pc}(const noor_{pc} *p, noor_{hc} h) {{"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    if (h.gen == 0U || (long long)h.idx >= p->slot_len || p->slots[h.idx].gen != h.gen) return {none_c};"
+        )
+        .unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+
     if let Some(opt_eid) = find_pool_remove_enum(p.id, program) {
         let opt_c = &program.enums[opt_eid.0].c_name;
         let none_c = emit_option_none_c(opt_eid, program);
@@ -1385,6 +1453,73 @@ pub(super) fn emit_pool_runtime_helpers(out: &mut String, p: &MonoPoolDef, progr
     }
 
     writeln!(out).unwrap();
+}
+
+pub(super) fn find_list_try_get_enum(list_id: crate::typecheck::ListId, program: &IrProgram) -> Option<EnumId> {
+    crate::ir::visit::find_in_program(
+        program,
+        &mut |_| None,
+        &mut |expr| match &expr.kind {
+            IrExprKind::ListTryGet {
+                list, option_enum, ..
+            } if list.ty == Type::List(list_id) => Some(*option_enum),
+            _ => None,
+        },
+    )
+}
+
+pub(super) fn find_map_try_get_enum(map_id: MapId, program: &IrProgram) -> Option<EnumId> {
+    crate::ir::visit::find_in_program(
+        program,
+        &mut |_| None,
+        &mut |expr| match &expr.kind {
+            IrExprKind::MapTryGet {
+                map, option_enum, ..
+            } if map.ty == Type::Map(map_id) => Some(*option_enum),
+            _ => None,
+        },
+    )
+}
+
+pub(super) fn find_pool_try_get_enum(pool_id: PoolId, program: &IrProgram) -> Option<EnumId> {
+    crate::ir::visit::find_in_program(
+        program,
+        &mut |_| None,
+        &mut |expr| match &expr.kind {
+            IrExprKind::PoolTryGet {
+                pool, option_enum, ..
+            } if pool.ty == Type::Pool(pool_id) => Some(*option_enum),
+            _ => None,
+        },
+    )
+}
+
+pub(super) fn emit_string_try_slice_helper(out: &mut String, program: &IrProgram) {
+    let opt_eid = crate::ir::visit::find_in_program(
+        program,
+        &mut |_| None,
+        &mut |expr| match &expr.kind {
+            IrExprKind::StringTrySlice { option_enum, .. } => Some(*option_enum),
+            _ => None,
+        },
+    );
+    if let Some(opt_eid) = opt_eid {
+        let opt_c = &program.enums[opt_eid.0].c_name;
+        let none_c = emit_option_none_c(opt_eid, program);
+        let some_c = emit_option_some_c(opt_eid, "noor_str_slice(s, sp)", program);
+        writeln!(
+            out,
+            "NOOR_UNUSED static inline noor_{opt_c} noor_str_try_slice(const noor_String *s, noor_Span sp) {{"
+        )
+        .unwrap();
+        writeln!(out, "    unsigned long long slen = (unsigned long long)noor_str_len(s);").unwrap();
+        writeln!(out, "    unsigned long long start = (unsigned long long)sp.start;").unwrap();
+        writeln!(out, "    unsigned long long len = (unsigned long long)sp.len;").unwrap();
+        writeln!(out, "    if (start > slen || len > slen - start) return {none_c};").unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
+        writeln!(out, "}}").unwrap();
+        writeln!(out).unwrap();
+    }
 }
 
 pub(super) fn find_pool_remove_enum(pool_id: PoolId, program: &IrProgram) -> Option<EnumId> {

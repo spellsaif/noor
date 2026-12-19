@@ -46,6 +46,79 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
+        if callee == "__noor_json_encode" {
+            if type_args.len() != 1 {
+                return Err(err(
+                    span,
+                    "`__noor_json_encode` requires exactly 1 generic type argument",
+                ));
+            }
+            if args.len() != 1 {
+                return Err(err(span, "`__noor_json_encode` expects 1 argument"));
+            }
+            if args[0].mode != ArgMode::In {
+                return Err(err(args[0].span, "`json.encode` takes an `in` argument"));
+            }
+            let target_ty = self.mono.resolve_type_ref(&type_args[0], self.type_env)?;
+            let typed_val = self.check_expr(&args[0].expr, Some(target_ty))?;
+            if typed_val.ty != target_ty {
+                return Err(err(
+                    args[0].span,
+                    &format!(
+                        "`json.encode` argument type mismatch: expected {}, found {}",
+                        self.mono.format_type(target_ty),
+                        self.mono.format_type(typed_val.ty)
+                    ),
+                ));
+            }
+            let enc_c_name = self.mono.ensure_json_encoder(target_ty, span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Call {
+                    c_callee: enc_c_name,
+                    args: vec![TypedCallArg::Value {
+                        mode: ParamMode::In,
+                        expr: typed_val,
+                    }],
+                },
+                ty: Type::String,
+            });
+        }
+
+        if callee == "__noor_json_decode_value" {
+            if type_args.len() != 1 {
+                return Err(err(
+                    span,
+                    "`__noor_json_decode_value` requires exactly 1 generic type argument",
+                ));
+            }
+            if args.len() != 1 {
+                return Err(err(span, "`__noor_json_decode_value` expects 1 argument"));
+            }
+            if args[0].mode != ArgMode::In {
+                return Err(err(args[0].span, "`json.decode` takes an `in` argument"));
+            }
+            let target_ty = self.mono.resolve_type_ref(&type_args[0], self.type_env)?;
+            let typed_jv = self.check_expr(&args[0].expr, None)?;
+            let Type::Enum(jv_eid) = typed_jv.ty else {
+                return Err(err(
+                    args[0].span,
+                    "internal error: `__noor_json_decode_value` expects `JsonValue`",
+                ));
+            };
+            let (dec_c_name, res_eid) =
+                self.mono.ensure_json_decoder(target_ty, jv_eid, span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::Call {
+                    c_callee: dec_c_name,
+                    args: vec![TypedCallArg::Value {
+                        mode: ParamMode::In,
+                        expr: typed_jv,
+                    }],
+                },
+                ty: Type::Enum(res_eid),
+            });
+        }
+
         if callee == "yield_now" {
             if !type_args.is_empty() || !args.is_empty() {
                 return Err(err(span, "`yield_now` takes 0 arguments"));
@@ -164,38 +237,121 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
-        if callee == "println" {
+        if callee == "println" || callee == "print" {
+            let is_println = callee == "println";
             if !type_args.is_empty() {
-                return Err(err(span, "`println` does not take generic type arguments"));
-            }
-            if args.len() != 1 {
                 return Err(err(
                     span,
-                    &format!("`println` expects 1 argument, found {}", args.len()),
+                    &format!("`{callee}` does not take generic type arguments"),
                 ));
             }
-            if args[0].mode != ArgMode::In {
-                return Err(err(
-                    args[0].span,
-                    "`println` takes an `in` argument, not `mut` or `move`",
-                ));
+            if args.is_empty() {
+                if is_println {
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Println {
+                            arg: Box::new(TypedExpr {
+                                kind: TypedExprKind::StringLit(String::new()),
+                                ty: Type::String,
+                            }),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                return Err(err(span, "`print` expects at least 1 argument, found 0"));
             }
-            let typed_arg = self.check_expr(&args[0].expr, None)?;
-            if !typed_arg.ty.is_numeric()
-                && !matches!(typed_arg.ty, Type::Bool | Type::String)
-            {
-                return Err(err(
-                    args[0].span,
-                    &format!(
-                        "`println` supports Int, Float, Bool, or String, found {}",
-                        self.mono.format_type(typed_arg.ty)
-                    ),
-                ));
+            for a in args {
+                if a.mode != ArgMode::In {
+                    return Err(err(
+                        a.span,
+                        &format!("`{callee}` takes `in` arguments, not `mut` or `move`"),
+                    ));
+                }
             }
-            return Ok(TypedExpr {
-                kind: TypedExprKind::Println {
+            let typed_arg = if args.len() == 1 {
+                let single = self.check_expr(&args[0].expr, None)?;
+                if !single.ty.is_numeric()
+                    && !matches!(single.ty, Type::Bool | Type::String)
+                {
+                    return Err(err(
+                        args[0].span,
+                        &format!(
+                            "`{callee}` supports Int, Float, Bool, or String, found {}",
+                            self.mono.format_type(single.ty)
+                        ),
+                    ));
+                }
+                single
+            } else {
+                let extra = &args[1..];
+                match &args[0].expr.kind {
+                    ExprKind::FString { parts } => {
+                        let placeholder_count = parts
+                            .iter()
+                            .filter(|p| matches!(p, ast::FStringPart::Placeholder(_)))
+                            .count();
+                        if placeholder_count != extra.len() {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "`{callee}` format string has {placeholder_count} '{{}}' placeholder(s), but {} argument(s) were given",
+                                    extra.len()
+                                ),
+                            ));
+                        }
+                        let mut extra_idx = 0usize;
+                        let mut str_parts: Vec<TypedExpr> = Vec::with_capacity(parts.len());
+                        for part in parts {
+                            match part {
+                                ast::FStringPart::Literal(s) => {
+                                    str_parts.push(TypedExpr {
+                                        kind: TypedExprKind::StringLit(s.clone()),
+                                        ty: Type::String,
+                                    });
+                                }
+                                ast::FStringPart::Expr(e) => {
+                                    let typed = self.check_expr(e, None)?;
+                                    str_parts.push(self.format_expr_to_string(typed, e.span)?);
+                                }
+                                ast::FStringPart::Placeholder(_) => {
+                                    let arg = &extra[extra_idx];
+                                    extra_idx += 1;
+                                    let typed = self.check_expr(&arg.expr, None)?;
+                                    str_parts.push(self.format_expr_to_string(typed, arg.span)?);
+                                }
+                            }
+                        }
+                        Self::fold_string_parts(str_parts)
+                    }
+                    ExprKind::String(_) => {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`{callee}` format string has 0 '{{}}' placeholder(s), but {} argument(s) were given",
+                                extra.len()
+                            ),
+                        ));
+                    }
+                    _ => {
+                        return Err(err(
+                            args[0].span,
+                            &format!(
+                                "`{callee}` with multiple arguments requires a format string literal as the first argument"
+                            ),
+                        ));
+                    }
+                }
+            };
+            let kind = if is_println {
+                TypedExprKind::Println {
                     arg: Box::new(typed_arg),
-                },
+                }
+            } else {
+                TypedExprKind::Print {
+                    arg: Box::new(typed_arg),
+                }
+            };
+            return Ok(TypedExpr {
+                kind,
                 ty: Type::Void,
             });
         }
@@ -678,7 +834,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     }
 
     #[allow(clippy::too_many_arguments)]
-
     pub(in crate::typecheck) fn infer_assoc_struct_from_call(
         &mut self,
         struct_name: &str,
@@ -749,18 +904,15 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         if expected_count == 0 {
             return self.mono.instantiate_struct(name, &[], span);
         }
-        if let Some(Type::Struct(eid)) = expected {
-            if let Some((exp_name, exp_args)) = self
+        if let Some(Type::Struct(eid)) = expected
+            && let Some((exp_name, exp_args)) = self
                 .mono
                 .struct_cache
                 .iter()
                 .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
-            {
-                if exp_name == name {
+                && exp_name == name {
                     return self.mono.instantiate_struct(name, &exp_args, span);
                 }
-            }
-        }
         Err(err(
             span,
             &format!("generic struct '{name}' requires type arguments: '{name}<...>'"),
@@ -785,18 +937,15 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         if expected_count == 0 {
             return self.mono.instantiate_enum(name, &[], span);
         }
-        if let Some(Type::Enum(eid)) = expected {
-            if let Some((exp_name, exp_args)) = self
+        if let Some(Type::Enum(eid)) = expected
+            && let Some((exp_name, exp_args)) = self
                 .mono
                 .enum_cache
                 .iter()
                 .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
-            {
-                if exp_name == name {
+                && exp_name == name {
                     return self.mono.instantiate_enum(name, &exp_args, span);
                 }
-            }
-        }
         Err(err(
             span,
             &format!("generic enum '{name}' requires type arguments: '{name}<...>'"),
@@ -999,8 +1148,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ),
                             ));
                         }
-                        if let Some(p) = &place {
-                            if !typed_expr.ty.is_copy() {
+                        if let Some(p) = &place
+                            && !typed_expr.ty.is_copy() {
                                 self.record_place_access(
                                     p,
                                     true,
@@ -1008,7 +1157,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                     format_place_or_expr(&arg.expr),
                                 )?;
                             }
-                        }
                         place_args.push(PlaceArg {
                             group: arg_group,
                             is_mut: true,

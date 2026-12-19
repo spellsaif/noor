@@ -373,13 +373,11 @@ impl<'a> MonoCtx<'a> {
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         for (u, &node) in nodes.iter().enumerate() {
             let mut add_edge = |ty: Type| {
-                if let Some(target) = strong_target(ty) {
-                    if let Some(&v) = node_idx.get(&target) {
-                        if !adj[u].contains(&v) {
+                if let Some(target) = strong_target(ty)
+                    && let Some(&v) = node_idx.get(&target)
+                        && !adj[u].contains(&v) {
                             adj[u].push(v);
                         }
-                    }
-                }
             };
             match node {
                 CycleNode::Struct(i) => {

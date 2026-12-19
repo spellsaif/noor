@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 mod expr;
+mod json;
 mod methods;
 mod mono;
 mod stmt;
@@ -18,6 +19,384 @@ use crate::ast::{
 mod typed_ir;
 pub use typed_ir::*;
 
+
+#[derive(Clone, Debug)]
+pub(super) enum ConstValue {
+    Signed(i64, Type),
+    Unsigned(u64, Type),
+    Float(f64, Type),
+    Bool(bool),
+    String(String),
+}
+
+impl ConstValue {
+    pub(super) fn ty(&self) -> Type {
+        match self {
+            ConstValue::Signed(_, ty)
+            | ConstValue::Unsigned(_, ty)
+            | ConstValue::Float(_, ty) => *ty,
+            ConstValue::Bool(_) => Type::Bool,
+            ConstValue::String(_) => Type::String,
+        }
+    }
+
+    pub(super) fn to_typed_expr(&self) -> TypedExpr {
+        match self {
+            ConstValue::Signed(v, ty) => TypedExpr {
+                kind: TypedExprKind::Int(*v),
+                ty: *ty,
+            },
+            ConstValue::Unsigned(v, ty) => TypedExpr {
+                kind: TypedExprKind::Int(*v as i64),
+                ty: *ty,
+            },
+            ConstValue::Float(v, ty) => TypedExpr {
+                kind: TypedExprKind::Float(*v),
+                ty: *ty,
+            },
+            ConstValue::Bool(b) => TypedExpr {
+                kind: TypedExprKind::Bool(*b),
+                ty: Type::Bool,
+            },
+            ConstValue::String(s) => TypedExpr {
+                kind: TypedExprKind::StringLit(s.clone()),
+                ty: Type::String,
+            },
+        }
+    }
+}
+
+fn resolve_const_type(tref: &TypeRef) -> Result<Type, String> {
+    let (name, args) = tref.as_named().ok_or_else(|| {
+        err(tref.span, "const declarations only support primitive types (Int, UInt, Float, Bool, String)")
+    })?;
+    if !args.is_empty() {
+        return Err(err(tref.span, "const declarations cannot have generic type arguments"));
+    }
+    match name {
+        "Int" | "Int64" => Ok(Type::Int),
+        "Int32" => Ok(Type::Int32),
+        "Int16" => Ok(Type::Int16),
+        "Int8" => Ok(Type::Int8),
+        "UInt64" => Ok(Type::UInt64),
+        "UInt32" => Ok(Type::UInt32),
+        "UInt16" => Ok(Type::UInt16),
+        "UInt8" => Ok(Type::UInt8),
+        "Float" | "Float64" => Ok(Type::Float),
+        "Float32" => Ok(Type::Float32),
+        "Bool" => Ok(Type::Bool),
+        "String" => Ok(Type::String),
+        other => Err(err(
+            tref.span,
+            &format!("unsupported const type '{other}' (expected Int, UInt, Float, Bool, or String)"),
+        )),
+    }
+}
+
+fn fit_signed_const(v: i64, ty: Type, span: Span) -> Result<ConstValue, String> {
+    match ty {
+        Type::Int => Ok(ConstValue::Signed(v, Type::Int)),
+        Type::Int32 if i32::try_from(v).is_ok() => Ok(ConstValue::Signed(v, Type::Int32)),
+        Type::Int16 if i16::try_from(v).is_ok() => Ok(ConstValue::Signed(v, Type::Int16)),
+        Type::Int8 if i8::try_from(v).is_ok() => Ok(ConstValue::Signed(v, Type::Int8)),
+        Type::UInt64 if v >= 0 => Ok(ConstValue::Unsigned(v as u64, Type::UInt64)),
+        Type::UInt32 if v >= 0 && u32::try_from(v).is_ok() => Ok(ConstValue::Unsigned(v as u64, Type::UInt32)),
+        Type::UInt16 if v >= 0 && u16::try_from(v).is_ok() => Ok(ConstValue::Unsigned(v as u64, Type::UInt16)),
+        Type::UInt8 if v >= 0 && u8::try_from(v).is_ok() => Ok(ConstValue::Unsigned(v as u64, Type::UInt8)),
+        _ => Err(err(span, &format!("constant value {v} is out of range for target type"))),
+    }
+}
+
+fn eval_const_def(
+    name: &str,
+    const_defs: &HashMap<String, &crate::ast::ConstDef>,
+    cache: &mut HashMap<String, ConstValue>,
+    visiting: &mut HashSet<String>,
+) -> Result<ConstValue, String> {
+    if let Some(v) = cache.get(name) {
+        return Ok(v.clone());
+    }
+    let def = const_defs
+        .get(name)
+        .copied()
+        .ok_or_else(|| format!("unknown constant '{name}'"))?;
+    if !visiting.insert(name.to_string()) {
+        return Err(err(
+            def.span,
+            &format!("cyclic constant definition involving '{name}'"),
+        ));
+    }
+    let expected = def.ty.as_ref().map(resolve_const_type).transpose()?;
+    let val = eval_const_expr(&def.value, expected, const_defs, cache, visiting)?;
+    if let Some(exp) = expected
+        && val.ty() != exp
+    {
+        return Err(err(
+            def.span,
+            &format!("const '{name}' initializer type does not match annotation"),
+        ));
+    }
+    visiting.remove(name);
+    cache.insert(name.to_string(), val.clone());
+    Ok(val)
+}
+
+fn eval_const_expr(
+    expr: &Expr,
+    expected: Option<Type>,
+    const_defs: &HashMap<String, &crate::ast::ConstDef>,
+    cache: &mut HashMap<String, ConstValue>,
+    visiting: &mut HashSet<String>,
+) -> Result<ConstValue, String> {
+    match &expr.kind {
+        ExprKind::Int(n) => {
+            let target = match expected {
+                Some(t) if t.is_int() => t,
+                _ => Type::Int,
+            };
+            fit_signed_const(*n, target, expr.span)
+        }
+        ExprKind::Float(f) => {
+            let target = match expected {
+                Some(Type::Float32) => Type::Float32,
+                _ => Type::Float,
+            };
+            Ok(ConstValue::Float(*f, target))
+        }
+        ExprKind::Bool(b) => Ok(ConstValue::Bool(*b)),
+        ExprKind::String(s) => Ok(ConstValue::String(s.clone())),
+        ExprKind::Var(name) => {
+            if const_defs.contains_key(name) {
+                eval_const_def(name, const_defs, cache, visiting)
+            } else {
+                Err(err(
+                    expr.span,
+                    &format!("'{name}' is not a compile-time constant"),
+                ))
+            }
+        }
+        ExprKind::Cast { expr: inner, target } => {
+            let target_ty = resolve_const_type(target)?;
+            let val = eval_const_expr(inner, None, const_defs, cache, visiting)?;
+            match (val, target_ty) {
+                (ConstValue::Signed(v, _), t) if t.is_signed_int() => Ok(ConstValue::Signed(
+                    match t {
+                        Type::Int8 => (v as i8) as i64,
+                        Type::Int16 => (v as i16) as i64,
+                        Type::Int32 => (v as i32) as i64,
+                        _ => v,
+                    },
+                    t,
+                )),
+                (ConstValue::Signed(v, _), t) if t.is_unsigned_int() => Ok(ConstValue::Unsigned(
+                    match t {
+                        Type::UInt8 => (v as u8) as u64,
+                        Type::UInt16 => (v as u16) as u64,
+                        Type::UInt32 => (v as u32) as u64,
+                        _ => v as u64,
+                    },
+                    t,
+                )),
+                (ConstValue::Unsigned(v, _), t) if t.is_signed_int() => Ok(ConstValue::Signed(
+                    match t {
+                        Type::Int8 => (v as i8) as i64,
+                        Type::Int16 => (v as i16) as i64,
+                        Type::Int32 => (v as i32) as i64,
+                        _ => v as i64,
+                    },
+                    t,
+                )),
+                (ConstValue::Unsigned(v, _), t) if t.is_unsigned_int() => Ok(ConstValue::Unsigned(
+                    match t {
+                        Type::UInt8 => (v as u8) as u64,
+                        Type::UInt16 => (v as u16) as u64,
+                        Type::UInt32 => (v as u32) as u64,
+                        _ => v,
+                    },
+                    t,
+                )),
+                (ConstValue::Signed(v, _), Type::Float | Type::Float32) => {
+                    Ok(ConstValue::Float(v as f64, target_ty))
+                }
+                (ConstValue::Unsigned(v, _), Type::Float | Type::Float32) => {
+                    Ok(ConstValue::Float(v as f64, target_ty))
+                }
+                (ConstValue::Float(f, _), Type::Float | Type::Float32) => {
+                    Ok(ConstValue::Float(f, target_ty))
+                }
+                (ConstValue::Float(f, _), t) if t.is_signed_int() => {
+                    Ok(ConstValue::Signed(f as i64, t))
+                }
+                (ConstValue::Float(f, _), t) if t.is_unsigned_int() => {
+                    Ok(ConstValue::Unsigned(f as u64, t))
+                }
+                _ => Err(err(expr.span, "invalid `as` cast in constant expression")),
+            }
+        }
+        ExprKind::Unary { op, expr: inner } => {
+            let v = eval_const_expr(inner, expected, const_defs, cache, visiting)?;
+            match (op, v) {
+                (UnaryOp::Neg, ConstValue::Signed(n, ty)) => {
+                    Ok(ConstValue::Signed(n.wrapping_neg(), ty))
+                }
+                (UnaryOp::Neg, ConstValue::Float(f, ty)) => Ok(ConstValue::Float(-f, ty)),
+                (UnaryOp::Not, ConstValue::Bool(b)) => Ok(ConstValue::Bool(!b)),
+                (UnaryOp::BitNot, ConstValue::Signed(n, ty)) => Ok(ConstValue::Signed(!n, ty)),
+                (UnaryOp::BitNot, ConstValue::Unsigned(n, ty)) => {
+                    let masked = match ty {
+                        Type::UInt8 => (!n) & 0xFF,
+                        Type::UInt16 => (!n) & 0xFFFF,
+                        Type::UInt32 => (!n) & 0xFFFF_FFFF,
+                        _ => !n,
+                    };
+                    Ok(ConstValue::Unsigned(masked, ty))
+                }
+                _ => Err(err(expr.span, "invalid unary operator in constant expression")),
+            }
+        }
+        ExprKind::Binary { left, op, right } => {
+            let lv = eval_const_expr(left, expected, const_defs, cache, visiting)?;
+            let rv = eval_const_expr(right, Some(lv.ty()), const_defs, cache, visiting)?;
+            match (lv, rv) {
+                (ConstValue::Signed(a, ta), ConstValue::Signed(b, tb)) if ta == tb => match op {
+                    BinaryOp::Add => Ok(ConstValue::Signed(a.wrapping_add(b), ta)),
+                    BinaryOp::Sub => Ok(ConstValue::Signed(a.wrapping_sub(b), ta)),
+                    BinaryOp::Mul => Ok(ConstValue::Signed(a.wrapping_mul(b), ta)),
+                    BinaryOp::Div => {
+                        if b == 0 {
+                            return Err(err(expr.span, "division by zero in constant expression"));
+                        }
+                        Ok(ConstValue::Signed(a.wrapping_div(b), ta))
+                    }
+                    BinaryOp::Mod => {
+                        if b == 0 {
+                            return Err(err(expr.span, "modulo by zero in constant expression"));
+                        }
+                        Ok(ConstValue::Signed(a.wrapping_rem(b), ta))
+                    }
+                    BinaryOp::BitAnd => Ok(ConstValue::Signed(a & b, ta)),
+                    BinaryOp::BitOr => Ok(ConstValue::Signed(a | b, ta)),
+                    BinaryOp::BitXor => Ok(ConstValue::Signed(a ^ b, ta)),
+                    BinaryOp::Shl => {
+                        let bits = match ta {
+                            Type::Int8 => 8,
+                            Type::Int16 => 16,
+                            Type::Int32 => 32,
+                            _ => 64,
+                        };
+                        if b < 0 || b >= bits {
+                            return Err(err(expr.span, "shift amount out of range in constant expression"));
+                        }
+                        Ok(ConstValue::Signed(a.wrapping_shl(b as u32), ta))
+                    }
+                    BinaryOp::Shr => {
+                        let bits = match ta {
+                            Type::Int8 => 8,
+                            Type::Int16 => 16,
+                            Type::Int32 => 32,
+                            _ => 64,
+                        };
+                        if b < 0 || b >= bits {
+                            return Err(err(expr.span, "shift amount out of range in constant expression"));
+                        }
+                        Ok(ConstValue::Signed(a.wrapping_shr(b as u32), ta))
+                    }
+                    BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                    BinaryOp::Neq => Ok(ConstValue::Bool(a != b)),
+                    BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                    BinaryOp::Lte => Ok(ConstValue::Bool(a <= b)),
+                    BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                    BinaryOp::Gte => Ok(ConstValue::Bool(a >= b)),
+                    _ => Err(err(expr.span, "unsupported operator for integers in constant expression")),
+                },
+                (ConstValue::Unsigned(a, ta), ConstValue::Unsigned(b, tb)) if ta == tb => {
+                    let mask = match ta {
+                        Type::UInt8 => 0xFFu64,
+                        Type::UInt16 => 0xFFFFu64,
+                        Type::UInt32 => 0xFFFF_FFFFu64,
+                        _ => u64::MAX,
+                    };
+                    let bits = match ta {
+                        Type::UInt8 => 8u64,
+                        Type::UInt16 => 16u64,
+                        Type::UInt32 => 32u64,
+                        _ => 64u64,
+                    };
+                    match op {
+                        BinaryOp::Add => Ok(ConstValue::Unsigned(a.wrapping_add(b) & mask, ta)),
+                        BinaryOp::Sub => Ok(ConstValue::Unsigned(a.wrapping_sub(b) & mask, ta)),
+                        BinaryOp::Mul => Ok(ConstValue::Unsigned(a.wrapping_mul(b) & mask, ta)),
+                        BinaryOp::Div => {
+                            if b == 0 {
+                                return Err(err(expr.span, "division by zero in constant expression"));
+                            }
+                            Ok(ConstValue::Unsigned(a / b, ta))
+                        }
+                        BinaryOp::Mod => {
+                            if b == 0 {
+                                return Err(err(expr.span, "modulo by zero in constant expression"));
+                            }
+                            Ok(ConstValue::Unsigned(a % b, ta))
+                        }
+                        BinaryOp::BitAnd => Ok(ConstValue::Unsigned(a & b, ta)),
+                        BinaryOp::BitOr => Ok(ConstValue::Unsigned(a | b, ta)),
+                        BinaryOp::BitXor => Ok(ConstValue::Unsigned(a ^ b, ta)),
+                        BinaryOp::Shl => {
+                            if b >= bits {
+                                return Err(err(expr.span, "shift amount out of range in constant expression"));
+                            }
+                            Ok(ConstValue::Unsigned((a.wrapping_shl(b as u32)) & mask, ta))
+                        }
+                        BinaryOp::Shr => {
+                            if b >= bits {
+                                return Err(err(expr.span, "shift amount out of range in constant expression"));
+                            }
+                            Ok(ConstValue::Unsigned(a >> b, ta))
+                        }
+                        BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                        BinaryOp::Neq => Ok(ConstValue::Bool(a != b)),
+                        BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                        BinaryOp::Lte => Ok(ConstValue::Bool(a <= b)),
+                        BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                        BinaryOp::Gte => Ok(ConstValue::Bool(a >= b)),
+                        _ => Err(err(expr.span, "unsupported operator for unsigned integers in constant expression")),
+                    }
+                }
+                (ConstValue::Float(a, ta), ConstValue::Float(b, tb)) if ta == tb => match op {
+                    BinaryOp::Add => Ok(ConstValue::Float(a + b, ta)),
+                    BinaryOp::Sub => Ok(ConstValue::Float(a - b, ta)),
+                    BinaryOp::Mul => Ok(ConstValue::Float(a * b, ta)),
+                    BinaryOp::Div => Ok(ConstValue::Float(a / b, ta)),
+                    BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                    BinaryOp::Neq => Ok(ConstValue::Bool(a != b)),
+                    BinaryOp::Lt => Ok(ConstValue::Bool(a < b)),
+                    BinaryOp::Lte => Ok(ConstValue::Bool(a <= b)),
+                    BinaryOp::Gt => Ok(ConstValue::Bool(a > b)),
+                    BinaryOp::Gte => Ok(ConstValue::Bool(a >= b)),
+                    _ => Err(err(expr.span, "unsupported operator for floats in constant expression")),
+                },
+                (ConstValue::Bool(a), ConstValue::Bool(b)) => match op {
+                    BinaryOp::And => Ok(ConstValue::Bool(a && b)),
+                    BinaryOp::Or => Ok(ConstValue::Bool(a || b)),
+                    BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                    BinaryOp::Neq => Ok(ConstValue::Bool(a != b)),
+                    _ => Err(err(expr.span, "unsupported operator for booleans in constant expression")),
+                },
+                (ConstValue::String(a), ConstValue::String(b)) => match op {
+                    BinaryOp::Add => Ok(ConstValue::String(format!("{a}{b}"))),
+                    BinaryOp::Eq => Ok(ConstValue::Bool(a == b)),
+                    BinaryOp::Neq => Ok(ConstValue::Bool(a != b)),
+                    _ => Err(err(expr.span, "unsupported operator for strings in constant expression")),
+                },
+                _ => Err(err(expr.span, "mismatched operand types in constant expression")),
+            }
+        }
+        _ => Err(err(
+            expr.span,
+            "const initializer must be a compile-time constant expression",
+        )),
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct FuncSig {
@@ -344,12 +723,29 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         return Err(err(main_fn.span, "'main' must take 0 parameters"));
     }
 
+    let mut const_defs: HashMap<String, &crate::ast::ConstDef> = HashMap::new();
+    for c in &program.consts {
+        if const_defs.contains_key(&c.name) {
+            return Err(err(
+                c.span,
+                &format!("duplicate constant definition '{}'", c.name),
+            ));
+        }
+        const_defs.insert(c.name.clone(), c);
+    }
+    let mut const_values: HashMap<String, ConstValue> = HashMap::new();
+    let mut const_visiting: HashSet<String> = HashSet::new();
+    for c in &program.consts {
+        eval_const_def(&c.name, &const_defs, &mut const_values, &mut const_visiting)?;
+    }
+
     let mut mono = MonoCtx {
         trait_impls: &trait_impls,
         struct_defs: &struct_defs,
         enum_defs: &enum_defs,
         func_defs: &func_defs,
         extern_funcs: &extern_funcs,
+        const_values: &const_values,
         impl_entries: &impl_entries,
         mono_structs: Vec::new(),
         mono_enums: Vec::new(),
@@ -385,6 +781,8 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         receiver_cache: HashMap::new(),
         func_cache: HashMap::new(),
         method_cache: HashMap::new(),
+        json_encode_cache: HashMap::new(),
+        json_decode_cache: HashMap::new(),
         depth: 0,
     };
 
@@ -912,11 +1310,10 @@ pub(super) fn places_overlap(a: &PlacePath, b: &PlacePath) -> bool {
     let min_len = a.segments.len().min(b.segments.len());
     for (sa, sb) in a.segments[..min_len].iter().zip(b.segments[..min_len].iter()) {
         match (sa, sb) {
-            (PlaceSegment::Field(fa), PlaceSegment::Field(fb)) => {
-                if fa != fb {
+            (PlaceSegment::Field(fa), PlaceSegment::Field(fb))
+                if fa != fb => {
                     return false;
                 }
-            }
             // Indexed collection elements on the same prefix are treated as potentially aliased.
             _ => {}
         }

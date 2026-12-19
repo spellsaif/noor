@@ -1,8 +1,23 @@
 #[derive(Debug, Clone, PartialEq)]
+pub enum FStringTokenPart {
+    Literal(String),
+    Expr {
+        source: String,
+        line: usize,
+        col: usize,
+    },
+    Placeholder {
+        line: usize,
+        col: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     Int(i64),
     Float(f64),
     String(String),
+    FString(Vec<FStringTokenPart>),
     Ident(String),
 
     Fun,
@@ -14,6 +29,7 @@ pub enum TokenKind {
     Enum,
     Trait,
     Impl,
+    Const,
     Let,
     Mut,
     In,
@@ -58,7 +74,15 @@ pub enum TokenKind {
     GreaterEqual,
     AndAnd,
     OrOr,
+    Amp,
+    AmpEqual,
     Pipe,
+    PipeEqual,
+    Caret,
+    CaretEqual,
+    Tilde,
+    LessLess,
+    LessLessEqual,
 
     LParen,
     RParen,
@@ -170,6 +194,7 @@ impl Lexer {
                 '[' => TokenKind::LBracket,
                 ']' => TokenKind::RBracket,
                 '"' => self.scan_string(start_line, start_col)?,
+                '`' => self.scan_raw_string(start_line, start_col)?,
 
                 '+' => {
                     if self.match_char('=') {
@@ -233,7 +258,13 @@ impl Lexer {
                     }
                 }
                 '<' => {
-                    if self.match_char('=') {
+                    if self.match_char('<') {
+                        if self.match_char('=') {
+                            TokenKind::LessLessEqual
+                        } else {
+                            TokenKind::LessLess
+                        }
+                    } else if self.match_char('=') {
                         TokenKind::LessEqual
                     } else {
                         TokenKind::Less
@@ -249,19 +280,29 @@ impl Lexer {
                 '&' => {
                     if self.match_char('&') {
                         TokenKind::AndAnd
+                    } else if self.match_char('=') {
+                        TokenKind::AmpEqual
                     } else {
-                        return Err(format!(
-                            "line {start_line}, col {start_col}: unexpected character '&' (did you mean '&&'?)"
-                        ));
+                        TokenKind::Amp
                     }
                 }
                 '|' => {
                     if self.match_char('|') {
                         TokenKind::OrOr
+                    } else if self.match_char('=') {
+                        TokenKind::PipeEqual
                     } else {
                         TokenKind::Pipe
                     }
                 }
+                '^' => {
+                    if self.match_char('=') {
+                        TokenKind::CaretEqual
+                    } else {
+                        TokenKind::Caret
+                    }
+                }
+                '~' => TokenKind::Tilde,
 
                 c if c.is_ascii_digit() => self.scan_number(c, start_line, start_col)?,
 
@@ -290,12 +331,37 @@ impl Lexer {
         Ok(tokens)
     }
 
-    fn scan_string(&mut self, line: usize, col: usize) -> Result<TokenKind, String> {
+    fn scan_raw_string(&mut self, line: usize, col: usize) -> Result<TokenKind, String> {
         let mut text = String::new();
+        while let Some(c) = self.peek() {
+            self.advance();
+            if c == '`' {
+                return Ok(TokenKind::String(text));
+            }
+            if c == '\r' && self.peek() == Some('\n') {
+                continue;
+            }
+            text.push(c);
+        }
+        Err(format!(
+            "line {line}, col {col}: unterminated raw string literal"
+        ))
+    }
+
+    fn scan_string(&mut self, line: usize, col: usize) -> Result<TokenKind, String> {
+        let mut parts = Vec::new();
+        let mut lit = String::new();
+        let mut has_interpolation = false;
         while let Some(c) = self.peek() {
             if c == '"' {
                 self.advance();
-                return Ok(TokenKind::String(text));
+                if !has_interpolation {
+                    return Ok(TokenKind::String(lit));
+                }
+                if !lit.is_empty() {
+                    parts.push(FStringTokenPart::Literal(lit));
+                }
+                return Ok(TokenKind::FString(parts));
             }
             if c == '\n' {
                 return Err(format!(
@@ -303,31 +369,153 @@ impl Lexer {
                 ));
             }
             self.advance();
-            if c == '\\' {
-                let esc = self.advance().ok_or_else(|| {
-                    format!("line {line}, col {col}: unterminated escape sequence in string")
-                })?;
-                match esc {
-                    'n' => text.push('\n'),
-                    't' => text.push('\t'),
-                    'r' => text.push('\r'),
-                    '\\' => text.push('\\'),
-                    '"' => text.push('"'),
-                    '0' => text.push('\0'),
-                    other => {
+            match c {
+                '\\' => {
+                    let esc = self.advance().ok_or_else(|| {
+                        format!("line {line}, col {col}: unterminated escape sequence in string")
+                    })?;
+                    match esc {
+                        'n' => lit.push('\n'),
+                        't' => lit.push('\t'),
+                        'r' => lit.push('\r'),
+                        '\\' => lit.push('\\'),
+                        '"' => lit.push('"'),
+                        '0' => lit.push('\0'),
+                        other => {
+                            return Err(format!(
+                                "line {line}, col {col}: unknown escape '\\{other}' in string"
+                            ));
+                        }
+                    }
+                }
+                '{' => {
+                    if self.peek() == Some('{') {
+                        self.advance();
+                        lit.push('{');
+                    } else {
+                        has_interpolation = true;
+                        if !lit.is_empty() {
+                            parts.push(FStringTokenPart::Literal(std::mem::take(&mut lit)));
+                        }
+                        let expr_line = self.line;
+                        let expr_col = self.col;
+                        let mut expr_src = String::new();
+                        let mut depth = 1usize;
+                        let mut in_str = false;
+                        while let Some(ec) = self.peek() {
+                            if ec == '\n' {
+                                return Err(format!(
+                                    "line {line}, col {col}: unclosed '{{' in string"
+                                ));
+                            }
+                            self.advance();
+                            if in_str {
+                                expr_src.push(ec);
+                                if ec == '\\' {
+                                    if let Some(next) = self.advance() {
+                                        expr_src.push(next);
+                                    }
+                                } else if ec == '"' {
+                                    in_str = false;
+                                }
+                                continue;
+                            }
+                            match ec {
+                                '"' => {
+                                    in_str = true;
+                                    expr_src.push(ec);
+                                }
+                                '{' => {
+                                    depth += 1;
+                                    expr_src.push(ec);
+                                }
+                                '}' => {
+                                    depth -= 1;
+                                    if depth == 0 {
+                                        break;
+                                    }
+                                    expr_src.push(ec);
+                                }
+                                _ => expr_src.push(ec),
+                            }
+                        }
+                        if depth != 0 {
+                            return Err(format!(
+                                "line {line}, col {col}: unclosed '{{' in string"
+                            ));
+                        }
+                        if expr_src.trim().is_empty() {
+                            parts.push(FStringTokenPart::Placeholder {
+                                line: expr_line,
+                                col: expr_col,
+                            });
+                        } else {
+                            parts.push(FStringTokenPart::Expr {
+                                source: expr_src,
+                                line: expr_line,
+                                col: expr_col,
+                            });
+                        }
+                    }
+                }
+                '}' => {
+                    if self.peek() == Some('}') {
+                        self.advance();
+                        lit.push('}');
+                    } else {
                         return Err(format!(
-                            "line {line}, col {col}: unknown escape '\\{other}' in string"
+                            "line {line}, col {col}: unmatched '}}' in string (use '}}}}' for a literal brace)"
                         ));
                     }
                 }
-            } else {
-                text.push(c);
+                _ => lit.push(c),
             }
         }
-        Err(format!("line {line}, col {col}: unterminated string literal"))
+        Err(format!(
+            "line {line}, col {col}: unterminated string literal"
+        ))
     }
 
     fn scan_number(&mut self, first: char, line: usize, col: usize) -> Result<TokenKind, String> {
+        if first == '0'
+            && let Some(prefix @ ('x' | 'X' | 'b' | 'B' | 'o' | 'O')) = self.peek()
+        {
+            self.advance();
+            let (radix, label): (u32, &str) = match prefix {
+                'x' | 'X' => (16, "hex"),
+                'b' | 'B' => (2, "binary"),
+                'o' | 'O' => (8, "octal"),
+                _ => unreachable!(),
+            };
+            let mut digits = String::new();
+            while let Some(c) = self.peek() {
+                if c == '_' {
+                    self.advance();
+                } else if c.is_ascii_alphanumeric() {
+                    if c.to_digit(radix).is_none() {
+                        return Err(format!(
+                            "line {line}, col {col}: invalid {label} digit '{c}' in integer literal"
+                        ));
+                    }
+                    digits.push(c);
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if digits.is_empty() {
+                return Err(format!(
+                    "line {line}, col {col}: invalid {label} literal '0{prefix}': expected digits"
+                ));
+            }
+            let value = i64::from_str_radix(&digits, radix).map_err(|_| {
+                format!(
+                    "line {line}, col {col}: {label} integer literal '0{prefix}{digits}' is too large for 64-bit Int"
+                )
+            })?;
+            return Ok(TokenKind::Int(value));
+        }
+
         let mut text = String::new();
         text.push(first);
         let mut is_float = false;
@@ -344,6 +532,31 @@ impl Lexer {
                 self.advance();
             } else {
                 break;
+            }
+        }
+
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            text.push(self.advance().unwrap());
+            if matches!(self.peek(), Some('+' | '-')) {
+                text.push(self.advance().unwrap());
+            }
+            let mut exp_digits = 0usize;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() {
+                    text.push(c);
+                    exp_digits += 1;
+                    self.advance();
+                } else if c == '_' {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            if exp_digits == 0 {
+                return Err(format!(
+                    "line {line}, col {col}: invalid float literal '{text}': expected exponent digits"
+                ));
             }
         }
 
@@ -383,6 +596,7 @@ impl Lexer {
             "enum" => TokenKind::Enum,
             "trait" => TokenKind::Trait,
             "impl" => TokenKind::Impl,
+            "const" => TokenKind::Const,
             "let" => TokenKind::Let,
             "mut" => TokenKind::Mut,
             "in" => TokenKind::In,
@@ -503,5 +717,101 @@ mod tests {
         let err = tokenize("let x = @;").unwrap_err();
         assert!(err.contains("line 1, col 9"));
         assert!(err.contains("'@'"));
+    }
+
+    #[test]
+    fn lexes_scientific_notation_floats() {
+        assert_eq!(
+            kinds("1e30 1.5e-3 2E+4 1_000e-2"),
+            vec![
+                TokenKind::Float(1e30),
+                TokenKind::Float(1.5e-3),
+                TokenKind::Float(2e4),
+                TokenKind::Float(10.0),
+                TokenKind::Eof,
+            ]
+        );
+        let err = tokenize("1e").unwrap_err();
+        assert!(err.contains("expected exponent digits"));
+        let err2 = tokenize("1.5E+").unwrap_err();
+        assert!(err2.contains("expected exponent digits"));
+    }
+
+    #[test]
+    fn lexes_hex_binary_octal_and_bitwise_tokens() {
+        assert_eq!(
+            kinds("0xFF 0Xdead_beef 0b1010_0101 0o755 & | ^ ~ << &= |= ^= <<="),
+            vec![
+                TokenKind::Int(255),
+                TokenKind::Int(0xdead_beef),
+                TokenKind::Int(0b1010_0101),
+                TokenKind::Int(0o755),
+                TokenKind::Amp,
+                TokenKind::Pipe,
+                TokenKind::Caret,
+                TokenKind::Tilde,
+                TokenKind::LessLess,
+                TokenKind::AmpEqual,
+                TokenKind::PipeEqual,
+                TokenKind::CaretEqual,
+                TokenKind::LessLessEqual,
+                TokenKind::Eof,
+            ]
+        );
+        assert!(tokenize("0x").unwrap_err().contains("expected digits"));
+        assert!(tokenize("0b102").unwrap_err().contains("invalid binary digit"));
+        assert!(tokenize("0o89").unwrap_err().contains("invalid octal digit"));
+        assert!(tokenize("0x1G").unwrap_err().contains("invalid hex digit"));
+    }
+
+    #[test]
+    fn lexes_string_interpolation_placeholders_and_escapes() {
+        assert_eq!(
+            kinds(r#""Hello {name}, {{x}} = {a + 1}, {}!" "" "{{plain}}""#),
+            vec![
+                TokenKind::FString(vec![
+                    FStringTokenPart::Literal("Hello ".to_string()),
+                    FStringTokenPart::Expr {
+                        source: "name".to_string(),
+                        line: 1,
+                        col: 9,
+                    },
+                    FStringTokenPart::Literal(", {x} = ".to_string()),
+                    FStringTokenPart::Expr {
+                        source: "a + 1".to_string(),
+                        line: 1,
+                        col: 25,
+                    },
+                    FStringTokenPart::Literal(", ".to_string()),
+                    FStringTokenPart::Placeholder { line: 1, col: 34 },
+                    FStringTokenPart::Literal("!".to_string()),
+                ]),
+                TokenKind::String(String::new()),
+                TokenKind::String("{plain}".to_string()),
+                TokenKind::Eof,
+            ]
+        );
+        assert!(tokenize(r#""unclosed {name""#).unwrap_err().contains("unclosed"));
+        assert!(tokenize(r#""stray }""#).unwrap_err().contains("unmatched"));
+        assert!(tokenize(r#""unterminated"#).unwrap_err().contains("unterminated"));
+    }
+
+    #[test]
+    fn lexes_backtick_raw_strings() {
+        assert_eq!(
+            kinds("`{\"ok\": true}` `C:\\Users\\noor` `line1\nline2` ``"),
+            vec![
+                TokenKind::String("{\"ok\": true}".to_string()),
+                TokenKind::String("C:\\Users\\noor".to_string()),
+                TokenKind::String("line1\nline2".to_string()),
+                TokenKind::String(String::new()),
+                TokenKind::Eof,
+            ]
+        );
+        assert!(
+            tokenize("`unterminated raw")
+                .unwrap_err()
+                .contains("unterminated raw string")
+        );
     }
 }

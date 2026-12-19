@@ -6,8 +6,15 @@ use crate::ir::*;
 use crate::typecheck::*;
 
 use super::containers::{drop_fn_name, type_needs_drop};
-use super::emit::{collect_pattern_checks, emit_expr, emit_place_addr};
+use super::emit::{collect_pattern_checks, emit_expr, emit_place_addr, emit_safe_binary, emit_safe_cast, emit_safe_unary};
 use super::{CodegenOptions, c_type};
+
+struct AsyncLeafDrop {
+    c_name: String,
+    path: Vec<String>,
+    ty: Type,
+    flag_name: String,
+}
 
 struct AsyncFrameInfo {
     fut_c: String,
@@ -18,168 +25,194 @@ struct AsyncFrameInfo {
     async_scopes: Vec<String>,
     async_scope_joins: usize,
     flags: Vec<String>,
+    leaf_drops: Vec<AsyncLeafDrop>,
     awaits: Vec<(usize, FutureId)>,
     for_loops: Vec<(usize, Type, bool)>,
 }
 
-fn collect_vars_in_stmts(
-    stmts: &[IrStmt],
-    vars: &mut Vec<(String, Type)>,
-    var_set: &mut HashSet<String>,
-    async_scopes: &mut Vec<String>,
-    async_scope_joins: &mut usize,
-    flags: &mut Vec<String>,
-    flag_set: &mut HashSet<String>,
-    awaits: &mut Vec<(usize, FutureId)>,
-    for_loops: &mut Vec<(usize, Type, bool)>,
-) {
-    for stmt in stmts {
-        match stmt {
-            IrStmt::Let {
-                c_name,
-                ty,
-                value,
-                drop_flags,
-                ..
-            } => {
-                collect_awaits_in_expr(value, awaits);
-                if var_set.insert(c_name.clone()) {
-                    vars.push((c_name.clone(), *ty));
-                }
-                for (_, fname) in drop_flags {
-                    if flag_set.insert(fname.clone()) {
-                        flags.push(fname.clone());
-                    }
-                }
+fn resolve_field_path_ty(base_ty: Type, path: &[String], program: &IrProgram) -> Type {
+    let mut cur = base_ty;
+    for seg in path {
+        if let Type::Struct(sid) = cur
+            && let Some(f) = program.structs[sid.0].fields.iter().find(|f| f.name == *seg) {
+                cur = f.ty;
             }
-            IrStmt::Assign { target, value, .. } => {
-                collect_awaits_in_expr(target, awaits);
-                collect_awaits_in_expr(value, awaits);
-            }
-            IrStmt::Expr(e) | IrStmt::DropTemp { expr: e } => collect_awaits_in_expr(e, awaits),
-            IrStmt::Return { value, drops } => {
-                if let Some((v, _)) = value {
-                    collect_awaits_in_expr(v, awaits);
-                }
-                collect_vars_in_stmts(drops, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-            }
-            IrStmt::SetDropFlag { flag_name, .. } | IrStmt::DropIfFlag { flag_name, .. } => {
-                if flag_set.insert(flag_name.clone()) {
-                    flags.push(flag_name.clone());
-                }
-            }
-            IrStmt::Scope(body) | IrStmt::SyncScope { body, .. } => {
-                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-            }
-            IrStmt::AsyncScope { scope_var, body } => {
-                async_scopes.push(scope_var.clone());
-                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-            }
-            IrStmt::AsyncScopeJoin { .. } => {
-                *async_scope_joins += 1;
-            }
-            IrStmt::If {
-                cond,
-                then_body,
-                else_body,
-            } => {
-                collect_awaits_in_expr(cond, awaits);
-                collect_vars_in_stmts(then_body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-                if let Some(eb) = else_body {
-                    collect_vars_in_stmts(eb, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-                }
-            }
-            IrStmt::While { cond, body } => {
-                collect_awaits_in_expr(cond, awaits);
-                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-            }
-            IrStmt::ForRange {
-                var_c_name,
-                start,
-                end,
-                body,
-            } => {
-                collect_awaits_in_expr(start, awaits);
-                collect_awaits_in_expr(end, awaits);
-                if var_set.insert(var_c_name.clone()) {
-                    vars.push((var_c_name.clone(), Type::Int));
-                }
-                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-            }
-            IrStmt::For {
-                var_c_name,
-                elem_ty,
-                iter,
-                drop_temp_iter,
-                body,
-                ..
-            } => {
-                collect_awaits_in_expr(iter, awaits);
-                let lid = for_loops.len();
-                for_loops.push((lid, iter.ty, *drop_temp_iter));
-                if var_set.insert(var_c_name.clone()) {
-                    vars.push((var_c_name.clone(), *elem_ty));
-                }
-                collect_vars_in_stmts(body, vars, var_set, async_scopes, async_scope_joins, flags, flag_set, awaits, for_loops);
-            }
-            IrStmt::Match { expr, arms, .. } => {
-                collect_awaits_in_expr(expr, awaits);
-                for arm in arms {
-                    collect_pattern_vars(&arm.pattern, vars, var_set);
-                    for (_, fname) in &arm.arm_drop_flags {
-                        if flag_set.insert(fname.clone()) {
-                            flags.push(fname.clone());
-                        }
-                    }
-                    if let Some(g) = &arm.guard {
-                        collect_awaits_in_expr(g, awaits);
-                    }
-                    collect_vars_in_stmts(
-                        &arm.body,
-                        vars,
-                        var_set,
-                        async_scopes,
-                        async_scope_joins,
-                        flags,
-                        flag_set,
-                        awaits,
-                        for_loops,
-                    );
-                }
-            }
-            IrStmt::DropDirect { .. }
-            | IrStmt::Break
-            | IrStmt::Continue
-            | IrStmt::Line(_)
-            | IrStmt::SyncScopeSpawn { .. }
-            | IrStmt::SyncScopeJoin { .. }
-            | IrStmt::AsyncScopeSpawn { .. } => {}
-        }
     }
+    cur
 }
 
-fn collect_pattern_vars(
-    pat: &IrPattern,
-    vars: &mut Vec<(String, Type)>,
-    var_set: &mut HashSet<String>,
-) {
-    match pat {
-        IrPattern::Binding { c_name, ty, .. } => {
-            if var_set.insert(c_name.clone()) {
-                vars.push((c_name.clone(), *ty));
+struct FrameCollector<'a> {
+    program: &'a IrProgram,
+    vars: Vec<(String, Type)>,
+    var_set: HashSet<String>,
+    local_map: HashMap<LocalId, (String, Type)>,
+    async_scopes: Vec<String>,
+    async_scope_joins: usize,
+    flags: Vec<String>,
+    flag_set: HashSet<String>,
+    leaf_drops: Vec<AsyncLeafDrop>,
+    leaf_drop_set: HashSet<String>,
+    awaits: Vec<(usize, FutureId)>,
+    for_loops: Vec<(usize, Type, bool)>,
+}
+
+impl<'a> FrameCollector<'a> {
+    fn register_flag(&mut self, fname: &str) {
+        if self.flag_set.insert(fname.to_string()) {
+            self.flags.push(fname.to_string());
+        }
+    }
+
+    fn register_leaf_drop(&mut self, fk: &FlagKey, fname: &str) {
+        self.register_flag(fname);
+        if self.leaf_drop_set.insert(fname.to_string())
+            && let Some((c_name, base_ty)) = self.local_map.get(&fk.local).cloned() {
+                let leaf_ty = resolve_field_path_ty(base_ty, &fk.path, self.program);
+                self.leaf_drops.push(AsyncLeafDrop {
+                    c_name,
+                    path: fk.path.clone(),
+                    ty: leaf_ty,
+                    flag_name: fname.to_string(),
+                });
+            }
+    }
+
+    fn collect_stmts(&mut self, stmts: &[IrStmt]) {
+        for stmt in stmts {
+            match stmt {
+                IrStmt::Let {
+                    local,
+                    c_name,
+                    ty,
+                    value,
+                    drop_flags,
+                } => {
+                    collect_awaits_in_expr(value, &mut self.awaits);
+                    if self.var_set.insert(c_name.clone()) {
+                        self.vars.push((c_name.clone(), *ty));
+                    }
+                    self.local_map.insert(*local, (c_name.clone(), *ty));
+                    for (fk, fname) in drop_flags {
+                        self.register_leaf_drop(fk, fname);
+                    }
+                }
+                IrStmt::Assign { target, value, .. } => {
+                    collect_awaits_in_expr(target, &mut self.awaits);
+                    collect_awaits_in_expr(value, &mut self.awaits);
+                }
+                IrStmt::Expr(e) | IrStmt::DropTemp { expr: e } => {
+                    collect_awaits_in_expr(e, &mut self.awaits);
+                }
+                IrStmt::Return { value, drops } => {
+                    if let Some((v, _)) = value {
+                        collect_awaits_in_expr(v, &mut self.awaits);
+                    }
+                    self.collect_stmts(drops);
+                }
+                IrStmt::SetDropFlag { flag_name, .. } | IrStmt::DropIfFlag { flag_name, .. } => {
+                    self.register_flag(flag_name);
+                }
+                IrStmt::Scope(body) | IrStmt::SyncScope { body, .. } => {
+                    self.collect_stmts(body);
+                }
+                IrStmt::AsyncScope { scope_var, body } => {
+                    self.async_scopes.push(scope_var.clone());
+                    self.collect_stmts(body);
+                }
+                IrStmt::AsyncScopeJoin { .. } => {
+                    self.async_scope_joins += 1;
+                }
+                IrStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                } => {
+                    collect_awaits_in_expr(cond, &mut self.awaits);
+                    self.collect_stmts(then_body);
+                    if let Some(eb) = else_body {
+                        self.collect_stmts(eb);
+                    }
+                }
+                IrStmt::While { cond, body } => {
+                    collect_awaits_in_expr(cond, &mut self.awaits);
+                    self.collect_stmts(body);
+                }
+                IrStmt::ForRange {
+                    var_c_name,
+                    start,
+                    end,
+                    body,
+                } => {
+                    collect_awaits_in_expr(start, &mut self.awaits);
+                    collect_awaits_in_expr(end, &mut self.awaits);
+                    if self.var_set.insert(var_c_name.clone()) {
+                        self.vars.push((var_c_name.clone(), Type::Int));
+                    }
+                    self.collect_stmts(body);
+                }
+                IrStmt::For {
+                    var_c_name,
+                    elem_ty,
+                    iter,
+                    drop_temp_iter,
+                    body,
+                    ..
+                } => {
+                    collect_awaits_in_expr(iter, &mut self.awaits);
+                    let lid = self.for_loops.len();
+                    self.for_loops.push((lid, iter.ty, *drop_temp_iter));
+                    if self.var_set.insert(var_c_name.clone()) {
+                        self.vars.push((var_c_name.clone(), *elem_ty));
+                    }
+                    self.collect_stmts(body);
+                }
+                IrStmt::Match { expr, arms, .. } => {
+                    collect_awaits_in_expr(expr, &mut self.awaits);
+                    for arm in arms {
+                        self.collect_pattern_vars(&arm.pattern);
+                        for (fk, fname) in &arm.arm_drop_flags {
+                            self.register_leaf_drop(fk, fname);
+                        }
+                        if let Some(g) = &arm.guard {
+                            collect_awaits_in_expr(g, &mut self.awaits);
+                        }
+                        self.collect_stmts(&arm.body);
+                    }
+                }
+                IrStmt::DropDirect { .. }
+                | IrStmt::Break
+                | IrStmt::Continue
+                | IrStmt::Line(_)
+                | IrStmt::SyncScopeSpawn { .. }
+                | IrStmt::SyncScopeJoin { .. }
+                | IrStmt::AsyncScopeSpawn { .. } => {}
             }
         }
-        IrPattern::Variant { bindings, .. } => {
-            for f in bindings {
-                collect_pattern_vars(f, vars, var_set);
+    }
+
+    fn collect_pattern_vars(&mut self, pat: &IrPattern) {
+        match pat {
+            IrPattern::Binding { local, c_name, ty, .. } => {
+                if self.var_set.insert(c_name.clone()) {
+                    self.vars.push((c_name.clone(), *ty));
+                }
+                self.local_map.insert(*local, (c_name.clone(), *ty));
             }
-        }
-        IrPattern::Or(pats) => {
-            if let Some(first) = pats.first() {
-                collect_pattern_vars(first, vars, var_set);
+            IrPattern::Variant { bindings, .. } => {
+                for f in bindings {
+                    self.collect_pattern_vars(f);
+                }
             }
+            IrPattern::Or(pats) => {
+                if let Some(first) = pats.first() {
+                    self.collect_pattern_vars(first);
+                }
+            }
+            IrPattern::Wildcard
+            | IrPattern::Int(_)
+            | IrPattern::Bool(_)
+            | IrPattern::String(_) => {}
         }
-        IrPattern::Wildcard | IrPattern::Int(_) | IrPattern::Bool(_) | IrPattern::String(_) => {}
     }
 }
 
@@ -202,11 +235,16 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::Cast { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
+        | IrExprKind::Print { arg: e }
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::StringLen { expr: e }
         | IrExprKind::StringTrim { s: e }
         | IrExprKind::IntToString { expr: e }
+        | IrExprKind::UIntToString { expr: e }
+        | IrExprKind::FloatToString { expr: e }
+        | IrExprKind::BoolToString { expr: e }
+        | IrExprKind::StringFromByte { byte: e }
         | IrExprKind::ListLen { expr: e }
         | IrExprKind::ListPop { list: e, .. }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
@@ -215,8 +253,13 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }
         | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringTrySlice { s: left, span: right, .. }
+        | IrExprKind::ListTryGet { list: left, index: right, .. }
+        | IrExprKind::MapTryGet { map: left, key: right, .. }
+        | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
         | IrExprKind::StringContains { s: left, arg: right }
         | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringCompare { s: left, arg: right }
         | IrExprKind::StringEndsWith { s: left, arg: right }
         | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right } => {
@@ -247,60 +290,62 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
 fn build_frame_info(func: &IrFunction, program: &IrProgram) -> AsyncFrameInfo {
     let fid = func.future_id.expect("async function has future_id");
     let fut = &program.futures[fid.0];
-    let mut vars = Vec::new();
-    let mut var_set = HashSet::new();
     let mut ptr_vars = HashSet::new();
-    let mut async_scopes = Vec::new();
-    let mut async_scope_joins = 0usize;
-    let mut flags = Vec::new();
-    let mut flag_set = HashSet::new();
-    let mut awaits = Vec::new();
-    let mut for_loops = Vec::new();
+    let mut col = FrameCollector {
+        program,
+        vars: Vec::new(),
+        var_set: HashSet::new(),
+        local_map: HashMap::new(),
+        async_scopes: Vec::new(),
+        async_scope_joins: 0,
+        flags: Vec::new(),
+        flag_set: HashSet::new(),
+        leaf_drops: Vec::new(),
+        leaf_drop_set: HashSet::new(),
+        awaits: Vec::new(),
+        for_loops: Vec::new(),
+    };
 
     for p in &func.params {
-        if let IrParam::Value { mode, c_name, ty, .. } = p {
-            if var_set.insert(c_name.clone()) {
-                vars.push((c_name.clone(), *ty));
+        if let IrParam::Value {
+            local,
+            mode,
+            c_name,
+            ty,
+        } = p
+        {
+            if col.var_set.insert(c_name.clone()) {
+                col.vars.push((c_name.clone(), *ty));
             }
+            col.local_map.insert(*local, (c_name.clone(), *ty));
             if *mode == ParamMode::Mut {
                 ptr_vars.insert(c_name.clone());
             }
         }
     }
-    for (_, fname) in &func.param_drop_flags {
-        if flag_set.insert(fname.clone()) {
-            flags.push(fname.clone());
-        }
+    for (fk, fname) in &func.param_drop_flags {
+        col.register_leaf_drop(fk, fname);
     }
-    collect_vars_in_stmts(
-        &func.body,
-        &mut vars,
-        &mut var_set,
-        &mut async_scopes,
-        &mut async_scope_joins,
-        &mut flags,
-        &mut flag_set,
-        &mut awaits,
-        &mut for_loops,
-    );
+    col.collect_stmts(&func.body);
 
     AsyncFrameInfo {
         fut_c: fut.c_name.clone(),
         out_ty: fut.out_ty,
-        vars,
-        var_set,
+        vars: col.vars,
+        var_set: col.var_set,
         ptr_vars,
-        async_scopes,
-        async_scope_joins,
-        flags,
-        awaits,
-        for_loops,
+        async_scopes: col.async_scopes,
+        async_scope_joins: col.async_scope_joins,
+        flags: col.flags,
+        leaf_drops: col.leaf_drops,
+        awaits: col.awaits,
+        for_loops: col.for_loops,
     }
 }
 
 fn emit_reactor_runtime(out: &mut String) {
     out.push_str(include_str!("runtime/async_reactor.c"));
-    out.push_str("\n");
+    out.push('\n');
 }
 
 pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProgram) {
@@ -555,9 +600,6 @@ fn emit_async_frame_struct(out: &mut String, info: &AsyncFrameInfo, program: &Ir
             writeln!(out, "    {ct} *{v_c};").unwrap();
         } else {
             writeln!(out, "    {ct} {v_c};").unwrap();
-            if type_needs_drop(*v_ty, program) {
-                writeln!(out, "    _Bool __init_{v_c};").unwrap();
-            }
         }
     }
     for scope_var in &info.async_scopes {
@@ -622,15 +664,25 @@ fn emit_async_drop_and_poll_decl(out: &mut String, info: &AsyncFrameInfo, progra
     for scope_var in info.async_scopes.iter().rev() {
         writeln!(out, "    __noor_async_scope_drop(&__f->{scope_var});").unwrap();
     }
-    for (v_c, v_ty) in info.vars.iter().rev() {
-        if !info.ptr_vars.contains(v_c) && type_needs_drop(*v_ty, program) {
-            let df = drop_fn_name(*v_ty, program);
-            writeln!(
-                out,
-                "    if (__f->__init_{v_c}) {{ {df}(&__f->{v_c}); __f->__init_{v_c} = 0; }}"
-            )
-            .unwrap();
-        }
+    for ld in info.leaf_drops.iter().rev() {
+        let df = drop_fn_name(ld.ty, program);
+        let target = if ld.path.is_empty() {
+            format!("__f->{}", ld.c_name)
+        } else {
+            let fp = ld
+                .path
+                .iter()
+                .map(|f| format!("noor_{f}"))
+                .collect::<Vec<_>>()
+                .join(".");
+            format!("__f->{}.{fp}", ld.c_name)
+        };
+        writeln!(
+            out,
+            "    if (__f->{}) {{ {df}(&{target}); __f->{} = 0; }}",
+            ld.flag_name, ld.flag_name
+        )
+        .unwrap();
     }
     writeln!(out, "    __f->__state = -1;").unwrap();
     writeln!(out, "}}").unwrap();
@@ -689,11 +741,16 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::Cast { expr: e, .. }
             | IrExprKind::Clone { expr: e }
             | IrExprKind::FieldAccess { base: e, .. }
-            | IrExprKind::Println { arg: e }
+            | IrExprKind::Print { arg: e }
+        | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
             | IrExprKind::StringLen { expr: e }
         | IrExprKind::StringTrim { s: e }
             | IrExprKind::IntToString { expr: e }
+        | IrExprKind::UIntToString { expr: e }
+        | IrExprKind::FloatToString { expr: e }
+        | IrExprKind::BoolToString { expr: e }
+        | IrExprKind::StringFromByte { byte: e }
             | IrExprKind::ListLen { expr: e }
             | IrExprKind::ListPop { list: e, .. }
             | IrExprKind::Await { future: e, .. }
@@ -811,8 +868,13 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::StringConcat { left, right }
             | IrExprKind::StringByteAt { s: left, index: right }
             | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringTrySlice { s: left, span: right, .. }
+        | IrExprKind::ListTryGet { list: left, index: right, .. }
+        | IrExprKind::MapTryGet { map: left, key: right, .. }
+        | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
         | IrExprKind::StringContains { s: left, arg: right }
         | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringCompare { s: left, arg: right }
         | IrExprKind::StringEndsWith { s: left, arg: right }
         | IrExprKind::StringSplit { s: left, arg: right, .. }
             | IrExprKind::Index { base: left, index: right }
@@ -936,39 +998,20 @@ impl<'a> PollEmitter<'a> {
                 let r = self.emit_expr_hoisting_awaits(out, right, pad);
                 let tmp = format!("__await_tmp_{}", self.next_tmp());
                 let ct = c_type(expr.ty, self.program);
-                let op_str = match op {
-                    BinaryOp::Add => "+",
-                    BinaryOp::Sub => "-",
-                    BinaryOp::Mul => "*",
-                    BinaryOp::Div => "/",
-                    BinaryOp::Mod => "%",
-                    BinaryOp::Eq => "==",
-                    BinaryOp::Neq => "!=",
-                    BinaryOp::Lt => "<",
-                    BinaryOp::Lte => "<=",
-                    BinaryOp::Gt => ">",
-                    BinaryOp::Gte => ">=",
-                    BinaryOp::And => "&&",
-                    BinaryOp::Or => "||",
-                };
-                writeln!(out, "{pad}{ct} {tmp} = ({l} {op_str} {r});").unwrap();
+                let res_c = emit_safe_binary(*op, left.ty, &l, &r);
+                writeln!(out, "{pad}{ct} {tmp} = {res_c};").unwrap();
                 tmp
             }
             IrExprKind::Unary { op, expr: inner } => {
                 let e = self.emit_expr_hoisting_awaits(out, inner, pad);
-                let op_str = match op {
-                    UnaryOp::Neg => "-",
-                    UnaryOp::Not => "!",
-                };
-                format!("({op_str}{e})")
+                emit_safe_unary(*op, inner.ty, &e)
             }
             IrExprKind::Cast {
                 expr: inner,
                 target_ty,
             } => {
                 let e = self.emit_expr_hoisting_awaits(out, inner, pad);
-                let ct = c_type(*target_ty, self.program);
-                format!("(({ct})({e}))")
+                emit_safe_cast(inner.ty, *target_ty, &e, self.program)
             }
             IrExprKind::StringConcat { left, right } => {
                 let l = self.emit_expr_hoisting_awaits(out, left, pad);
@@ -1090,10 +1133,8 @@ impl<'a> PollEmitter<'a> {
                     ..
                 } => {
                     let val_c = self.emit_expr_hoisting_awaits(out, value, &pad);
+                    let _ = ty;
                     writeln!(out, "{pad}__f->{c_name} = {val_c};").unwrap();
-                    if type_needs_drop(*ty, self.program) {
-                        writeln!(out, "{pad}__f->__init_{c_name} = 1;").unwrap();
-                    }
                     for (_, fname) in drop_flags {
                         writeln!(out, "{pad}__f->{fname} = 1;").unwrap();
                     }
@@ -1111,15 +1152,41 @@ impl<'a> PollEmitter<'a> {
                         let df = drop_fn_name(target.ty, self.program);
                         writeln!(out, "{pad}{df}({target_ptr});").unwrap();
                     }
-                    let op_str = match op {
-                        AssignOp::Assign => "=",
-                        AssignOp::AddAssign => "+=",
-                        AssignOp::SubAssign => "-=",
-                        AssignOp::MulAssign => "*=",
-                        AssignOp::DivAssign => "/=",
-                        AssignOp::ModAssign => "%=",
-                    };
-                    writeln!(out, "{pad}*({target_ptr}) {op_str} {val_c};").unwrap();
+                    if *op != AssignOp::Assign && target.ty.is_int() {
+                        let bin_op = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            AssignOp::DivAssign => BinaryOp::Div,
+                            AssignOp::ModAssign => BinaryOp::Mod,
+                            AssignOp::BitAndAssign => BinaryOp::BitAnd,
+                            AssignOp::BitOrAssign => BinaryOp::BitOr,
+                            AssignOp::BitXorAssign => BinaryOp::BitXor,
+                            AssignOp::ShlAssign => BinaryOp::Shl,
+                            AssignOp::ShrAssign => BinaryOp::Shr,
+                            AssignOp::Assign => unreachable!(),
+                        };
+                        let tmp = format!("__await_slot_{}", self.next_tmp());
+                        let elem_c = c_type(target.ty, self.program);
+                        let res_c = emit_safe_binary(bin_op, target.ty, &format!("*{tmp}"), &val_c);
+                        writeln!(out, "{pad}{elem_c} *{tmp} = {target_ptr};").unwrap();
+                        writeln!(out, "{pad}*{tmp} = {res_c};").unwrap();
+                    } else {
+                        let op_str = match op {
+                            AssignOp::Assign => "=",
+                            AssignOp::AddAssign => "+=",
+                            AssignOp::SubAssign => "-=",
+                            AssignOp::MulAssign => "*=",
+                            AssignOp::DivAssign => "/=",
+                            AssignOp::ModAssign => "%=",
+                            AssignOp::BitAndAssign => "&=",
+                            AssignOp::BitOrAssign => "|=",
+                            AssignOp::BitXorAssign => "^=",
+                            AssignOp::ShlAssign => "<<=",
+                            AssignOp::ShrAssign => ">>=",
+                        };
+                        writeln!(out, "{pad}*({target_ptr}) {op_str} {val_c};").unwrap();
+                    }
                 }
                 IrStmt::Expr(e) => {
                     let e_c = self.emit_expr_hoisting_awaits(out, e, &pad);
@@ -1148,7 +1215,6 @@ impl<'a> PollEmitter<'a> {
                     let df = drop_fn_name(*ty, self.program);
                     if path.is_empty() {
                         writeln!(out, "{pad}{df}(&__f->{local_c_name});").unwrap();
-                        writeln!(out, "{pad}__f->__init_{local_c_name} = 0;").unwrap();
                     } else {
                         let field_path = path
                             .iter()
@@ -1156,6 +1222,11 @@ impl<'a> PollEmitter<'a> {
                             .collect::<Vec<_>>()
                             .join(".");
                         writeln!(out, "{pad}{df}(&__f->{local_c_name}.{field_path});").unwrap();
+                    }
+                    for ld in &self.info.leaf_drops {
+                        if ld.c_name == *local_c_name && ld.path.starts_with(path) {
+                            writeln!(out, "{pad}__f->{} = 0;", ld.flag_name).unwrap();
+                        }
                     }
                 }
                 IrStmt::DropIfFlag {
@@ -1168,7 +1239,7 @@ impl<'a> PollEmitter<'a> {
                     if path.is_empty() {
                         writeln!(
                             out,
-                            "{pad}if (__f->{flag_name}) {{ {df}(&__f->{local_c_name}); __f->{flag_name} = 0; __f->__init_{local_c_name} = 0; }}"
+                            "{pad}if (__f->{flag_name}) {{ {df}(&__f->{local_c_name}); __f->{flag_name} = 0; }}"
                         )
                         .unwrap();
                     } else {
@@ -1405,11 +1476,16 @@ fn expr_has_await(expr: &IrExpr) -> bool {
         | IrExprKind::Cast { expr: e, .. }
         | IrExprKind::Clone { expr: e }
         | IrExprKind::FieldAccess { base: e, .. }
+        | IrExprKind::Print { arg: e }
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::StringLen { expr: e }
         | IrExprKind::StringTrim { s: e }
         | IrExprKind::IntToString { expr: e }
+        | IrExprKind::UIntToString { expr: e }
+        | IrExprKind::FloatToString { expr: e }
+        | IrExprKind::BoolToString { expr: e }
+        | IrExprKind::StringFromByte { byte: e }
         | IrExprKind::ListLen { expr: e }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
         | IrExprKind::EnumVariantField { expr: e, .. } => expr_has_await(e),
@@ -1419,6 +1495,7 @@ fn expr_has_await(expr: &IrExpr) -> bool {
         | IrExprKind::StringSlice { s: left, span: right }
         | IrExprKind::StringContains { s: left, arg: right }
         | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringCompare { s: left, arg: right }
         | IrExprKind::StringEndsWith { s: left, arg: right }
         | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right } => {
@@ -1463,11 +1540,8 @@ pub(super) fn emit_async_function(
     writeln!(out, "    noor_{fut_c} __f = {{0}};").unwrap();
     writeln!(out, "    __f.__state = 0;").unwrap();
     for p in &func.params {
-        if let IrParam::Value { mode, c_name, ty, .. } = p {
+        if let IrParam::Value { c_name, .. } = p {
             writeln!(out, "    __f.{c_name} = {c_name};").unwrap();
-            if *mode != ParamMode::Mut && type_needs_drop(*ty, program) {
-                writeln!(out, "    __f.__init_{c_name} = 1;").unwrap();
-            }
         }
     }
     for (_, fname) in &func.param_drop_flags {

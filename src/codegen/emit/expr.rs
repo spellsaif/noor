@@ -1,5 +1,150 @@
 use super::*;
 
+pub(in crate::codegen) fn emit_safe_unary(op: UnaryOp, inner_ty: Type, inner_c: &str) -> String {
+    match op {
+        UnaryOp::Not => format!("(!{inner_c})"),
+        UnaryOp::Neg => match inner_ty {
+            Type::Int => format!("((long long)(0ULL - (unsigned long long)({inner_c})))"),
+            Type::Int32 => format!("((int)(0U - (unsigned int)({inner_c})))"),
+            Type::Int16 => format!("((short)(0U - (unsigned int)(unsigned short)({inner_c})))"),
+            Type::Int8 => format!("((signed char)(0U - (unsigned int)(unsigned char)({inner_c})))"),
+            _ => format!("(-{inner_c})"),
+        },
+        UnaryOp::BitNot => match inner_ty {
+            Type::Int => format!("((long long)(~(unsigned long long)({inner_c})))"),
+            Type::Int32 => format!("((int)(~(unsigned int)({inner_c})))"),
+            Type::Int16 => format!("((short)(~(unsigned int)(unsigned short)({inner_c})))"),
+            Type::Int8 => format!("((signed char)(~(unsigned int)(unsigned char)({inner_c})))"),
+            Type::UInt64 => format!("(~(unsigned long long)({inner_c}))"),
+            Type::UInt32 => format!("(~(unsigned int)({inner_c}))"),
+            Type::UInt16 => format!("((unsigned short)(~(unsigned int)({inner_c})))"),
+            Type::UInt8 => format!("((unsigned char)(~(unsigned int)({inner_c})))"),
+            _ => unreachable!(),
+        },
+    }
+}
+
+pub(in crate::codegen) fn emit_safe_cast(inner_ty: Type, target_ty: Type, inner_c: &str, program: &IrProgram) -> String {
+    if inner_ty.is_float() && target_ty.is_int() {
+        let fn_name = match target_ty {
+            Type::Int => "noor_f64_to_i64",
+            Type::Int32 => "noor_f64_to_i32",
+            Type::Int16 => "noor_f64_to_i16",
+            Type::Int8 => "noor_f64_to_i8",
+            Type::UInt64 => "noor_f64_to_u64",
+            Type::UInt32 => "noor_f64_to_u32",
+            Type::UInt16 => "noor_f64_to_u16",
+            Type::UInt8 => "noor_f64_to_u8",
+            _ => unreachable!(),
+        };
+        return format!("{fn_name}((double)({inner_c}))");
+    }
+    let ct = c_type(target_ty, program);
+    format!("(({ct})({inner_c}))")
+}
+
+pub(in crate::codegen) fn emit_safe_binary(op: BinaryOp, left_ty: Type, l_c: &str, r_c: &str) -> String {
+    match op {
+        BinaryOp::Div if left_ty.is_int() => match left_ty {
+            Type::Int => format!("noor_sdiv_i64({l_c}, {r_c})"),
+            Type::Int32 => format!("noor_sdiv_i32({l_c}, {r_c})"),
+            Type::Int16 => format!("noor_sdiv_i16({l_c}, {r_c})"),
+            Type::Int8 => format!("noor_sdiv_i8({l_c}, {r_c})"),
+            Type::UInt64 => format!("noor_udiv_u64({l_c}, {r_c})"),
+            Type::UInt32 => format!("((unsigned int)noor_udiv_u64({l_c}, {r_c}))"),
+            Type::UInt16 => format!("((unsigned short)noor_udiv_u64({l_c}, {r_c}))"),
+            Type::UInt8 => format!("((unsigned char)noor_udiv_u64({l_c}, {r_c}))"),
+            _ => unreachable!(),
+        },
+        BinaryOp::Mod if left_ty.is_int() => match left_ty {
+            Type::Int => format!("noor_smod_i64({l_c}, {r_c})"),
+            Type::Int32 => format!("noor_smod_i32({l_c}, {r_c})"),
+            Type::Int16 => format!("noor_smod_i16({l_c}, {r_c})"),
+            Type::Int8 => format!("noor_smod_i8({l_c}, {r_c})"),
+            Type::UInt64 => format!("noor_umod_u64({l_c}, {r_c})"),
+            Type::UInt32 => format!("((unsigned int)noor_umod_u64({l_c}, {r_c}))"),
+            Type::UInt16 => format!("((unsigned short)noor_umod_u64({l_c}, {r_c}))"),
+            Type::UInt8 => format!("((unsigned char)noor_umod_u64({l_c}, {r_c}))"),
+            _ => unreachable!(),
+        },
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if left_ty.is_signed_int() => {
+            let op_c = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                _ => unreachable!(),
+            };
+            match left_ty {
+                Type::Int => format!("((long long)((unsigned long long)({l_c}) {op_c} (unsigned long long)({r_c})))"),
+                Type::Int32 => format!("((int)((unsigned int)({l_c}) {op_c} (unsigned int)({r_c})))"),
+                Type::Int16 => format!("((short)((unsigned int)(unsigned short)({l_c}) {op_c} (unsigned int)(unsigned short)({r_c})))"),
+                Type::Int8 => format!("((signed char)((unsigned int)(unsigned char)({l_c}) {op_c} (unsigned int)(unsigned char)({r_c})))"),
+                _ => unreachable!(),
+            }
+        }
+        BinaryOp::Shl => match left_ty {
+            Type::Int => format!("noor_shl_i64({l_c}, {r_c})"),
+            Type::Int32 => format!("noor_shl_i32({l_c}, {r_c})"),
+            Type::Int16 => format!("noor_shl_i16({l_c}, {r_c})"),
+            Type::Int8 => format!("noor_shl_i8({l_c}, {r_c})"),
+            Type::UInt64 => format!("noor_shl_u64({l_c}, {r_c})"),
+            Type::UInt32 => format!("noor_shl_u32({l_c}, {r_c})"),
+            Type::UInt16 => format!("noor_shl_u16({l_c}, {r_c})"),
+            Type::UInt8 => format!("noor_shl_u8({l_c}, {r_c})"),
+            _ => unreachable!(),
+        },
+        BinaryOp::Shr => match left_ty {
+            Type::Int => format!("noor_shr_i64({l_c}, {r_c})"),
+            Type::Int32 => format!("noor_shr_i32({l_c}, {r_c})"),
+            Type::Int16 => format!("noor_shr_i16({l_c}, {r_c})"),
+            Type::Int8 => format!("noor_shr_i8({l_c}, {r_c})"),
+            Type::UInt64 => format!("noor_shr_u64({l_c}, {r_c})"),
+            Type::UInt32 => format!("noor_shr_u32({l_c}, {r_c})"),
+            Type::UInt16 => format!("noor_shr_u16({l_c}, {r_c})"),
+            Type::UInt8 => format!("noor_shr_u8({l_c}, {r_c})"),
+            _ => unreachable!(),
+        },
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            let op_c = match op {
+                BinaryOp::BitAnd => "&",
+                BinaryOp::BitOr => "|",
+                BinaryOp::BitXor => "^",
+                _ => unreachable!(),
+            };
+            match left_ty {
+                Type::Int => format!("((long long)((unsigned long long)({l_c}) {op_c} (unsigned long long)({r_c})))"),
+                Type::Int32 => format!("((int)((unsigned int)({l_c}) {op_c} (unsigned int)({r_c})))"),
+                Type::Int16 => format!("((short)((unsigned int)(unsigned short)({l_c}) {op_c} (unsigned int)(unsigned short)({r_c})))"),
+                Type::Int8 => format!("((signed char)((unsigned int)(unsigned char)({l_c}) {op_c} (unsigned int)(unsigned char)({r_c})))"),
+                Type::UInt64 => format!("((unsigned long long)({l_c}) {op_c} (unsigned long long)({r_c}))"),
+                Type::UInt32 => format!("((unsigned int)({l_c}) {op_c} (unsigned int)({r_c}))"),
+                Type::UInt16 => format!("((unsigned short)((unsigned int)({l_c}) {op_c} (unsigned int)({r_c})))"),
+                Type::UInt8 => format!("((unsigned char)((unsigned int)({l_c}) {op_c} (unsigned int)({r_c})))"),
+                _ => unreachable!(),
+            }
+        }
+        _ => {
+            let op_c = match op {
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::Mod => "%",
+                BinaryOp::Eq => "==",
+                BinaryOp::Neq => "!=",
+                BinaryOp::Lt => "<",
+                BinaryOp::Lte => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::Gte => ">=",
+                BinaryOp::And => "&&",
+                BinaryOp::Or => "||",
+                BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor | BinaryOp::Shl | BinaryOp::Shr => unreachable!(),
+            };
+            format!("({l_c} {op_c} {r_c})")
+        }
+    }
+}
+
 pub(in crate::codegen) fn emit_lvalue(expr: &IrExpr, program: &IrProgram) -> String {
     match &expr.kind {
         IrExprKind::Var {
@@ -102,14 +247,20 @@ pub(in crate::codegen) fn emit_c_string_literal(s: &str) -> String {
 pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
     match &expr.kind {
         IrExprKind::Int(n) => match expr.ty {
-            Type::UInt64 => format!("{n}ULL"),
-            Type::UInt32 => format!("((unsigned int){n}ULL)"),
-            Type::UInt16 => format!("((unsigned short){n}ULL)"),
-            Type::UInt8 => format!("((unsigned char){n}ULL)"),
+            Type::UInt64 => format!("{}ULL", *n as u64),
+            Type::UInt32 => format!("((unsigned int){}ULL)", *n as u64),
+            Type::UInt16 => format!("((unsigned short){}ULL)", *n as u64),
+            Type::UInt8 => format!("((unsigned char){}ULL)", *n as u64),
             Type::Int32 => format!("((int){n}LL)"),
             Type::Int16 => format!("((short){n}LL)"),
             Type::Int8 => format!("((signed char){n}LL)"),
-            _ => format!("{n}LL"),
+            _ => {
+                if *n == i64::MIN {
+                    "(-9223372036854775807LL - 1LL)".to_string()
+                } else {
+                    format!("{n}LL")
+                }
+            }
         },
         IrExprKind::Float(f) => match expr.ty {
             Type::Float32 => format!("((float){f:?})"),
@@ -122,6 +273,13 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let len = s.len();
             format!("noor_str_from_bytes({escaped}, {len}ULL)")
         }
+        IrExprKind::ZeroInit => match expr.ty {
+            Type::Int | Type::Int32 | Type::Int16 | Type::Int8
+            | Type::UInt64 | Type::UInt32 | Type::UInt16 | Type::UInt8
+            | Type::Float | Type::Float32 | Type::Bool => "0".to_string(),
+            Type::Ptr => "NULL".to_string(),
+            ty => format!("(({}){{0}})", c_type(ty, program)),
+        },
         IrExprKind::Var {
             c_name,
             is_mut_param: false,
@@ -246,6 +404,11 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let sp_c = emit_expr(span, program);
             format!("noor_str_slice({ptr}, {sp_c})")
         }
+        IrExprKind::StringTrySlice { s, span, .. } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let sp_c = emit_expr(span, program);
+            format!("noor_str_try_slice({ptr}, {sp_c})")
+        }
         IrExprKind::StringContains { s, arg } => {
             let ptr = emit_place_or_temp_addr(s, program);
             let arg_ptr = emit_place_or_temp_addr(arg, program);
@@ -255,6 +418,11 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let ptr = emit_place_or_temp_addr(s, program);
             let arg_ptr = emit_place_or_temp_addr(arg, program);
             format!("noor_str_starts_with({ptr}, {arg_ptr})")
+        }
+        IrExprKind::StringCompare { s, arg } => {
+            let ptr = emit_place_or_temp_addr(s, program);
+            let arg_ptr = emit_place_or_temp_addr(arg, program);
+            format!("noor_str_compare({ptr}, {arg_ptr})")
         }
         IrExprKind::StringEndsWith { s, arg } => {
             let ptr = emit_place_or_temp_addr(s, program);
@@ -330,6 +498,11 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
         IrExprKind::MapNew { map_id } => {
             let mc = &program.maps[map_id.0].c_name;
             format!("noor_map_new_{mc}()")
+        }
+        IrExprKind::MapKeys { map, map_id, .. } => {
+            let ptr = emit_place_or_temp_addr(map, program);
+            let mc = &program.maps[map_id.0].c_name;
+            format!("noor_{mc}_keys({ptr})")
         }
         IrExprKind::MapLen { expr } => {
             format!("({}).len", emit_expr(expr, program))
@@ -440,6 +613,33 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let ptr = emit_place_or_temp_addr(pool, program);
             let h_c = emit_expr(handle, program);
             format!("(*noor_pool_ptr_{pc}({ptr}, {h_c}))")
+        }
+        IrExprKind::PoolTryGet { pool, handle, .. } => {
+            let Type::Pool(pid) = pool.ty else {
+                unreachable!();
+            };
+            let pc = &program.pools[pid.0].c_name;
+            let ptr = emit_place_or_temp_addr(pool, program);
+            let h_c = emit_expr(handle, program);
+            format!("noor_pool_try_get_{pc}({ptr}, {h_c})")
+        }
+        IrExprKind::ListTryGet { list, index, .. } => {
+            let Type::List(lid) = list.ty else {
+                unreachable!();
+            };
+            let lc = &program.lists[lid.0].c_name;
+            let ptr = emit_place_or_temp_addr(list, program);
+            let idx_c = emit_expr(index, program);
+            format!("noor_list_try_get_{lc}({ptr}, {idx_c})")
+        }
+        IrExprKind::MapTryGet { map, key, .. } => {
+            let Type::Map(mid) = map.ty else {
+                unreachable!();
+            };
+            let mc = &program.maps[mid.0].c_name;
+            let ptr = emit_place_or_temp_addr(map, program);
+            let k_c = emit_expr(key, program);
+            format!("noor_map_try_get_{mc}({ptr}, {k_c})")
         }
         IrExprKind::PoolWith {
             pool,
@@ -599,19 +799,14 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
         }
         IrExprKind::Unary { op, expr: inner } => {
             let inner_c = emit_expr(inner, program);
-            let op_c = match op {
-                UnaryOp::Neg => "-",
-                UnaryOp::Not => "!",
-            };
-            format!("({op_c}{inner_c})")
+            emit_safe_unary(*op, inner.ty, &inner_c)
         }
         IrExprKind::Cast {
             expr: inner,
             target_ty,
         } => {
             let inner_c = emit_expr(inner, program);
-            let ct = c_type(*target_ty, program);
-            format!("(({ct})({inner_c}))")
+            emit_safe_cast(inner.ty, *target_ty, &inner_c, program)
         }
         IrExprKind::Binary { left, op, right } => {
             if left.ty == Type::String {
@@ -664,22 +859,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             }
             let left_c = emit_expr(left, program);
             let right_c = emit_expr(right, program);
-            let op_c = match op {
-                BinaryOp::Add => "+",
-                BinaryOp::Sub => "-",
-                BinaryOp::Mul => "*",
-                BinaryOp::Div => "/",
-                BinaryOp::Mod => "%",
-                BinaryOp::Eq => "==",
-                BinaryOp::Neq => "!=",
-                BinaryOp::Lt => "<",
-                BinaryOp::Lte => "<=",
-                BinaryOp::Gt => ">",
-                BinaryOp::Gte => ">=",
-                BinaryOp::And => "&&",
-                BinaryOp::Or => "||",
-            };
-            format!("({left_c} {op_c} {right_c})")
+            emit_safe_binary(*op, left.ty, &left_c, &right_c)
         }
         IrExprKind::Call { c_callee, args } => {
             let args_c = args
@@ -812,13 +992,18 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let val_c = emit_expr(val, program);
             format!("noor_chan_send_{cc}(({ch_c}).state, {val_c})")
         }
-        IrExprKind::ChannelRecv { channel, .. } => {
+        IrExprKind::ChannelRecv {
+            channel,
+            non_blocking,
+            ..
+        } => {
             let Type::Channel(cid) = channel.ty else {
                 unreachable!();
             };
             let cc = &program.channels[cid.0].c_name;
             let ch_c = emit_expr(channel, program);
-            format!("noor_chan_recv_{cc}(({ch_c}).state)")
+            let func = if *non_blocking { "noor_chan_try_recv" } else { "noor_chan_recv" };
+            format!("{func}_{cc}(({ch_c}).state)")
         }
         IrExprKind::ChannelClose { channel } => {
             let Type::Channel(cid) = channel.ty else {
@@ -847,32 +1032,42 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let tx_c = emit_expr(sender, program);
             format!("noor_chan_close_{cc}(({tx_c}).state)")
         }
-        IrExprKind::ReceiverRecv { receiver, .. } => {
+        IrExprKind::ReceiverRecv {
+            receiver,
+            non_blocking,
+            ..
+        } => {
             let Type::Receiver(rid) = receiver.ty else {
                 unreachable!();
             };
             let cid = program.receivers[rid.0].channel_id;
             let cc = &program.channels[cid.0].c_name;
             let rx_c = emit_expr(receiver, program);
-            format!("noor_chan_recv_{cc}(({rx_c}).state)")
+            let func = if *non_blocking { "noor_chan_try_recv" } else { "noor_chan_recv" };
+            format!("{func}_{cc}(({rx_c}).state)")
         }
-        IrExprKind::Println { arg } => {
+        IrExprKind::Print { arg } | IrExprKind::Println { arg } => {
+            let nl = if matches!(expr.kind, IrExprKind::Println { .. }) {
+                "\\n"
+            } else {
+                ""
+            };
             let arg_c = emit_expr(arg, program);
             match arg.ty {
-                Type::Int => format!("printf(\"%lld\\n\", {arg_c})"),
+                Type::Int => format!("printf(\"%lld{nl}\", {arg_c})"),
                 Type::Int32 | Type::Int16 | Type::Int8 => {
-                    format!("printf(\"%d\\n\", (int)({arg_c}))")
+                    format!("printf(\"%d{nl}\", (int)({arg_c}))")
                 }
-                Type::UInt64 => format!("printf(\"%llu\\n\", {arg_c})"),
+                Type::UInt64 => format!("printf(\"%llu{nl}\", {arg_c})"),
                 Type::UInt32 | Type::UInt16 | Type::UInt8 => {
-                    format!("printf(\"%u\\n\", (unsigned int)({arg_c}))")
+                    format!("printf(\"%u{nl}\", (unsigned int)({arg_c}))")
                 }
-                Type::Float | Type::Float32 => format!("printf(\"%g\\n\", (double)({arg_c}))"),
-                Type::Bool => format!("printf(\"%s\\n\", ({arg_c}) ? \"true\" : \"false\")"),
+                Type::Float | Type::Float32 => format!("printf(\"%g{nl}\", (double)({arg_c}))"),
+                Type::Bool => format!("printf(\"%s{nl}\", ({arg_c}) ? \"true\" : \"false\")"),
                 Type::String => {
                     let ptr = emit_place_or_temp_addr(arg, program);
                     format!(
-                        "(__extension__ ({{ const noor_String *__ps = {ptr}; printf(\"%.*s\\n\", (int)noor_str_len(__ps), noor_str_ptr(__ps)); }}))"
+                        "(__extension__ ({{ const noor_String *__ps = {ptr}; printf(\"%.*s{nl}\", (int)noor_str_len(__ps), noor_str_ptr(__ps)); }}))"
                     )
                 }
                 Type::Void
@@ -957,6 +1152,22 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
         IrExprKind::IntToString { expr } => {
             let e_c = emit_expr(expr, program);
             format!("noor_int_to_string({e_c})")
+        }
+        IrExprKind::UIntToString { expr } => {
+            let e_c = emit_expr(expr, program);
+            format!("noor_uint_to_string({e_c})")
+        }
+        IrExprKind::FloatToString { expr } => {
+            let e_c = emit_expr(expr, program);
+            format!("noor_float_to_string({e_c})")
+        }
+        IrExprKind::BoolToString { expr } => {
+            let e_c = emit_expr(expr, program);
+            format!("noor_bool_to_string({e_c})")
+        }
+        IrExprKind::StringFromByte { byte } => {
+            let b_c = emit_expr(byte, program);
+            format!("noor_str_from_byte({b_c})")
         }
         IrExprKind::ExternCall {
             name,

@@ -12,9 +12,18 @@ pub struct TestBlock {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ConstDef {
+    pub name: String,
+    pub ty: Option<TypeRef>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub imports: Vec<ImportDecl>,
     pub externs: Vec<ExternFunc>,
+    pub consts: Vec<ConstDef>,
     pub traits: Vec<TraitDef>,
     pub structs: Vec<StructDef>,
     pub enums: Vec<EnumDef>,
@@ -224,6 +233,7 @@ pub enum Stmt {
     With {
         init: Expr,
         var_name: String,
+        is_mut: bool,
         body: Block,
         span: Span,
     },
@@ -259,6 +269,11 @@ pub enum AssignOp {
     MulAssign,
     DivAssign,
     ModAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -266,6 +281,15 @@ pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<Expr>,
     pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchExprArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub stmts: Vec<Stmt>,
+    pub value: Option<Expr>,
     pub span: Span,
 }
 
@@ -329,11 +353,21 @@ pub struct Expr {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum FStringPart {
+    Literal(String),
+    Expr(Expr),
+    Placeholder(Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bool(bool),
     String(String),
+    FString {
+        parts: Vec<FStringPart>,
+    },
     Var(String),
     ListLit {
         items: Vec<Expr>,
@@ -371,6 +405,15 @@ pub enum ExprKind {
         expr: Box<Expr>,
         fallback: Box<Expr>,
     },
+    IfExpr {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
+    },
+    MatchExpr {
+        expr: Box<Expr>,
+        arms: Vec<MatchExprArm>,
+    },
     Call {
         callee: String,
         type_args: Vec<TypeRef>,
@@ -403,6 +446,7 @@ pub enum ExprKind {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,4 +464,9 @@ pub enum BinaryOp {
     Gte,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
