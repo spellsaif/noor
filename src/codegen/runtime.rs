@@ -1216,6 +1216,23 @@ int noor_proc_cmd_run_status(void *raw) {
     return -1;
 }
 #else
+typedef struct {
+    HANDLE pipe_r;
+    char *buf;
+    size_t len;
+    size_t cap;
+} __NoorWinPipeDrain;
+
+static DWORD WINAPI __noor_win_drain_pipe(LPVOID arg) {
+    __NoorWinPipeDrain *d = (__NoorWinPipeDrain *)arg;
+    char tmp[4096];
+    DWORD got = 0;
+    while (ReadFile(d->pipe_r, tmp, sizeof(tmp), &got, NULL) && got > 0) {
+        __noor_proc_buf_append(&d->buf, &d->len, &d->cap, tmp, (size_t)got);
+    }
+    return 0;
+}
+
 static char *__noor_proc_build_win_cmdline(__NoorProcCmd *c) {
     size_t len = 0, cap = 128;
     char *buf = (char *)malloc(cap);
@@ -1280,15 +1297,23 @@ void *noor_proc_cmd_run_capture(void *raw) {
         return (void *)res;
     }
 
-    size_t out_len = 0, out_cap = 0, err_len = 0, err_cap = 0;
+    __NoorWinPipeDrain err_drain = { err_r, (char *)0, 0, 0 };
+    HANDLE err_thread = CreateThread(NULL, 0, __noor_win_drain_pipe, &err_drain, 0, NULL);
+
+    size_t out_len = 0, out_cap = 0;
     char tmp[4096];
     DWORD got = 0;
     while (ReadFile(out_r, tmp, sizeof(tmp), &got, NULL) && got > 0) {
         __noor_proc_buf_append(&res->stdout_buf, &out_len, &out_cap, tmp, (size_t)got);
     }
-    while (ReadFile(err_r, tmp, sizeof(tmp), &got, NULL) && got > 0) {
-        __noor_proc_buf_append(&res->stderr_buf, &err_len, &err_cap, tmp, (size_t)got);
+    if (err_thread) {
+        WaitForSingleObject(err_thread, INFINITE);
+        CloseHandle(err_thread);
+    } else {
+        __noor_win_drain_pipe(&err_drain);
     }
+    res->stderr_buf = err_drain.buf;
+    size_t err_len = err_drain.len;
     CloseHandle(out_r);
     CloseHandle(err_r);
     WaitForSingleObject(pi.hProcess, INFINITE);
