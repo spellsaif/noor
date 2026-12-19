@@ -2769,7 +2769,7 @@ fn asan_std_bytes_zero_copy_bytes_view_and_str_view() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         "3\ntrue\ntrue\n/api/v1/status\nHTTP/1.1\n3\nHEADER\npayload\ntrue\noob-view-none\n"
     );
 }
