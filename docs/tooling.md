@@ -1,4 +1,4 @@
-# CLI, Packages & Tooling
+# CLI, Packages, Formatter & LSP
 
 ---
 
@@ -6,10 +6,12 @@
 
 | Command | Description |
 | :--- | :--- |
-| `noor init <name>` | Scaffold a new Noor project with `noor.toml` and `src/main.noor` |
-| `noor run [file]` | Compile and run using the fast dev backend (TinyCC on Linux, Clang/GCC elsewhere) |
-| `noor build [--release]` | Emit a native binary (`--release` compiles with `-O3` via Clang/GCC) |
-| `noor test [file]` | Compile and execute `test "..." { ... }` blocks (stripped from release builds) |
+| `noor init [dir]` | Scaffold a new Noor project with `noor.toml` and `src/main.noor` |
+| `noor run [flags] [file] [-- args...]` | Compile and run (TinyCC on Linux for instant dev builds, Clang/GCC elsewhere) |
+| `noor build [--release] [-o <path>] [file]` | Emit a native binary (`--release` compiles with `-O3` via Clang/GCC) |
+| `noor test [--asan] [file]` | Compile and run `test "..." { ... }` blocks (stripped from release builds) |
+| `noor fmt [--check] [<file\|dir>...]` | Zero-config, comment-preserving formatter (`--check` exits non-zero if changes are needed) |
+| `noor lsp [--stdlib <dir>]` | Built-in zero-dependency Language Server over stdio |
 
 ---
 
@@ -41,33 +43,17 @@ libs = ["m"]
 test "basic arithmetic and assertions" {
     let x = 2 + 2;
     assert(x == 4);
-    assert_eq!(x, 4);
+    assert_eq(x, 4);
 }
 ```
 
+Run `noor test --asan` to execute all `test` blocks with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
+
 ---
 
-## VS Code Extension
+## Editor Support (`noor lsp` & VS Code)
 
-The repository includes a VS Code language extension in `vscode/` providing:
-- Full TextMate syntax highlighting for Noor (`*.noor`)
-- Language configuration (comments, bracket matching, auto-closing pairs)
-- Snippets (`fun`, `task`, `struct`, `enum`, `scope`, `spawn`, `match`, `test`)
-- Theme-aware file icons (`icon-dark.png` / `icon-light.png`)
+`noor lsp` provides live syntax/type/ownership/async diagnostics, format-on-save (`noor fmt`), document symbols, hover signatures, and go-to-definition with zero external dependencies.
 
-### Install Locally (Symlink)
-
-```bash
-mkdir -p ~/.vscode/extensions
-ln -s /path/to/noor/vscode ~/.vscode/extensions/noor-lang
-```
-
-Then run **Developer: Reload Window** in VS Code (`Ctrl+Shift+P` / `Cmd+Shift+P`).
-
-### Package & Install `.vsix`
-
-```bash
-cd vscode
-npx @vscode/vsce package
-code --install-extension noor-lang-0.1.0.vsix
-```
+- **VS Code**: Syntax highlighting and language configuration live in `editors/vscode/` (and `vscode/`).
+- **Neovim & Helix**: See `editors/vscode/README.md` for copy-paste LSP configuration pointing to `noor lsp`.

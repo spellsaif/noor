@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="./docs/tour.md">10-Minute Tour</a> ·
   <a href="./docs/spec.md">Language Specification</a> ·
   <a href="./docs/ownership.md">Ownership Model</a> ·
   <a href="./docs/stdlib.md">Standard Library</a> ·
@@ -167,8 +168,11 @@ fun main() {
 | **Unsigned Int** | `UInt8`, `UInt16`, `UInt32`, `UInt64` | — | `[0..255]`, `[0..65535]`, `[0..2^32-1]`, `[0..2^64-1]` (unary `-` rejected) |
 | **Float** | `Float32`, `Float64` | `Float` (`Float64`) | IEEE-754 32-bit (`float`) & 64-bit (`double`) |
 
-- **Contextual literals:** `let port: UInt16 = 8080;` and `let delta: Int8 = -5;` typecheck directly (range-checked at compile time).
+- **Contextual literals & bases:** `let port: UInt16 = 8080;`, `0xFF`, `0b1010_0101`, `0o755`, and `let delta: Int8 = -5;` typecheck directly (range-checked at compile time).
+- **Bitwise operators:** `&`, `|`, `^`, `~`, `<<`, `>>` (plus `&=`, `|=`, `^=`, `<<=`, `>>=`), with bounds-checked shifts (no C UB).
 - **Explicit `as` casts:** Implicit cross-width or signed/unsigned mixing is rejected; cast explicitly with `as` (`(b as Int) + 1`, `ratio as Float32`). `as` is numeric-only (`"Saif" as Int` is rejected at compile time).
+- **Top-level `const`, `if` & `match` expressions:** Compile-time constants (`const MAX_RETRIES = 3;`, `math.PI`) and expression-form `if cond { a } else { b }` and `match val { case ... { expr } }` (with exhaustiveness, OR patterns, and guards) lower with zero runtime overhead.
+- **Strings, interpolation & printing:** Plain strings support inline `{expr}` interpolation and `{{`/`}}` escaped braces, backtick raw strings (`` `{"ok": true}` ``) keep content verbatim across lines, and built-in `print(...)` / `println(...)` also accept positional `{}` format arguments (`println("name: {}", name)`).
 
 ### 3. Generics, Traits (`impl Type: Trait`), `T?`, `??`, `if let` & `?`
 
@@ -183,7 +187,7 @@ Structs, enums, `impl` blocks, and functions monomorphize cleanly (zero `void*` 
 
 - **`List<T>`:** Monomorphized dynamic array with `with_pair_mut(i, j, fun(mut a, mut b) { ... })` and `with_split_mut(mid, fun(mut left, mut right) { ... })` for zero-clone disjoint mutation (composable with `scope`/`spawn`).
 - **`Pool<T>` & `Handle<T>`:** 3-array generational SlotMap (`for mut node in pool` emits zero generation checks; `Option<Handle<T>>` niche-packs into 8 bytes; `with_pair_mut` mutates two distinct nodes safely).
-- **`Map<K, V>`:** Flat open-addressing Robin Hood map with single-probe `with` / `with_mut` / `upsert` callbacks.
+- **`Map<K, V>`:** Flat open-addressing Robin Hood map with single-probe `with` / `with_mut` / `upsert` callbacks, `.keys()`, and `.is_empty()`.
 - **`Arena` & `Span`:** `with scratch = Arena.new() { ... }` gives $O(1)$ bulk teardown for `TrivialDrop` types; `Span { start: u32, len: u32 }` is an 8-byte `Copy` offset slice.
 - **`String`:** 24-byte stack SSO ($\le 23$ bytes inline), `.len()`, `.byte_at(i)`, `.slice(span)`, `n.to_string()`, and `.with_cstr(fun(p) { ... })`.
 
@@ -225,9 +229,14 @@ task fun run_async(move tx: Sender<String>) Int {
 
 ---
 
-## Standard Library (`std/net`, `std/http`, `std/json`, `std/path`, `std/time`, `std/fs`, `std/io`)
+## Standard Library (14 Bundled Modules)
 
-Noor bundles [`std/net`](./std/net.noor) (blocking `TcpListener`/`TcpStream` and non-blocking `AsyncTcpListener`/`AsyncTcpStream` with `async_accept`, `async_read`, `async_write`), [`std/http`](./std/http.noor) (HTTP/1.1 server with `Request.has_header`, `Response.html/json/text/no_content/redirect`, `http.listen`), [`std/json`](./std/json.noor) (`json.parse`, `json.stringify`), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor) (`now_ms`, `monotonic_ms`, `sleep_ms`, `Instant`), [`std/fs`](./std/fs.noor) (`exists`, `is_file`, `is_dir`, `create_dir`, `remove_file`, `remove_dir`), and [`std/io`](./std/io.noor) (`print`, `eprint`, `eprintln`, `flush`, `flush_err`, `read_line`) into the compiler binary. See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
+Noor embeds 14 standard library modules directly into the compiler binary:
+- **Core I/O & System:** [`std/io`](./std/io.noor), [`std/fs`](./std/fs.noor), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor), [`std/env`](./std/env.noor), [`std/process`](./std/process.noor), [`std/cli`](./std/cli.noor)
+- **Networking & Data:** [`std/net`](./std/net.noor), [`std/http`](./std/http.noor), [`std/json`](./std/json.noor) (RFC-8259 parser + zero-reflection compile-time `json.encode(val)` / `json.decode<T>(text)`), [`std/bytes`](./std/bytes.noor)
+- **Math, Randomness & Crypto:** [`std/math`](./std/math.noor), [`std/rand`](./std/rand.noor), [`std/crypto`](./std/crypto.noor) (SHA-256, HMAC-SHA256, constant-time compare, random tokens)
+
+See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
 
 ---
 
@@ -240,7 +249,9 @@ noor run   [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
            [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]
 noor build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>]
-           [--stdlib <dir>] [--link <lib>]... [<file.noor>]
+           [--stdlib <dir>] [--link <lib>]... [-o|--output <path>] [<file.noor>]
+noor fmt   [--check] [<file.noor|dir>...]
+noor lsp   [--stdlib <dir>]
 noor test  [--asan] [--release] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>]
            [--stdlib <dir>] [--link <lib>]... [<file.noor>]
@@ -269,7 +280,7 @@ noor/
 │   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
 │   ├── codegen/               # C codegen, async state machines, Win32/POSIX shims & restrict
 │   └── main.rs                # CLI (`init`, `run`, `build`, `test`, `--tokens`, `--ast`)
-├── std/                       # Bundled stdlib (`net`, `http`, `json`, `path`, `time`, `fs`)
+├── std/                       # 14 bundled stdlib modules (`net`, `http`, `json`, `path`, `time`, `fs`, `io`, `env`, `process`, `math`, `rand`, `bytes`, `cli`, `crypto`)
 ├── docs/                      # `spec.md`, `ownership.md`, `stdlib.md`
 ├── third_party/tinycc/        # Vendored TinyCC (LGPL-2.1) for Linux dev runs
 ├── tests/                     # Compiler unit, ASan/UBSan, TSan & CLI tooling tests

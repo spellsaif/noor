@@ -1,6 +1,7 @@
 # Summary
 
 [Introduction & Installation](intro.md)
+- [A 10-Minute Tour of Noor](tour.md)
 
 ---
 
@@ -32,4 +33,4 @@
 
 - [Standard Library (std/)](stdlib.md)
 - [Files, C FFI & unsafe](ffi-and-unsafe.md)
-- [CLI, Packages & Testing](tooling.md)
+- [CLI, Packages, Formatter & LSP](tooling.md)
