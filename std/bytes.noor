@@ -1,0 +1,875 @@
+// Binary buffers, cursor reader, endian codecs, hex, Base64, and CRC-32 (`import "std/bytes";`).
+
+extern fun noor_bytes_byte_at(v: Int, shift: Int) Int;
+extern fun noor_bytes_or_shift(acc: Int, byte: Int, shift: Int) Int;
+extern fun noor_bytes_crc32_step(crc: Int, byte: Int) Int;
+extern fun noor_bytes_crc32_finish(crc: Int) Int;
+
+fun mask_byte(v: Int) UInt8 {
+    mut b = 0;
+    unsafe {
+        b = noor_bytes_byte_at(v, 0);
+    }
+    return b as UInt8;
+}
+
+fun hex_nibble_char(n: Int) String {
+    let table = "0123456789abcdef";
+    return String.from_byte(table.byte_at(n));
+}
+
+fun parse_hex_nibble(b: Int) Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return 10 + (b - 97);
+    }
+    if b >= 65 && b <= 70 {
+        return 10 + (b - 65);
+    }
+    return -1;
+}
+
+fun b64_encode_char(idx: Int) String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    return String.from_byte(alphabet.byte_at(idx));
+}
+
+fun b64_decode_char(b: Int) Int {
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 97 && b <= 122 {
+        return 26 + (b - 97);
+    }
+    if b >= 48 && b <= 57 {
+        return 52 + (b - 48);
+    }
+    if b == 43 {
+        return 62;
+    }
+    if b == 47 {
+        return 63;
+    }
+    return -1;
+}
+
+struct ByteBuf {
+    data: List<UInt8>,
+}
+
+impl ByteBuf {
+    fun new() ByteBuf {
+        return ByteBuf { data: List<UInt8>.new() };
+    }
+
+    fun repeat(byte: Int, count: Int) ByteBuf {
+        mut out = ByteBuf.new();
+        let b = mask_byte(byte);
+        mut i = 0;
+        while i < count {
+            out.data.push(b);
+            i += 1;
+        }
+        return out;
+    }
+
+    fun from_string(in s: String) ByteBuf {
+        mut out = ByteBuf.new();
+        let n = s.len();
+        mut i = 0;
+        while i < n {
+            out.data.push(s.byte_at(i) as UInt8);
+            i += 1;
+        }
+        return out;
+    }
+
+    fun from_hex(in hex: String) Result<ByteBuf, String> {
+        let n = hex.len();
+        if (n % 2) != 0 {
+            return Err("hex string must have an even number of characters");
+        }
+        mut out = ByteBuf.new();
+        mut i = 0;
+        while i < n {
+            let hi = parse_hex_nibble(hex.byte_at(i));
+            let lo = parse_hex_nibble(hex.byte_at(i + 1));
+            if hi < 0 || lo < 0 {
+                return Err("invalid hex character at offset " + i.to_string());
+            }
+            out.data.push((hi * 16 + lo) as UInt8);
+            i += 2;
+        }
+        return Ok(out);
+    }
+
+    fun from_base64(in b64: String) Result<ByteBuf, String> {
+        // Strip ASCII whitespace (spaces, tabs, CR, LF)
+        mut clean = List<Int>.new();
+        let raw_len = b64.len();
+        mut r = 0;
+        while r < raw_len {
+            let c = b64.byte_at(r);
+            if c != 32 && c != 9 && c != 10 && c != 13 {
+                clean.push(c);
+            }
+            r += 1;
+        }
+        let n = clean.len();
+        if n == 0 {
+            return Ok(ByteBuf.new());
+        }
+        if (n % 4) != 0 {
+            return Err("base64 input length must be a multiple of 4");
+        }
+        mut out = ByteBuf.new();
+        mut i = 0;
+        while i < n {
+            let c0 = clean[i];
+            let c1 = clean[i + 1];
+            let c2 = clean[i + 2];
+            let c3 = clean[i + 3];
+            let v0 = b64_decode_char(c0);
+            let v1 = b64_decode_char(c1);
+            if v0 < 0 || v1 < 0 {
+                return Err("invalid base64 character at block " + i.to_string());
+            }
+            let pad2 = c2 == 61;
+            let pad3 = c3 == 61;
+            if pad2 && !pad3 {
+                return Err("invalid base64 padding");
+            }
+            if (pad2 || pad3) && (i + 4 != n) {
+                return Err("base64 padding allowed only in final block");
+            }
+            mut v2 = 0;
+            if !pad2 {
+                v2 = b64_decode_char(c2);
+                if v2 < 0 {
+                    return Err("invalid base64 character at block " + i.to_string());
+                }
+            }
+            mut v3 = 0;
+            if !pad3 {
+                v3 = b64_decode_char(c3);
+                if v3 < 0 {
+                    return Err("invalid base64 character at block " + i.to_string());
+                }
+            }
+            let b0 = (v0 * 4) + (v1 / 16);
+            out.data.push(b0 as UInt8);
+            if !pad2 {
+                let b1 = ((v1 % 16) * 16) + (v2 / 4);
+                out.data.push(b1 as UInt8);
+            }
+            if !pad3 {
+                let b2 = ((v2 % 4) * 64) + v3;
+                out.data.push(b2 as UInt8);
+            }
+            i += 4;
+        }
+        return Ok(out);
+    }
+
+    fun len(in self) Int {
+        return self.data.len();
+    }
+
+    fun is_empty(in self) Bool {
+        return self.data.len() == 0;
+    }
+
+    fun get(in self, idx: Int) Option<Int> {
+        if idx < 0 || idx >= self.data.len() {
+            return None;
+        }
+        return Some(self.data[idx] as Int);
+    }
+
+    fun set(mut self, idx: Int, byte: Int) Bool {
+        if idx < 0 || idx >= self.data.len() {
+            return false;
+        }
+        self.data[idx] = mask_byte(byte);
+        return true;
+    }
+
+    fun clear(mut self) {
+        self.data = List<UInt8>.new();
+    }
+
+    fun push(mut self, byte: Int) {
+        self.data.push(mask_byte(byte));
+    }
+
+    fun push_buf(mut self, in other: ByteBuf) {
+        let n = other.data.len();
+        mut i = 0;
+        while i < n {
+            self.data.push(other.data[i]);
+            i += 1;
+        }
+    }
+
+    fun push_str(mut self, in s: String) {
+        let n = s.len();
+        mut i = 0;
+        while i < n {
+            self.data.push(s.byte_at(i) as UInt8);
+            i += 1;
+        }
+    }
+
+    fun push_u16_be(mut self, v: Int) {
+        unsafe {
+            self.data.push(noor_bytes_byte_at(v, 8) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 0) as UInt8);
+        }
+    }
+
+    fun push_u16_le(mut self, v: Int) {
+        unsafe {
+            self.data.push(noor_bytes_byte_at(v, 0) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 8) as UInt8);
+        }
+    }
+
+    fun push_u32_be(mut self, v: Int) {
+        unsafe {
+            self.data.push(noor_bytes_byte_at(v, 24) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 16) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 8) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 0) as UInt8);
+        }
+    }
+
+    fun push_u32_le(mut self, v: Int) {
+        unsafe {
+            self.data.push(noor_bytes_byte_at(v, 0) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 8) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 16) as UInt8);
+            self.data.push(noor_bytes_byte_at(v, 24) as UInt8);
+        }
+    }
+
+    fun push_i64_be(mut self, v: Int) {
+        mut shift = 56;
+        while shift >= 0 {
+            unsafe {
+                self.data.push(noor_bytes_byte_at(v, shift) as UInt8);
+            }
+            shift -= 8;
+        }
+    }
+
+    fun push_i64_le(mut self, v: Int) {
+        mut shift = 0;
+        while shift <= 56 {
+            unsafe {
+                self.data.push(noor_bytes_byte_at(v, shift) as UInt8);
+            }
+            shift += 8;
+        }
+    }
+
+    fun read_u16_be(in self, offset: Int) Option<Int> {
+        if offset < 0 || offset + 2 > self.data.len() {
+            return None;
+        }
+        mut acc = 0;
+        unsafe {
+            acc = noor_bytes_or_shift(acc, self.data[offset] as Int, 8);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 1] as Int, 0);
+        }
+        return Some(acc);
+    }
+
+    fun read_u16_le(in self, offset: Int) Option<Int> {
+        if offset < 0 || offset + 2 > self.data.len() {
+            return None;
+        }
+        mut acc = 0;
+        unsafe {
+            acc = noor_bytes_or_shift(acc, self.data[offset] as Int, 0);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 1] as Int, 8);
+        }
+        return Some(acc);
+    }
+
+    fun read_u32_be(in self, offset: Int) Option<Int> {
+        if offset < 0 || offset + 4 > self.data.len() {
+            return None;
+        }
+        mut acc = 0;
+        unsafe {
+            acc = noor_bytes_or_shift(acc, self.data[offset] as Int, 24);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 1] as Int, 16);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 2] as Int, 8);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 3] as Int, 0);
+        }
+        return Some(acc);
+    }
+
+    fun read_u32_le(in self, offset: Int) Option<Int> {
+        if offset < 0 || offset + 4 > self.data.len() {
+            return None;
+        }
+        mut acc = 0;
+        unsafe {
+            acc = noor_bytes_or_shift(acc, self.data[offset] as Int, 0);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 1] as Int, 8);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 2] as Int, 16);
+            acc = noor_bytes_or_shift(acc, self.data[offset + 3] as Int, 24);
+        }
+        return Some(acc);
+    }
+
+    fun read_i64_be(in self, offset: Int) Option<Int> {
+        if offset < 0 || offset + 8 > self.data.len() {
+            return None;
+        }
+        mut acc = 0;
+        mut i = 0;
+        while i < 8 {
+            unsafe {
+                acc = noor_bytes_or_shift(acc, self.data[offset + i] as Int, 56 - i * 8);
+            }
+            i += 1;
+        }
+        return Some(acc);
+    }
+
+    fun read_i64_le(in self, offset: Int) Option<Int> {
+        if offset < 0 || offset + 8 > self.data.len() {
+            return None;
+        }
+        mut acc = 0;
+        mut i = 0;
+        while i < 8 {
+            unsafe {
+                acc = noor_bytes_or_shift(acc, self.data[offset + i] as Int, i * 8);
+            }
+            i += 1;
+        }
+        return Some(acc);
+    }
+
+    fun equals(in self, in other: ByteBuf) Bool {
+        let n = self.data.len();
+        if n != other.data.len() {
+            return false;
+        }
+        mut i = 0;
+        while i < n {
+            if (self.data[i] as Int) != (other.data[i] as Int) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fun starts_with(in self, in prefix: ByteBuf) Bool {
+        let plen = prefix.data.len();
+        if plen > self.data.len() {
+            return false;
+        }
+        mut i = 0;
+        while i < plen {
+            if (self.data[i] as Int) != (prefix.data[i] as Int) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fun ends_with(in self, in suffix: ByteBuf) Bool {
+        let slen = suffix.data.len();
+        let n = self.data.len();
+        if slen > n {
+            return false;
+        }
+        let base = n - slen;
+        mut i = 0;
+        while i < slen {
+            if (self.data[base + i] as Int) != (suffix.data[i] as Int) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fun find(in self, in needle: ByteBuf) Option<Int> {
+        let m = needle.data.len();
+        let n = self.data.len();
+        if m == 0 {
+            return Some(0);
+        }
+        if m > n {
+            return None;
+        }
+        mut i = 0;
+        while i + m <= n {
+            mut ok = true;
+            mut j = 0;
+            while j < m {
+                if (self.data[i + j] as Int) != (needle.data[j] as Int) {
+                    ok = false;
+                    break;
+                }
+                j += 1;
+            }
+            if ok {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    fun slice(in self, start: Int, len: Int) ByteBuf {
+        mut out = ByteBuf.new();
+        let n = self.data.len();
+        if start < 0 || len <= 0 || start >= n {
+            return out;
+        }
+        mut end = start + len;
+        if end > n {
+            end = n;
+        }
+        mut i = start;
+        while i < end {
+            out.data.push(self.data[i]);
+            i += 1;
+        }
+        return out;
+    }
+
+    fun clone_buf(in self) ByteBuf {
+        return self.slice(0, self.data.len());
+    }
+
+    fun to_string(in self) String {
+        mut out = "";
+        let n = self.data.len();
+        mut i = 0;
+        while i < n {
+            out = out + String.from_byte(self.data[i] as Int);
+            i += 1;
+        }
+        return out;
+    }
+
+    fun to_hex(in self) String {
+        mut out = "";
+        let n = self.data.len();
+        mut i = 0;
+        while i < n {
+            let b = self.data[i] as Int;
+            out = out + hex_nibble_char(b / 16) + hex_nibble_char(b % 16);
+            i += 1;
+        }
+        return out;
+    }
+
+    fun to_base64(in self) String {
+        mut out = "";
+        let n = self.data.len();
+        mut i = 0;
+        while i < n {
+            let b0 = self.data[i] as Int;
+            let has1 = (i + 1) < n;
+            let has2 = (i + 2) < n;
+            mut b1 = 0;
+            if has1 {
+                b1 = self.data[i + 1] as Int;
+            }
+            mut b2 = 0;
+            if has2 {
+                b2 = self.data[i + 2] as Int;
+            }
+            let c0 = b0 / 4;
+            let c1 = ((b0 % 4) * 16) + (b1 / 16);
+            let c2 = ((b1 % 16) * 4) + (b2 / 64);
+            let c3 = b2 % 64;
+            out = out + b64_encode_char(c0) + b64_encode_char(c1);
+            if has1 {
+                out = out + b64_encode_char(c2);
+            } else {
+                out = out + "=";
+            }
+            if has2 {
+                out = out + b64_encode_char(c3);
+            } else {
+                out = out + "=";
+            }
+            i += 3;
+        }
+        return out;
+    }
+
+    // Standard IEEE 802.3 CRC-32 checksum.
+    fun crc32(in self) Int {
+        mut crc = 4294967295; // 0xFFFFFFFF
+        let n = self.data.len();
+        mut i = 0;
+        while i < n {
+            unsafe {
+                crc = noor_bytes_crc32_step(crc, self.data[i] as Int);
+            }
+            i += 1;
+        }
+        mut result = 0;
+        unsafe {
+            result = noor_bytes_crc32_finish(crc);
+        }
+        return result;
+    }
+}
+
+struct ByteReader {
+    buf: ByteBuf,
+    pos: Int,
+}
+
+impl ByteReader {
+    fun from_buf(move buf: ByteBuf) ByteReader {
+        return ByteReader { buf: move buf, pos: 0 };
+    }
+
+    fun position(in self) Int {
+        return self.pos;
+    }
+
+    fun remaining(in self) Int {
+        return self.buf.len() - self.pos;
+    }
+
+    fun is_eof(in self) Bool {
+        return self.pos >= self.buf.len();
+    }
+
+    fun skip(mut self, n: Int) Bool {
+        if n < 0 || self.pos + n > self.buf.len() {
+            return false;
+        }
+        self.pos += n;
+        return true;
+    }
+
+    fun read_u8(mut self) Option<Int> {
+        let v = self.buf.get(self.pos)?;
+        self.pos += 1;
+        return Some(v);
+    }
+
+    fun read_u16_be(mut self) Option<Int> {
+        let v = self.buf.read_u16_be(self.pos)?;
+        self.pos += 2;
+        return Some(v);
+    }
+
+    fun read_u16_le(mut self) Option<Int> {
+        let v = self.buf.read_u16_le(self.pos)?;
+        self.pos += 2;
+        return Some(v);
+    }
+
+    fun read_u32_be(mut self) Option<Int> {
+        let v = self.buf.read_u32_be(self.pos)?;
+        self.pos += 4;
+        return Some(v);
+    }
+
+    fun read_u32_le(mut self) Option<Int> {
+        let v = self.buf.read_u32_le(self.pos)?;
+        self.pos += 4;
+        return Some(v);
+    }
+
+    fun read_i64_be(mut self) Option<Int> {
+        let v = self.buf.read_i64_be(self.pos)?;
+        self.pos += 8;
+        return Some(v);
+    }
+
+    fun read_i64_le(mut self) Option<Int> {
+        let v = self.buf.read_i64_le(self.pos)?;
+        self.pos += 8;
+        return Some(v);
+    }
+
+    fun read_bytes(mut self, n: Int) Option<ByteBuf> {
+        if n < 0 || self.pos + n > self.buf.len() {
+            return None;
+        }
+        let s = self.buf.slice(self.pos, n);
+        self.pos += n;
+        return Some(s);
+    }
+}
+
+// Convenience top-level encoders/decoders
+
+fun hex_encode(in s: String) String {
+    return ByteBuf.from_string(s).to_hex();
+}
+
+fun hex_decode(in hex: String) Result<ByteBuf, String> {
+    return ByteBuf.from_hex(hex);
+}
+
+fun base64_encode(in s: String) String {
+    return ByteBuf.from_string(s).to_base64();
+}
+
+fun base64_decode(in b64: String) Result<ByteBuf, String> {
+    return ByteBuf.from_base64(b64);
+}
+
+// Zero-copy, storable, lifetime-free views backed by Shared<T> + byte offsets.
+// Slicing or cloning a BytesView / StrView bumps an atomic refcount and copies
+// two integers—zero heap allocation, zero byte copying, safe across threads/tasks.
+
+struct BytesView {
+    backing: Shared<ByteBuf>,
+    start: Int,
+    len: Int,
+}
+
+impl BytesView {
+    fun from_buf(move buf: ByteBuf) BytesView {
+        let n = buf.len();
+        return BytesView {
+            backing: Shared.new(move buf),
+            start: 0,
+            len: n,
+        };
+    }
+
+    fun from_string(in s: String) BytesView {
+        return BytesView.from_buf(ByteBuf.from_string(s));
+    }
+
+    fun len(in self) Int {
+        return self.len;
+    }
+
+    fun is_empty(in self) Bool {
+        return self.len == 0;
+    }
+
+    fun strong_count(in self) Int {
+        return self.backing.strong_count();
+    }
+
+    fun try_byte_at(in self, idx: Int) Option<Int> {
+        if idx < 0 || idx >= self.len {
+            return None;
+        }
+        mut out = 0;
+        let abs_idx = self.start + idx;
+        self.backing.with(fun(b) {
+            out = b.get(abs_idx) ?? 0;
+        });
+        return Some(out);
+    }
+
+    fun try_slice(in self, offset: Int, count: Int) Option<BytesView> {
+        if offset < 0 || count < 0 || offset > self.len || count > self.len - offset {
+            return None;
+        }
+        return Some(BytesView {
+            backing: self.backing.clone(),
+            start: self.start + offset,
+            len: count,
+        });
+    }
+
+    fun slice(in self, offset: Int, count: Int) BytesView {
+        mut s = offset;
+        if s < 0 {
+            s = 0;
+        }
+        if s > self.len {
+            s = self.len;
+        }
+        mut n = count;
+        if n < 0 {
+            n = 0;
+        }
+        if n > self.len - s {
+            n = self.len - s;
+        }
+        return BytesView {
+            backing: self.backing.clone(),
+            start: self.start + s,
+            len: n,
+        };
+    }
+
+    fun to_byte_buf(in self) ByteBuf {
+        mut out = ByteBuf.new();
+        let st = self.start;
+        let ln = self.len;
+        self.backing.with(fun(b) {
+            out = b.slice(st, ln);
+        });
+        return out;
+    }
+
+    fun to_string(in self) String {
+        return self.to_byte_buf().to_string();
+    }
+
+    fun eq(in self, in other: BytesView) Bool {
+        if self.len != other.len {
+            return false;
+        }
+        mut i = 0;
+        while i < self.len {
+            let a = self.try_byte_at(i) ?? -1;
+            let b = other.try_byte_at(i) ?? -2;
+            if a != b {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+}
+
+struct StrView {
+    backing: Shared<String>,
+    start: Int,
+    len: Int,
+}
+
+impl StrView {
+    fun from_string(move s: String) StrView {
+        let n = s.len();
+        return StrView {
+            backing: Shared.new(move s),
+            start: 0,
+            len: n,
+        };
+    }
+
+    fun from_copy(in s: String) StrView {
+        return StrView.from_string(s.clone());
+    }
+
+    fun len(in self) Int {
+        return self.len;
+    }
+
+    fun is_empty(in self) Bool {
+        return self.len == 0;
+    }
+
+    fun strong_count(in self) Int {
+        return self.backing.strong_count();
+    }
+
+    fun try_byte_at(in self, idx: Int) Option<Int> {
+        if idx < 0 || idx >= self.len {
+            return None;
+        }
+        mut out = 0;
+        let abs_idx = self.start + idx;
+        self.backing.with(fun(s) {
+            out = s.byte_at(abs_idx);
+        });
+        return Some(out);
+    }
+
+    fun try_slice(in self, offset: Int, count: Int) Option<StrView> {
+        if offset < 0 || count < 0 || offset > self.len || count > self.len - offset {
+            return None;
+        }
+        return Some(StrView {
+            backing: self.backing.clone(),
+            start: self.start + offset,
+            len: count,
+        });
+    }
+
+    fun slice(in self, offset: Int, count: Int) StrView {
+        mut s = offset;
+        if s < 0 {
+            s = 0;
+        }
+        if s > self.len {
+            s = self.len;
+        }
+        mut n = count;
+        if n < 0 {
+            n = 0;
+        }
+        if n > self.len - s {
+            n = self.len - s;
+        }
+        return StrView {
+            backing: self.backing.clone(),
+            start: self.start + s,
+            len: n,
+        };
+    }
+
+    fun starts_with(in self, in prefix: String) Bool {
+        let plen = prefix.len();
+        if plen > self.len {
+            return false;
+        }
+        mut ok = true;
+        let st = self.start;
+        self.backing.with(fun(s) {
+            mut i = 0;
+            while i < plen {
+                if s.byte_at(st + i) != prefix.byte_at(i) {
+                    ok = false;
+                    break;
+                }
+                i += 1;
+            }
+        });
+        return ok;
+    }
+
+    fun eq_str(in self, in other: String) Bool {
+        if self.len != other.len() {
+            return false;
+        }
+        return self.starts_with(other);
+    }
+
+    fun eq(in self, in other: StrView) Bool {
+        if self.len != other.len {
+            return false;
+        }
+        mut i = 0;
+        while i < self.len {
+            let a = self.try_byte_at(i) ?? -1;
+            let b = other.try_byte_at(i) ?? -2;
+            if a != b {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    fun to_string(in self) String {
+        mut out = "";
+        let st = self.start;
+        let ln = self.len;
+        self.backing.with(fun(s) {
+            out = s.slice(Span.new(st, ln));
+        });
+        return out;
+    }
+}

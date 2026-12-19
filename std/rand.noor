@@ -1,0 +1,135 @@
+// Random number generation (`import "std/rand";`).
+// Uses SplitMix64 for fast, deterministic PRNG streams and OS entropy for seeding.
+
+extern fun noor_rand_os_seed() Int;
+extern fun noor_rand_step(state: Int) Int;
+extern fun noor_rand_mix(state: Int) Int;
+extern fun noor_rand_to_float(bits: Int) Float;
+extern fun noor_rand_bound_try(bits: Int, bound: Int) Int;
+
+fun seed_from_os() Int {
+    mut s = 0;
+    unsafe {
+        s = noor_rand_os_seed();
+    }
+    return s;
+}
+
+struct Rng {
+    state: Int,
+}
+
+impl Rng {
+    fun seed(s: Int) Rng {
+        return Rng { state: s };
+    }
+
+    fun from_entropy() Rng {
+        return Rng { state: seed_from_os() };
+    }
+
+    fun next_int(mut self) Int {
+        mut out = 0;
+        unsafe {
+            self.state = noor_rand_step(self.state);
+            out = noor_rand_mix(self.state);
+        }
+        return out;
+    }
+
+    fun next_float(mut self) Float {
+        let bits = self.next_int();
+        mut f = 0.0;
+        unsafe {
+            f = noor_rand_to_float(bits);
+        }
+        return f;
+    }
+
+    fun next_bool(mut self) Bool {
+        return (self.next_int() % 2) != 0;
+    }
+
+    fun chance(mut self, probability: Float) Bool {
+        if probability <= 0.0 {
+            return false;
+        }
+        if probability >= 1.0 {
+            return true;
+        }
+        return self.next_float() < probability;
+    }
+
+    fun float_range(mut self, lo: Float, hi: Float) Float {
+        if hi <= lo {
+            return lo;
+        }
+        return lo + (hi - lo) * self.next_float();
+    }
+
+    // Unbiased uniform integer in [0, bound). Returns 0 if bound <= 0.
+    fun next_below(mut self, bound: Int) Int {
+        if bound <= 1 {
+            return 0;
+        }
+        while true {
+            let bits = self.next_int();
+            mut candidate = -1;
+            unsafe {
+                candidate = noor_rand_bound_try(bits, bound);
+            }
+            if candidate >= 0 {
+                return candidate;
+            }
+        }
+        return 0;
+    }
+
+    // Unbiased uniform integer in [lo, hi). Returns lo if hi <= lo.
+    fun int_range(mut self, lo: Int, hi: Int) Int {
+        if hi <= lo {
+            return lo;
+        }
+        let span = hi - lo;
+        if span <= 0 {
+            return lo;
+        }
+        return lo + self.next_below(span);
+    }
+
+    // Unbiased uniform integer in [lo, hi] (inclusive). Returns lo if hi <= lo.
+    fun int_inclusive(mut self, lo: Int, hi: Int) Int {
+        if hi <= lo {
+            return lo;
+        }
+        let span = (hi - lo) + 1;
+        if span <= 0 {
+            return lo;
+        }
+        return lo + self.next_below(span);
+    }
+
+    // Picks a random valid index in [0, len), or None if len <= 0.
+    fun choose_index(mut self, len: Int) Option<Int> {
+        if len <= 0 {
+            return None;
+        }
+        return Some(self.next_below(len));
+    }
+}
+
+// Fisher-Yates in-place shuffle for any List<T>.
+fun shuffle<T>(mut rng: Rng, mut items: List<T>) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    mut i = n - 1;
+    while i > 0 {
+        let j = rng.next_below(i + 1);
+        if i != j {
+            items.swap(i, j);
+        }
+        i -= 1;
+    }
+}

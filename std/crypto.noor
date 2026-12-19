@@ -1,0 +1,142 @@
+// Cryptographic hashing, HMAC-SHA256, constant-time comparison, and OS random tokens (`import "std/crypto";`).
+
+extern fun noor_crypto_sha256_hex(data: CStr, len: Int) Ptr;
+extern fun noor_crypto_sha256_raw(data: CStr, len: Int) Ptr;
+extern fun noor_crypto_hmac_sha256_hex(key: CStr, key_len: Int, data: CStr, data_len: Int) Ptr;
+extern fun noor_crypto_hmac_sha256_raw(key: CStr, key_len: Int, data: CStr, data_len: Int) Ptr;
+extern fun noor_crypto_ct_eq(a: CStr, a_len: Int, b: CStr, b_len: Int) CInt;
+extern fun noor_crypto_random_hex(num_bytes: Int) Ptr;
+extern fun noor_crypto_free(p: Ptr, len: Int) Void;
+
+fun to_lower_ascii(in s: String) String {
+    mut out = "";
+    let n = s.len();
+    mut i = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            out = out + String.from_byte(b + 32);
+        } else {
+            out = out + String.from_byte(b);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// Computes the SHA-256 digest as a 64-character lowercase hex string.
+fun sha256(in data: String) String {
+    mut out = "";
+    let n = data.len();
+    data.with_cstr(fun(p) {
+        unsafe {
+            let res = noor_crypto_sha256_hex(p, n);
+            if !res.is_null() {
+                out = res.to_string_len(64);
+                noor_crypto_free(res, 64);
+            }
+        }
+    });
+    return out;
+}
+
+// Computes the raw 32-byte SHA-256 digest.
+fun sha256_raw(in data: String) String {
+    mut out = "";
+    let n = data.len();
+    data.with_cstr(fun(p) {
+        unsafe {
+            let res = noor_crypto_sha256_raw(p, n);
+            if !res.is_null() {
+                out = res.to_string_len(32);
+                noor_crypto_free(res, 32);
+            }
+        }
+    });
+    return out;
+}
+
+// Computes HMAC-SHA256 as a 64-character lowercase hex string (RFC 2104).
+fun hmac_sha256(in key: String, in data: String) String {
+    mut out = "";
+    let klen = key.len();
+    let dlen = data.len();
+    key.with_cstr(fun(kp) {
+        data.with_cstr(fun(dp) {
+            unsafe {
+                let res = noor_crypto_hmac_sha256_hex(kp, klen, dp, dlen);
+                if !res.is_null() {
+                    out = res.to_string_len(64);
+                    noor_crypto_free(res, 64);
+                }
+            }
+        });
+    });
+    return out;
+}
+
+// Computes the raw 32-byte HMAC-SHA256 digest.
+fun hmac_sha256_raw(in key: String, in data: String) String {
+    mut out = "";
+    let klen = key.len();
+    let dlen = data.len();
+    key.with_cstr(fun(kp) {
+        data.with_cstr(fun(dp) {
+            unsafe {
+                let res = noor_crypto_hmac_sha256_raw(kp, klen, dp, dlen);
+                if !res.is_null() {
+                    out = res.to_string_len(32);
+                    noor_crypto_free(res, 32);
+                }
+            }
+        });
+    });
+    return out;
+}
+
+// Constant-time byte comparison to prevent timing side-channels.
+fun constant_time_eq(in a: String, in b: String) Bool {
+    mut eq = 0;
+    let alen = a.len();
+    let blen = b.len();
+    a.with_cstr(fun(ap) {
+        b.with_cstr(fun(bp) {
+            unsafe {
+                eq = noor_crypto_ct_eq(ap, alen, bp, blen);
+            }
+        });
+    });
+    return eq != 0;
+}
+
+// Verifies a hex-encoded HMAC-SHA256 signature in constant time (case-insensitive hex).
+fun verify_hmac_sha256(in key: String, in data: String, in expected_hex: String) Bool {
+    if expected_hex.len() != 64 {
+        return false;
+    }
+    let computed = hmac_sha256(key, data);
+    let expected = to_lower_ascii(expected_hex);
+    return constant_time_eq(computed, expected);
+}
+
+// Generates `num_bytes` of OS cryptographic randomness encoded as `2 * num_bytes` lowercase hex chars.
+fun random_token_hex(num_bytes: Int) Result<String, String> {
+    if num_bytes <= 0 || num_bytes > 1024 {
+        return Err("random_token_hex expects num_bytes in 1..1024");
+    }
+    mut out = "";
+    mut ok = false;
+    let hex_len = num_bytes * 2;
+    unsafe {
+        let res = noor_crypto_random_hex(num_bytes);
+        if !res.is_null() {
+            out = res.to_string_len(hex_len);
+            noor_crypto_free(res, hex_len);
+            ok = true;
+        }
+    }
+    if !ok {
+        return Err("failed to read cryptographic randomness from OS");
+    }
+    return Ok(out);
+}
