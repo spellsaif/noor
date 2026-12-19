@@ -140,6 +140,7 @@ mod imp {
                     "/lib/aarch64-linux-gnu",
                     "/usr/lib/aarch64-linux-gnu",
                     "/usr/lib",
+                    "/lib",
                 ] {
                     if Path::new(lib_path).exists() {
                         let p = cstr(lib_path)?;

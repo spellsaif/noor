@@ -796,14 +796,14 @@ fn compile_c(
     let candidates: Vec<&str> = if let Some(cc) = cc_override {
         vec![cc]
     } else if prefer_tcc && !release && can_use_tcc {
-        vec!["tcc", "clang", "gcc"]
+        vec!["tcc", "clang", "gcc", "cc"]
     } else {
-        vec!["clang", "gcc", "tcc"]
+        vec!["clang", "gcc", "cc", "tcc"]
     };
 
     for compiler in candidates {
         if compiler == "tcc" && can_use_tcc && noor::tcc::is_available() {
-            return noor::tcc::compile_c_to_exe(
+            match noor::tcc::compile_c_to_exe(
                 c_source,
                 Path::new(bin_path),
                 use_pthread,
@@ -812,7 +812,14 @@ fn compile_c(
                 debug,
                 links,
                 &alloc_args,
-            );
+            ) {
+                Ok(()) => return Ok(()),
+                Err(e) if cc_override.is_none() => {
+                    let _ = e;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         }
 
         let mut cmd = Command::new(compiler);

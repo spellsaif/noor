@@ -11,17 +11,9 @@ fn run_ok(cmd: &mut Command, label: &str) {
 }
 
 fn find_crt_prefix() -> &'static str {
-    for candidate in [
-        "/usr/lib64",
-        "/usr/lib/x86_64-linux-gnu",
-        "/usr/lib/aarch64-linux-gnu",
-        "/usr/lib",
-    ] {
-        if Path::new(candidate).join("crt1.o").exists() {
-            return candidate;
-        }
-    }
-    "/usr/lib64"
+    // Include all common Linux CRT directories so a release binary built on one
+    // distro (e.g. Ubuntu) finds crt1.o/crti.o/crtn.o on Fedora, Arch, etc.
+    "/usr/lib64:/usr/lib/x86_64-linux-gnu:/usr/lib/aarch64-linux-gnu:/usr/lib:/lib64:/lib"
 }
 
 fn main() {
