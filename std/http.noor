@@ -278,11 +278,17 @@ fun read_http_request(in stream: net.TcpStream) Result<Request, String> {
     mut body = raw.slice(Span.new(hdr_end + 4, raw.len() - (hdr_end + 4)));
     mut req = parse_request_headers(head, "")?;
 
+    let max_body_bytes = 16777216;
     mut content_len = 0;
     match req.header("Content-Length") {
         case Some(v) {
             match parse_nonneg_int(v) {
-                case Some(n) { content_len = n; }
+                case Some(n) {
+                    if n > max_body_bytes {
+                        return Err("HTTP request body exceeded 16 MiB limit");
+                    }
+                    content_len = n;
+                }
                 case None { return Err("invalid Content-Length header"); }
             }
         }
@@ -295,6 +301,9 @@ fun read_http_request(in stream: net.TcpStream) Result<Request, String> {
             return Err("unexpected EOF while reading HTTP request body");
         }
         body = body + chunk;
+        if body.len() > max_body_bytes {
+            return Err("HTTP request body exceeded 16 MiB limit");
+        }
     }
     if body.len() > content_len {
         body = body.slice(Span.new(0, content_len));
@@ -303,15 +312,56 @@ fun read_http_request(in stream: net.TcpStream) Result<Request, String> {
     return Ok(req);
 }
 
+fun sanitize_header_text(in s: String) String {
+    mut out = "";
+    mut i = 0;
+    let n = s.len();
+    mut chunk_start = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b == 13 || b == 10 || b == 0 {
+            if i > chunk_start {
+                out = out + s.slice(Span.new(chunk_start, i - chunk_start));
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if n > chunk_start {
+        out = out + s.slice(Span.new(chunk_start, n - chunk_start));
+    }
+    return out;
+}
+
+fun has_response_header(in headers: List<Header>, in name: String) Bool {
+    mut i = 0;
+    let n = headers.len();
+    while i < n {
+        if eq_ignore_ascii_case(headers[i].name, name) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
 fun format_http_response(in resp: Response) String {
     mut out = "HTTP/1.1 " + resp.status.to_string() + " " + reason_phrase(resp.status) + "\r\n";
-    out = out + "Content-Type: " + resp.content_type + "\r\n";
-    out = out + "Content-Length: " + resp.body.len().to_string() + "\r\n";
-    out = out + "Connection: close\r\n";
+    if !has_response_header(resp.headers, "Content-Type") {
+        out = out + "Content-Type: " + sanitize_header_text(resp.content_type) + "\r\n";
+    }
+    if !has_response_header(resp.headers, "Content-Length") {
+        out = out + "Content-Length: " + resp.body.len().to_string() + "\r\n";
+    }
+    if !has_response_header(resp.headers, "Connection") {
+        out = out + "Connection: close\r\n";
+    }
     mut i = 0;
     let n = resp.headers.len();
     while i < n {
-        out = out + resp.headers[i].name + ": " + resp.headers[i].value + "\r\n";
+        let hname = sanitize_header_text(resp.headers[i].name);
+        let hval = sanitize_header_text(resp.headers[i].value);
+        out = out + hname + ": " + hval + "\r\n";
         i += 1;
     }
     out = out + "\r\n";

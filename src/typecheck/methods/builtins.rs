@@ -1,6 +1,7 @@
 use super::super::*;
 
 impl<'a, 'b> FuncChecker<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_builtin_instance_method(
         &mut self,
         receiver: &Expr,
@@ -31,6 +32,127 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
         }
 
+        if matches!(
+            target_ty,
+            Type::Int8 | Type::Int16 | Type::Int32
+        ) && method_type_args.is_empty()
+        {
+            match method {
+                "to_string" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`to_string` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::IntToString {
+                            expr: Box::new(TypedExpr {
+                                kind: TypedExprKind::Cast {
+                                    expr: Box::new(typed_receiver),
+                                    target_ty: Type::Int,
+                                },
+                                ty: Type::Int,
+                            }),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{}' has no method '{method}'", self.mono.format_type(target_ty)),
+                    ));
+                }
+            }
+        }
+
+        if matches!(
+            target_ty,
+            Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64
+        ) && method_type_args.is_empty()
+        {
+            match method {
+                "to_string" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`to_string` expects 0 arguments"));
+                    }
+                    let as_u64 = if target_ty == Type::UInt64 {
+                        typed_receiver
+                    } else {
+                        TypedExpr {
+                            kind: TypedExprKind::Cast {
+                                expr: Box::new(typed_receiver),
+                                target_ty: Type::UInt64,
+                            },
+                            ty: Type::UInt64,
+                        }
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::UIntToString {
+                            expr: Box::new(as_u64),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{}' has no method '{method}'", self.mono.format_type(target_ty)),
+                    ));
+                }
+            }
+        }
+
+        if target_ty == Type::Bool && method_type_args.is_empty() {
+            match method {
+                "to_string" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Bool.to_string` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::BoolToString {
+                            expr: Box::new(typed_receiver),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                _ => {
+                    return Err(err(span, &format!("type 'Bool' has no method '{method}'")));
+                }
+            }
+        }
+
+        if matches!(target_ty, Type::Float | Type::Float32) && method_type_args.is_empty() {
+            match method {
+                "to_string" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Float.to_string` expects 0 arguments"));
+                    }
+                    let as_f64 = if target_ty == Type::Float {
+                        typed_receiver
+                    } else {
+                        TypedExpr {
+                            kind: TypedExprKind::Cast {
+                                expr: Box::new(typed_receiver),
+                                target_ty: Type::Float,
+                            },
+                            ty: Type::Float,
+                        }
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::FloatToString {
+                            expr: Box::new(as_f64),
+                        },
+                        ty: Type::String,
+                    });
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        &format!("type '{}' has no method '{method}'", self.mono.format_type(target_ty)),
+                    ));
+                }
+            }
+        }
+
         // Built-in `String` methods.
         if target_ty == Type::String && method_type_args.is_empty() {
             match method {
@@ -43,6 +165,27 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             expr: Box::new(typed_receiver),
                         },
                         ty: Type::Int,
+                    });
+                }
+                "is_empty" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`String.is_empty` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            left: Box::new(TypedExpr {
+                                kind: TypedExprKind::StringLen {
+                                    expr: Box::new(typed_receiver),
+                                },
+                                ty: Type::Int,
+                            }),
+                            op: BinaryOp::Eq,
+                            right: Box::new(TypedExpr {
+                                kind: TypedExprKind::Int(0),
+                                ty: Type::Int,
+                            }),
+                        },
+                        ty: Type::Bool,
                     });
                 }
                 "clone" => {
@@ -67,7 +210,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::String,
                     });
                 }
-                "contains" | "starts_with" | "ends_with" | "split" => {
+                "contains" | "starts_with" | "ends_with" | "split" | "compare" => {
                     if !method_type_args.is_empty() {
                         return Err(err(
                             span,
@@ -106,6 +249,15 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                     arg: Box::new(str_arg),
                                 },
                                 ty: Type::Bool,
+                            });
+                        }
+                        "compare" => {
+                            return Ok(TypedExpr {
+                                kind: TypedExprKind::StringCompare {
+                                    s: Box::new(typed_receiver),
+                                    arg: Box::new(str_arg),
+                                },
+                                ty: Type::Int,
                             });
                         }
                         "ends_with" => {
@@ -214,6 +366,32 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             span: Box::new(span_arg),
                         },
                         ty: Type::String,
+                    });
+                }
+                "try_slice" => {
+                    let mut typed_args = self.check_call_args(
+                        "String.try_slice",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "span".to_string(),
+                            ty: Type::Span,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let span_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let opt_eid = self.mono.instantiate_enum("Option", &[Type::String], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringTrySlice {
+                            s: Box::new(typed_receiver),
+                            span: Box::new(span_arg),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
                     });
                 }
                 _ => {

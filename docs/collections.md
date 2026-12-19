@@ -12,9 +12,12 @@ fun main() {
     println(greeting.len());       // 12
     println(greeting.byte_at(0));  // 72 ('H')
 
-    // Zero-copy slice via Span
+    // Zero-copy slice via Span (panics on OOB) or safe try_slice (Option<String>)
     let s = Span { start: 7, len: 4 };
-    println(greeting.slice(s));    // "Noor"
+    println(greeting.slice(s));              // "Noor"
+    println(greeting.try_slice(s) ?? "");    // "Noor"
+    println(greeting.is_empty());            // false
+    println(greeting.compare("Hello, Noor!")); // 0
 
     // Search, prefix/suffix, trim, and split
     println(greeting.contains("Noor"));      // true
@@ -40,7 +43,7 @@ fun main() {
 
 `List<T>` is a monomorphized dynamic array with deterministic element cleanup.
 
-- **Core API:** `List<T>.new()` (or `[1, 2, 3]`), `.len()`, `.push(val)`, `.pop()` (`Option<T>`), `.swap(i, j)`, `list[i]`, `for x in list`, `for mut x in list`.
+- **Core API:** `List<T>.new()` (or `[1, 2, 3]`), `.len()`, `.is_empty()`, `.push(val)`, `.pop()` (`Option<T>`), `.try_get(i)` (`Option<T>` for `Copy` `T`), `.swap(i, j)`, `list[i]`, `for x in list`, `for mut x in list`.
 - **Safe Multi-Element Mutation:**
   - `list.with_pair_mut(i, j, fun(mut a, mut b) { ... })` — mutates two distinct indices without cloning (panics if `i == j` or out of bounds).
   - `list.with_split_mut(mid, fun(mut left, mut right) { ... })` — splits `[0..mid)` and `[mid..len)` into two disjoint mutable `List<T>` halves for the duration of the callback (composable with parallel `scope`/`spawn`).
@@ -70,8 +73,10 @@ fun main() {
 
 `Map<K, V>` is a flat open-addressing Robin Hood hash map. Hashable keys include all integer types, `Bool`, `String`, `Span`, `ArenaRef<T>`, and `Handle<T>`.
 
-- **Core API:** `Map<K, V>.new()`, `.len()`, `.contains(key)`, `.insert(key, val)`, `.remove(key)` (`Option<V>`).
-- **Single-Probe Scoped Entry API:** `.with(key, fun(v) { ... })`, `.with_mut(key, fun(mut v) { ... })`, and `.upsert(key, default_val, fun(mut v) { ... })`.
+- **Core API:** `Map<K, V>.new()`, `.len()`, `.is_empty()`, `.contains(key)`, `.keys()` (`List<K>`), `.try_get(key)` (`Option<V>` for `Copy` `V`), `.insert(key, val)`, `.remove(key)` (`Option<V>`).
+- **Scoped Borrow Projections (`with`):**
+  - `with v = map[key] { ... }` / `with mut v = map[key] { ... }` — lexically borrows the entry in-place with zero cloning (compile-time checked for aliasing; lowers to `const T *` / `T * restrict`).
+- **Single-Probe Scoped Callback API:** `.with(key, fun(v) { ... })`, `.with_mut(key, fun(mut v) { ... })`, and `.upsert(key, default_val, fun(mut v) { ... })`.
 
 ```noor
 fun main() {
@@ -80,8 +85,12 @@ fun main() {
     scores.upsert("alice", 0, fun(mut v) { v += 5; });
     scores.upsert("bob", 1, fun(mut v) { v += 1; });
 
-    scores.with("alice", fun(v) {
-        println(v); // 15
-    });
+    with mut v = scores["alice"] {
+        v += 10;
+    }
+
+    with v = scores["alice"] {
+        println(v); // 25
+    }
 }
 ```

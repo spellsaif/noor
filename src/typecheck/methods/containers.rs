@@ -1,6 +1,7 @@
 use super::super::*;
 
 impl<'a, 'b> FuncChecker<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_container_instance_method(
         &mut self,
         receiver: &Expr,
@@ -30,6 +31,27 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             expr: Box::new(typed_receiver),
                         },
                         ty: Type::Int,
+                    });
+                }
+                "is_empty" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`List.is_empty` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            left: Box::new(TypedExpr {
+                                kind: TypedExprKind::ListLen {
+                                    expr: Box::new(typed_receiver),
+                                },
+                                ty: Type::Int,
+                            }),
+                            op: BinaryOp::Eq,
+                            right: Box::new(TypedExpr {
+                                kind: TypedExprKind::Int(0),
+                                ty: Type::Int,
+                            }),
+                        },
+                        ty: Type::Bool,
                     });
                 }
                 "clone" => {
@@ -122,6 +144,41 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListPop {
                             list: Box::new(typed_receiver),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "try_get" => {
+                    if !elem_ty.is_copy() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`List.try_get` requires a Copy element type, found {} (use indexing or `.clone()`)",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.try_get"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "index".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let idx_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListTryGet {
+                            list: Box::new(typed_receiver),
+                            index: Box::new(idx_arg),
                             option_enum: opt_eid,
                         },
                         ty: Type::Enum(opt_eid),
@@ -385,6 +442,41 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::Int,
                     });
                 }
+                "is_empty" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Map.is_empty` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            left: Box::new(TypedExpr {
+                                kind: TypedExprKind::MapLen {
+                                    expr: Box::new(typed_receiver),
+                                },
+                                ty: Type::Int,
+                            }),
+                            op: BinaryOp::Eq,
+                            right: Box::new(TypedExpr {
+                                kind: TypedExprKind::Int(0),
+                                ty: Type::Int,
+                            }),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
+                "keys" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Map.keys` expects 0 arguments"));
+                    }
+                    let list_id = self.mono.instantiate_list(key_ty);
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapKeys {
+                            map: Box::new(typed_receiver),
+                            map_id: mid,
+                            list_id,
+                        },
+                        ty: Type::List(list_id),
+                    });
+                }
                 "clone" => {
                     if !args.is_empty() {
                         return Err(err(span, "`Map.clone` expects 0 arguments"));
@@ -529,6 +621,41 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     let opt_eid = self.mono.instantiate_enum("Option", &[val_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapRemove {
+                            map: Box::new(typed_receiver),
+                            key: Box::new(key),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
+                    });
+                }
+                "try_get" => {
+                    if !val_ty.is_copy() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`Map.try_get` requires a Copy value type, found {} (use `map.with(k, fun(in v) {{ ... }})` or `with v = map[k] {{ ... }}`)",
+                                self.mono.format_type(val_ty)
+                            ),
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.try_get"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "key".to_string(),
+                            ty: key_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let key = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let opt_eid = self.mono.instantiate_enum("Option", &[val_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::MapTryGet {
                             map: Box::new(typed_receiver),
                             key: Box::new(key),
                             option_enum: opt_eid,
@@ -768,6 +895,27 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::Int,
                     });
                 }
+                "is_empty" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`Pool.is_empty` expects 0 arguments"));
+                    }
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::Binary {
+                            left: Box::new(TypedExpr {
+                                kind: TypedExprKind::PoolLen {
+                                    expr: Box::new(typed_receiver),
+                                },
+                                ty: Type::Int,
+                            }),
+                            op: BinaryOp::Eq,
+                            right: Box::new(TypedExpr {
+                                kind: TypedExprKind::Int(0),
+                                ty: Type::Int,
+                            }),
+                        },
+                        ty: Type::Bool,
+                    });
+                }
                 "clone" => {
                     if !args.is_empty() {
                         return Err(err(span, "`Pool.clone` expects 0 arguments"));
@@ -825,6 +973,41 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             handle: Box::new(h),
                         },
                         ty: elem_ty,
+                    });
+                }
+                "try_get" => {
+                    if !elem_ty.is_copy() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`Pool.try_get` requires a Copy element type, found {} (use `pool.with(h, fun(in v) {{ ... }})` or `with v = pool[h] {{ ... }}`)",
+                                self.mono.format_type(elem_ty)
+                            ),
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        &format!("{target_name}.try_get"),
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "h".to_string(),
+                            ty: handle_ty,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let h = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::PoolTryGet {
+                            pool: Box::new(typed_receiver),
+                            handle: Box::new(h),
+                            option_enum: opt_eid,
+                        },
+                        ty: Type::Enum(opt_eid),
                     });
                 }
                 "insert" => {

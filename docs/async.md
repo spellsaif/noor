@@ -8,6 +8,7 @@
 
 - **Parameters:** Preserving Noor's zero-`'a`-lifetime model, `task fun` parameters must be `Copy` (`in`) or `move` (borrowing `!Copy` values across `wait` points is rejected).
 - **Suspension (`wait`):** `wait expr` is valid only inside `task fun` (outside synchronous callbacks).
+- **Async Deadlock Guard:** Blocking `Channel.recv()`, `Receiver.recv()`, and `Thread.join()` are rejected at compile time inside `task fun` so they cannot stall the cooperative reactor—use non-blocking `.try_recv()` with `wait Task.yield_now()` instead.
 - **Executor (`Task.*`):**
   - `Task.run(task)` — drives a thread-local (`NOOR_TLS`) cooperative reactor (`poll()` on POSIX, `WSAPoll()` on Windows) with a dynamically grown FD table until `task` completes.
   - `Task.spawn(task)` — queues a background `Task<Void>` on the current thread's executor.

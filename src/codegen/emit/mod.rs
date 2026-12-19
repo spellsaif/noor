@@ -184,11 +184,10 @@ pub(super) fn emit_function(out: &mut String, func: &IrFunction, program: &IrPro
     let mut temp_counter = 0usize;
     writeln!(out, "{} {{", emit_signature(func, program, opts)).unwrap();
     for p in &func.params {
-        if let IrParam::Value { c_name, .. } = p {
-            if c_name.starts_with("noor__") {
+        if let IrParam::Value { c_name, .. } = p
+            && c_name.starts_with("noor__") {
                 writeln!(out, "    (void){c_name};").unwrap();
             }
-        }
     }
     for (_, fname) in &func.param_drop_flags {
         writeln!(out, "    _Bool {fname} = 1;").unwrap();
@@ -263,6 +262,11 @@ pub(super) fn emit_block_with_thread_ret(
                     AssignOp::MulAssign => "*=",
                     AssignOp::DivAssign => "/=",
                     AssignOp::ModAssign => "%=",
+                    AssignOp::BitAndAssign => "&=",
+                    AssignOp::BitOrAssign => "|=",
+                    AssignOp::BitXorAssign => "^=",
+                    AssignOp::ShlAssign => "<<=",
+                    AssignOp::ShrAssign => ">>=",
                 };
                 if *drop_old {
                     let tmp_id = *temp_counter;
@@ -275,6 +279,28 @@ pub(super) fn emit_block_with_thread_ret(
                     writeln!(out, "{pad}{elem_c} __noor_new_{tmp_id} = {val_c};").unwrap();
                     writeln!(out, "{pad}{helper}(__noor_slot_{tmp_id});").unwrap();
                     writeln!(out, "{pad}*__noor_slot_{tmp_id} = __noor_new_{tmp_id};").unwrap();
+                } else if *op != AssignOp::Assign && target.ty.is_int() {
+                    let bin_op = match op {
+                        AssignOp::AddAssign => BinaryOp::Add,
+                        AssignOp::SubAssign => BinaryOp::Sub,
+                        AssignOp::MulAssign => BinaryOp::Mul,
+                        AssignOp::DivAssign => BinaryOp::Div,
+                        AssignOp::ModAssign => BinaryOp::Mod,
+                        AssignOp::BitAndAssign => BinaryOp::BitAnd,
+                        AssignOp::BitOrAssign => BinaryOp::BitOr,
+                        AssignOp::BitXorAssign => BinaryOp::BitXor,
+                        AssignOp::ShlAssign => BinaryOp::Shl,
+                        AssignOp::ShrAssign => BinaryOp::Shr,
+                        AssignOp::Assign => unreachable!(),
+                    };
+                    let tmp_id = *temp_counter;
+                    *temp_counter += 1;
+                    let elem_c = c_type(target.ty, program);
+                    let ptr_c = emit_place_addr(target, program);
+                    let val_c = emit_expr(value, program);
+                    let res_c = emit_safe_binary(bin_op, target.ty, &format!("*__noor_slot_{tmp_id}"), &val_c);
+                    writeln!(out, "{pad}{elem_c} *__noor_slot_{tmp_id} = {ptr_c};").unwrap();
+                    writeln!(out, "{pad}*__noor_slot_{tmp_id} = {res_c};").unwrap();
                 } else {
                     let target_c = emit_lvalue(target, program);
                     let val_c = emit_expr(value, program);

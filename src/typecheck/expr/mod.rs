@@ -66,6 +66,30 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 kind: TypedExprKind::StringLit(s.clone()),
                 ty: Type::String,
             }),
+            ExprKind::FString { parts } => {
+                let mut str_parts: Vec<TypedExpr> = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        ast::FStringPart::Literal(s) => {
+                            str_parts.push(TypedExpr {
+                                kind: TypedExprKind::StringLit(s.clone()),
+                                ty: Type::String,
+                            });
+                        }
+                        ast::FStringPart::Placeholder(pspan) => {
+                            return Err(err(
+                                *pspan,
+                                "empty '{}' placeholder is only valid in `print` or `println` with format arguments",
+                            ));
+                        }
+                        ast::FStringPart::Expr(e) => {
+                            let typed = self.check_expr(e, None)?;
+                            str_parts.push(self.format_expr_to_string(typed, e.span)?);
+                        }
+                    }
+                }
+                Ok(Self::fold_string_parts(str_parts))
+            }
             ExprKind::ListLit { items } => {
                 let expected_elem = match expected {
                     Some(Type::List(lid)) => Some(self.mono.mono_lists[lid.0].elem_ty),
@@ -126,8 +150,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             ExprKind::Index { base, index } => {
                 let place_opt = extract_place(expr);
-                if !suppress_place_capture {
-                    if let Some(place) = &place_opt {
+                if !suppress_place_capture
+                    && let Some(place) = &place_opt {
                         self.record_place_access(
                             place,
                             false,
@@ -135,7 +159,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             format_place_or_expr(expr),
                         )?;
                     }
-                }
                 let typed_base =
                     self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
                 match typed_base.ty {
@@ -238,6 +261,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         }
                     }
                 }
+                if let Some(cv) = self.mono.const_values.get(name) {
+                    return Ok(cv.to_typed_expr());
+                }
                 // Support shorthand unit variant `None` when expected type is `Option<T>`.
                 if name == "None" {
                     if let Some(Type::Enum(eid)) = expected {
@@ -271,8 +297,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             ExprKind::FieldAccess { base, field } => {
                 // Check qualified unit enum variant: `Status.Active` or `Option.None`.
-                if let ExprKind::Var(name) = &base.kind {
-                    if self.lookup_binding(name).is_none() && self.mono.enum_defs.contains_key(name)
+                if let ExprKind::Var(name) = &base.kind
+                    && self.lookup_binding(name).is_none() && self.mono.enum_defs.contains_key(name)
                     {
                         return self.check_enum_variant_expr(
                             name,
@@ -283,11 +309,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             expr.span,
                         );
                     }
-                }
 
                 let place_opt = extract_place(expr);
-                if !suppress_place_capture {
-                    if let Some(place) = &place_opt {
+                if !suppress_place_capture
+                    && let Some(place) = &place_opt {
                         self.record_place_access(
                             place,
                             false,
@@ -295,7 +320,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             format_place_or_expr(expr),
                         )?;
                     }
-                }
                 let typed_base =
                     self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
                 if typed_base.ty == Type::Span {
@@ -356,7 +380,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 expr: inner,
                 target,
             } => {
-                let target_ty = self.mono.resolve_type_ref(target, &self.type_env)?;
+                let target_ty = self.mono.resolve_type_ref(target, self.type_env)?;
                 let typed_inner = self.check_expr(inner, None)?;
                 if !typed_inner.ty.is_numeric() || !target_ty.is_numeric() {
                     return Err(err(
@@ -456,6 +480,25 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ty: Type::Bool,
                         })
                     }
+                    UnaryOp::BitNot => {
+                        if !typed_inner.ty.is_int() {
+                            return Err(err(
+                                expr.span,
+                                &format!(
+                                    "unary '~' requires integer type, found {}",
+                                    self.mono.format_type(typed_inner.ty)
+                                ),
+                            ));
+                        }
+                        let ty = typed_inner.ty;
+                        Ok(TypedExpr {
+                            kind: TypedExprKind::Unary {
+                                op: *op,
+                                expr: Box::new(typed_inner),
+                            },
+                            ty,
+                        })
+                    }
                 }
             }
             ExprKind::Move { expr: inner } => {
@@ -481,7 +524,12 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     | BinaryOp::Sub
                     | BinaryOp::Mul
                     | BinaryOp::Div
-                    | BinaryOp::Mod => expected,
+                    | BinaryOp::Mod
+                    | BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => expected,
                     _ => None,
                 };
                 let tl = self.check_expr(left, hint)?;
@@ -526,6 +574,22 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             return Err(err(
                                 expr.span,
                                 &format!("'%' requires integer type, found {}", self.mono.format_type(tl.ty)),
+                            ));
+                        }
+                        tl.ty
+                    }
+                    BinaryOp::BitAnd
+                    | BinaryOp::BitOr
+                    | BinaryOp::BitXor
+                    | BinaryOp::Shl
+                    | BinaryOp::Shr => {
+                        if !tl.ty.is_int() {
+                            return Err(err(
+                                expr.span,
+                                &format!(
+                                    "bitwise operator requires integer type, found {}",
+                                    self.mono.format_type(tl.ty)
+                                ),
                             ));
                         }
                         tl.ty
@@ -654,6 +718,46 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 expr.span,
                 "scoped callback literal (`fun(...) { ... }`) cannot escape; pass it directly as a callback argument",
             )),
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let typed_cond = self.check_expr(cond, Some(Type::Bool))?;
+                if typed_cond.ty != Type::Bool {
+                    return Err(err(
+                        cond.span,
+                        &format!(
+                            "`if` condition must be Bool, found {}",
+                            self.mono.format_type(typed_cond.ty)
+                        ),
+                    ));
+                }
+                let typed_then = self.check_expr(then_expr, expected)?;
+                let typed_else = self.check_expr(else_expr, Some(typed_then.ty))?;
+                if typed_then.ty != typed_else.ty {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "`if` expression branches have incompatible types: {} vs {}",
+                            self.mono.format_type(typed_then.ty),
+                            self.mono.format_type(typed_else.ty)
+                        ),
+                    ));
+                }
+                Ok(TypedExpr {
+                    ty: typed_then.ty,
+                    kind: TypedExprKind::IfExpr {
+                        cond: Box::new(typed_cond),
+                        then_expr: Box::new(typed_then),
+                        else_expr: Box::new(typed_else),
+                    },
+                })
+            }
+            ExprKind::MatchExpr {
+                expr: scrutinee,
+                arms,
+            } => self.check_match_expr(scrutinee, arms, expected, expr.span),
             ExprKind::Try { expr: inner } => self.check_try_expr(inner, expr.span),
             ExprKind::Await { expr: inner } => {
                 if !self.sig.is_async {
@@ -836,20 +940,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 def.generic_params.iter().map(|g| g.name.as_str()).collect();
             let mut inferred = HashMap::new();
 
-            if let Some(Type::Struct(eid)) = expected {
-                if let Some((exp_name, exp_args)) = self
+            if let Some(Type::Struct(eid)) = expected
+                && let Some((exp_name, exp_args)) = self
                     .mono
                     .struct_cache
                     .iter()
                     .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
-                {
-                    if exp_name == name {
+                    && exp_name == name {
                         for (gp, ty) in def.generic_params.iter().zip(exp_args.iter()) {
                             inferred.insert(gp.name.clone(), *ty);
                         }
                     }
-                }
-            }
 
             // Also infer from field initializer expressions.
             for f in fields {
@@ -991,20 +1092,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 def.generic_params.iter().map(|g| g.name.as_str()).collect();
             let mut inferred = HashMap::new();
 
-            if let Some(Type::Enum(eid)) = expected {
-                if let Some((exp_name, exp_args)) = self
+            if let Some(Type::Enum(eid)) = expected
+                && let Some((exp_name, exp_args)) = self
                     .mono
                     .enum_cache
                     .iter()
                     .find_map(|((n, a), &id)| (id == eid).then(|| (n.clone(), a.clone())))
-                {
-                    if exp_name == enum_name {
+                    && exp_name == enum_name {
                         for (gp, ty) in def.generic_params.iter().zip(exp_args.iter()) {
                             inferred.insert(gp.name.clone(), *ty);
                         }
                     }
-                }
-            }
 
             for (arg, field_ref) in args.iter().zip(variant_def.fields.iter()) {
                 let hint = self.mono.resolve_type_ref(field_ref, &inferred).ok();
@@ -1064,4 +1162,127 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         })
     }
 
+
+    pub(super) fn format_expr_to_string(
+        &mut self,
+        typed: TypedExpr,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        match typed.ty {
+            Type::String => Ok(typed),
+            Type::Int => Ok(TypedExpr {
+                kind: TypedExprKind::IntToString {
+                    expr: Box::new(typed),
+                },
+                ty: Type::String,
+            }),
+            Type::Int32 | Type::Int16 | Type::Int8 => Ok(TypedExpr {
+                kind: TypedExprKind::IntToString {
+                    expr: Box::new(TypedExpr {
+                        kind: TypedExprKind::Cast {
+                            expr: Box::new(typed),
+                            target_ty: Type::Int,
+                        },
+                        ty: Type::Int,
+                    }),
+                },
+                ty: Type::String,
+            }),
+            Type::UInt64 => Ok(TypedExpr {
+                kind: TypedExprKind::UIntToString {
+                    expr: Box::new(typed),
+                },
+                ty: Type::String,
+            }),
+            Type::UInt32 | Type::UInt16 | Type::UInt8 => Ok(TypedExpr {
+                kind: TypedExprKind::UIntToString {
+                    expr: Box::new(TypedExpr {
+                        kind: TypedExprKind::Cast {
+                            expr: Box::new(typed),
+                            target_ty: Type::UInt64,
+                        },
+                        ty: Type::UInt64,
+                    }),
+                },
+                ty: Type::String,
+            }),
+            Type::Float => Ok(TypedExpr {
+                kind: TypedExprKind::FloatToString {
+                    expr: Box::new(typed),
+                },
+                ty: Type::String,
+            }),
+            Type::Float32 => Ok(TypedExpr {
+                kind: TypedExprKind::FloatToString {
+                    expr: Box::new(TypedExpr {
+                        kind: TypedExprKind::Cast {
+                            expr: Box::new(typed),
+                            target_ty: Type::Float,
+                        },
+                        ty: Type::Float,
+                    }),
+                },
+                ty: Type::String,
+            }),
+            Type::Bool => Ok(TypedExpr {
+                kind: TypedExprKind::BoolToString {
+                    expr: Box::new(typed),
+                },
+                ty: Type::String,
+            }),
+            other => Err(err(
+                span,
+                &format!(
+                    "cannot interpolate type '{}' in string (expected String, Int, UInt, Float, or Bool)",
+                    self.mono.format_type(other)
+                ),
+            )),
+        }
+    }
+
+    pub(super) fn fold_string_parts(mut str_parts: Vec<TypedExpr>) -> TypedExpr {
+        if str_parts.is_empty() {
+            return TypedExpr {
+                kind: TypedExprKind::StringLit(String::new()),
+                ty: Type::String,
+            };
+        }
+        if str_parts.len() == 1 {
+            let single = str_parts.pop().unwrap();
+            let already_fresh = matches!(
+                single.kind,
+                TypedExprKind::StringLit(_)
+                    | TypedExprKind::IntToString { .. }
+                    | TypedExprKind::UIntToString { .. }
+                    | TypedExprKind::FloatToString { .. }
+                    | TypedExprKind::BoolToString { .. }
+                    | TypedExprKind::StringConcat { .. }
+            );
+            if already_fresh {
+                return single;
+            }
+            return TypedExpr {
+                kind: TypedExprKind::StringConcat {
+                    left: Box::new(TypedExpr {
+                        kind: TypedExprKind::StringLit(String::new()),
+                        ty: Type::String,
+                    }),
+                    right: Box::new(single),
+                },
+                ty: Type::String,
+            };
+        }
+        let mut iter = str_parts.into_iter();
+        let mut acc = iter.next().unwrap();
+        for next in iter {
+            acc = TypedExpr {
+                kind: TypedExprKind::StringConcat {
+                    left: Box::new(acc),
+                    right: Box::new(next),
+                },
+                ty: Type::String,
+            };
+        }
+        acc
+    }
 }

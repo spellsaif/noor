@@ -1,0 +1,388 @@
+// Mathematical constants and numeric functions (`import "std/math";`).
+
+const PI: Float = 3.141592653589793;
+const TAU: Float = 6.283185307179586;
+const E: Float = 2.718281828459045;
+
+extern fun noor_math_inf() Float;
+extern fun noor_math_nan() Float;
+extern fun noor_math_is_nan(x: Float) CInt;
+extern fun noor_math_is_inf(x: Float) CInt;
+extern fun noor_math_is_finite(x: Float) CInt;
+extern fun noor_math_abs(x: Float) Float;
+extern fun noor_math_min(a: Float, b: Float) Float;
+extern fun noor_math_max(a: Float, b: Float) Float;
+extern fun noor_math_floor(x: Float) Float;
+extern fun noor_math_ceil(x: Float) Float;
+extern fun noor_math_round(x: Float) Float;
+extern fun noor_math_trunc(x: Float) Float;
+extern fun noor_math_fmod(x: Float, y: Float) Float;
+extern fun noor_math_sqrt(x: Float) Float;
+extern fun noor_math_cbrt(x: Float) Float;
+extern fun noor_math_pow(base: Float, exp: Float) Float;
+extern fun noor_math_hypot(x: Float, y: Float) Float;
+extern fun noor_math_exp(x: Float) Float;
+extern fun noor_math_exp2(x: Float) Float;
+extern fun noor_math_ln(x: Float) Float;
+extern fun noor_math_log2(x: Float) Float;
+extern fun noor_math_log10(x: Float) Float;
+extern fun noor_math_sin(x: Float) Float;
+extern fun noor_math_cos(x: Float) Float;
+extern fun noor_math_tan(x: Float) Float;
+extern fun noor_math_asin(x: Float) Float;
+extern fun noor_math_acos(x: Float) Float;
+extern fun noor_math_atan(x: Float) Float;
+extern fun noor_math_atan2(y: Float, x: Float) Float;
+extern fun noor_math_sinh(x: Float) Float;
+extern fun noor_math_cosh(x: Float) Float;
+extern fun noor_math_tanh(x: Float) Float;
+
+// Constants
+
+fun pi() Float {
+    return 3.141592653589793;
+}
+
+fun tau() Float {
+    return 6.283185307179586;
+}
+
+fun e() Float {
+    return 2.718281828459045;
+}
+
+fun sqrt2() Float {
+    return 1.4142135623730951;
+}
+
+fun ln2() Float {
+    return 0.6931471805599453;
+}
+
+fun ln10() Float {
+    return 2.302585092994046;
+}
+
+fun inf() Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_inf(); }
+    return v;
+}
+
+fun nan() Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_nan(); }
+    return v;
+}
+
+// Classification
+
+fun is_nan(x: Float) Bool {
+    mut r = 0;
+    unsafe { r = noor_math_is_nan(x); }
+    return r != 0;
+}
+
+fun is_inf(x: Float) Bool {
+    mut r = 0;
+    unsafe { r = noor_math_is_inf(x); }
+    return r != 0;
+}
+
+fun is_finite(x: Float) Bool {
+    mut r = 0;
+    unsafe { r = noor_math_is_finite(x); }
+    return r != 0;
+}
+
+// Basic float operations
+
+fun abs(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_abs(x); }
+    return v;
+}
+
+fun min(a: Float, b: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_min(a, b); }
+    return v;
+}
+
+fun max(a: Float, b: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_max(a, b); }
+    return v;
+}
+
+fun clamp(x: Float, lo: Float, hi: Float) Float {
+    if is_nan(x) {
+        return x;
+    }
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fun sign(x: Float) Float {
+    if is_nan(x) {
+        return x;
+    }
+    if x > 0.0 {
+        return 1.0;
+    }
+    if x < 0.0 {
+        return -1.0;
+    }
+    return 0.0;
+}
+
+fun lerp(a: Float, b: Float, t: Float) Float {
+    return a + (b - a) * t;
+}
+
+fun approx_eq(a: Float, b: Float, eps: Float) Bool {
+    if is_nan(a) || is_nan(b) {
+        return false;
+    }
+    return abs(a - b) <= eps;
+}
+
+fun floor(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_floor(x); }
+    return v;
+}
+
+fun ceil(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_ceil(x); }
+    return v;
+}
+
+fun round(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_round(x); }
+    return v;
+}
+
+fun trunc(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_trunc(x); }
+    return v;
+}
+
+fun fract(x: Float) Float {
+    return x - trunc(x);
+}
+
+fun fmod(x: Float, y: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_fmod(x, y); }
+    return v;
+}
+
+// Roots, powers, exponentials, and logarithms
+
+fun sqrt(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_sqrt(x); }
+    return v;
+}
+
+fun cbrt(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_cbrt(x); }
+    return v;
+}
+
+fun pow(base: Float, exp: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_pow(base, exp); }
+    return v;
+}
+
+fun hypot(x: Float, y: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_hypot(x, y); }
+    return v;
+}
+
+fun exp(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_exp(x); }
+    return v;
+}
+
+fun exp2(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_exp2(x); }
+    return v;
+}
+
+fun ln(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_ln(x); }
+    return v;
+}
+
+fun log2(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_log2(x); }
+    return v;
+}
+
+fun log10(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_log10(x); }
+    return v;
+}
+
+fun log_base(x: Float, base: Float) Float {
+    return ln(x) / ln(base);
+}
+
+// Trigonometry and angles
+
+fun sin(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_sin(x); }
+    return v;
+}
+
+fun cos(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_cos(x); }
+    return v;
+}
+
+fun tan(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_tan(x); }
+    return v;
+}
+
+fun asin(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_asin(x); }
+    return v;
+}
+
+fun acos(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_acos(x); }
+    return v;
+}
+
+fun atan(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_atan(x); }
+    return v;
+}
+
+fun atan2(y: Float, x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_atan2(y, x); }
+    return v;
+}
+
+fun sinh(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_sinh(x); }
+    return v;
+}
+
+fun cosh(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_cosh(x); }
+    return v;
+}
+
+fun tanh(x: Float) Float {
+    mut v = 0.0;
+    unsafe { v = noor_math_tanh(x); }
+    return v;
+}
+
+fun to_radians(deg: Float) Float {
+    return deg * (pi() / 180.0);
+}
+
+fun to_degrees(rad: Float) Float {
+    return rad * (180.0 / pi());
+}
+
+// Integer math helpers
+
+fun abs_int(x: Int) Int {
+    if x < 0 {
+        return -x;
+    }
+    return x;
+}
+
+fun min_int(a: Int, b: Int) Int {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fun max_int(a: Int, b: Int) Int {
+    if a > b {
+        return a;
+    }
+    return b;
+}
+
+fun clamp_int(x: Int, lo: Int, hi: Int) Int {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fun gcd(a: Int, b: Int) Int {
+    mut x = abs_int(a);
+    mut y = abs_int(b);
+    while y != 0 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    return x;
+}
+
+fun lcm(a: Int, b: Int) Int {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let g = gcd(a, b);
+    return abs_int((a / g) * b);
+}
+
+fun pow_int(base: Int, exp: Int) Int {
+    if exp < 0 {
+        return 0;
+    }
+    mut result = 1;
+    mut b = base;
+    mut e = exp;
+    while e > 0 {
+        if (e % 2) != 0 {
+            result = result * b;
+        }
+        e = e / 2;
+        if e > 0 {
+            b = b * b;
+        }
+    }
+    return result;
+}

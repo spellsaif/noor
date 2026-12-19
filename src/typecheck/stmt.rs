@@ -1,3 +1,4 @@
+use crate::ast::{CallArg, CallbackParam};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -142,11 +143,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     span,
                     label: label.clone(),
                 });
-                if is_mut {
-                    if let Some(existing) = frame.vars.iter_mut().find(|c| c.name == place.root) {
+                if is_mut
+                    && let Some(existing) = frame.vars.iter_mut().find(|c| c.name == place.root) {
                         existing.is_mut = true;
                     }
-                }
             }
         }
     }
@@ -227,8 +227,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if typed_val.ty == Type::Void {
                     return Err(err(*span, "cannot bind a Void expression to a variable"));
                 }
-                if let Some(exp) = expected {
-                    if exp != typed_val.ty {
+                if let Some(exp) = expected
+                    && exp != typed_val.ty {
                         return Err(err(
                             *span,
                             &format!(
@@ -239,7 +239,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
-                }
                 let var_ty = typed_val.ty;
                 if var_ty == Type::Arena {
                     return Err(err(
@@ -323,12 +322,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ));
                         }
                     }
-                    AssignOp::ModAssign => {
+                    AssignOp::ModAssign
+                    | AssignOp::BitAndAssign
+                    | AssignOp::BitOrAssign
+                    | AssignOp::BitXorAssign
+                    | AssignOp::ShlAssign
+                    | AssignOp::ShrAssign => {
                         if !typed_target.ty.is_int() {
                             return Err(err(
                                 *span,
                                 &format!(
-                                    "%= requires integer type, found {}",
+                                    "integer compound assignment requires integer type, found {}",
                                     self.mono.format_type(typed_target.ty)
                                 ),
                             ));
@@ -583,8 +587,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
 
                 let typed_iter = self.check_expr(iter, None)?;
-                if matches!(typed_iter.ty, Type::Struct(_) | Type::Enum(_)) {
-                    if let Some(sig) = self.mono.find_impl_method(typed_iter.ty, "next", &[], *span)? {
+                if matches!(typed_iter.ty, Type::Struct(_) | Type::Enum(_))
+                    && let Some(sig) = self.mono.find_impl_method(typed_iter.ty, "next", &[], *span)? {
                         let valid_self = matches!(
                             sig.params.as_slice(),
                             [FuncParamSig::Value { mode: ParamMode::Mut, .. }]
@@ -646,7 +650,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             false,
                         ));
                     }
-                }
 
                 let elem_ty = match typed_iter.ty {
                     Type::List(lid) => self.mono.mono_lists[lid.0].elem_ty,
@@ -714,9 +717,61 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             Stmt::With {
                 init,
                 var_name,
+                is_mut,
                 body,
                 span,
             } => {
+                // Scoped borrow projection: `with [mut] v = container[key_or_handle] { ... }`
+                // desugars directly to `container.with(key, fun(v) { ... })` or
+                // `container.with_mut(key, fun(mut v) { ... })`, inheriting verified C `restrict`
+                // pointers, container aliasing checks, and non-panicking missing/stale handling.
+                if let ExprKind::Index { base, index } = &init.kind {
+                    let cb_expr = Expr {
+                        kind: ExprKind::Callback {
+                            params: vec![CallbackParam {
+                                mode: if *is_mut { ParamMode::Mut } else { ParamMode::In },
+                                name: var_name.clone(),
+                                span: *span,
+                            }],
+                            body: body.clone(),
+                        },
+                        span: *span,
+                    };
+                    let desugared = Expr {
+                        kind: ExprKind::MethodCall {
+                            receiver: base.clone(),
+                            receiver_type_args: Vec::new(),
+                            method: if *is_mut {
+                                "with_mut".to_string()
+                            } else {
+                                "with".to_string()
+                            },
+                            type_args: Vec::new(),
+                            args: vec![
+                                CallArg {
+                                    mode: ArgMode::In,
+                                    expr: (**index).clone(),
+                                    span: index.span,
+                                },
+                                CallArg {
+                                    mode: ArgMode::In,
+                                    expr: cb_expr,
+                                    span: *span,
+                                },
+                            ],
+                        },
+                        span: *span,
+                    };
+                    let typed_call = self.check_expr(&desugared, None)?;
+                    return Ok((TypedStmt::Expr(typed_call), false));
+                }
+
+                if *is_mut {
+                    return Err(err(
+                        *span,
+                        "`with` Arena binding does not use `mut`; write `with <name> = Arena.new() { ... }`",
+                    ));
+                }
                 let prev = self.in_with_init;
                 self.in_with_init = true;
                 let typed_init_res = self.check_expr(init, Some(Type::Arena));
@@ -825,8 +880,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
-                    if let Ok((cap_scope_idx, _, _, _)) = self.lookup_value_var(&cap.name, *span) {
-                        if cap_scope_idx >= scope_depth {
+                    if let Ok((cap_scope_idx, _, _, _)) = self.lookup_value_var(&cap.name, *span)
+                        && cap_scope_idx >= scope_depth {
                             return Err(err(
                                 *span,
                                 &format!(
@@ -835,7 +890,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ),
                             ));
                         }
-                    }
                     if saved_loop > scope_loop_depth && cap.is_mut {
                         return Err(err(
                             *span,
@@ -928,6 +982,230 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
     }
 
+    pub(super) fn check_match_expr(
+        &mut self,
+        expr: &Expr,
+        arms: &[ast::MatchExprArm],
+        expected: Option<Type>,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        if arms.is_empty() {
+            return Err(err(span, "`match` expression must have at least one `case` arm"));
+        }
+        let typed_expr = self.check_expr(expr, None)?;
+        let scrutinee_ty = typed_expr.ty;
+        if scrutinee_ty == Type::Void {
+            return Err(err(span, "cannot `match` on Void"));
+        }
+
+        let mut covered_variants = match scrutinee_ty {
+            Type::Enum(eid) => vec![false; self.mono.mono_enums[eid.0].variants.len()],
+            _ => Vec::new(),
+        };
+        let mut seen_true = false;
+        let mut seen_false = false;
+        let mut covered_all = false;
+
+        let mut typed_arms = Vec::with_capacity(arms.len());
+        let mut unguarded_pats: Vec<TypedPattern> = Vec::new();
+        let mut result_ty: Option<Type> = expected;
+
+        for arm in arms {
+            if covered_all {
+                return Err(err(arm.span, "unreachable match arm after wildcard/catch-all"));
+            }
+
+            self.scopes.push(HashMap::new());
+            let typed_pat = self.check_pattern(&arm.pattern, scrutinee_ty)?;
+            let typed_guard = match &arm.guard {
+                Some(g) => {
+                    let tg = self.check_expr(g, Some(Type::Bool))?;
+                    if tg.ty != Type::Bool {
+                        self.scopes.pop();
+                        return Err(err(
+                            g.span,
+                            &format!(
+                                "`match` guard must be Bool, found {}",
+                                self.mono.format_type(tg.ty)
+                            ),
+                        ));
+                    }
+                    Some(tg)
+                }
+                None => None,
+            };
+
+            if typed_guard.is_none() {
+                let mut track = |p: &TypedPattern| -> Result<(), String> {
+                    match (p, scrutinee_ty) {
+                        (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
+                            covered_all = true;
+                        }
+                        (TypedPattern::Bool(true), Type::Bool) => {
+                            if seen_true {
+                                return Err(err(arm.span, "duplicate `true` match arm"));
+                            }
+                            seen_true = true;
+                            if seen_false {
+                                covered_all = true;
+                            }
+                        }
+                        (TypedPattern::Bool(false), Type::Bool) => {
+                            if seen_false {
+                                return Err(err(arm.span, "duplicate `false` match arm"));
+                            }
+                            seen_false = true;
+                            if seen_true {
+                                covered_all = true;
+                            }
+                        }
+                        (
+                            TypedPattern::Variant {
+                                variant_idx,
+                                bindings,
+                                ..
+                            },
+                            Type::Enum(_),
+                        )
+                            if bindings.iter().all(pattern_is_irrefutable) =>
+                        {
+                            if covered_variants[*variant_idx] {
+                                return Err(err(arm.span, "duplicate match arm for enum variant"));
+                            }
+                            covered_variants[*variant_idx] = true;
+                            if covered_variants.iter().all(|&c| c) {
+                                covered_all = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                };
+                let track_res = if let TypedPattern::Or(alts) = &typed_pat {
+                    let mut res = Ok(());
+                    for alt in alts {
+                        res = track(alt);
+                        if res.is_err() {
+                            break;
+                        }
+                    }
+                    res
+                } else {
+                    track(&typed_pat)
+                };
+                if let Err(e) = track_res {
+                    self.scopes.pop();
+                    return Err(e);
+                }
+                unguarded_pats.push(typed_pat.clone());
+                if !covered_all
+                    && let Type::Enum(eid) = scrutinee_ty
+                {
+                    for (v_idx, covered) in covered_variants.iter_mut().enumerate() {
+                        if !*covered
+                            && is_enum_variant_covered(self.mono, eid, v_idx, &unguarded_pats)
+                        {
+                            *covered = true;
+                        }
+                    }
+                    if covered_variants.iter().all(|&c| c) {
+                        covered_all = true;
+                    }
+                }
+            }
+
+            let mut typed_stmts = Vec::with_capacity(arm.stmts.len());
+            let mut arm_diverges = false;
+            for stmt in &arm.stmts {
+                let (ts, stmt_returns) = self.check_stmt(stmt)?;
+                if stmt_returns
+                    || matches!(stmt, Stmt::Break { .. } | Stmt::Continue { .. })
+                {
+                    arm_diverges = true;
+                }
+                typed_stmts.push(ts);
+            }
+
+            let arm_val = if let Some(val_expr) = &arm.value {
+                let v = self.check_expr(val_expr, result_ty)?;
+                if let Some(prev_ty) = result_ty {
+                    if v.ty != prev_ty {
+                        self.scopes.pop();
+                        return Err(err(
+                            val_expr.span,
+                            &format!(
+                                "`match` expression arms have incompatible types: expected {}, found {}",
+                                self.mono.format_type(prev_ty),
+                                self.mono.format_type(v.ty)
+                            ),
+                        ));
+                    }
+                } else {
+                    result_ty = Some(v.ty);
+                }
+                Some(v)
+            } else {
+                if !arm_diverges {
+                    self.scopes.pop();
+                    return Err(err(
+                        arm.span,
+                        "`match` expression arm must end with a value expression or diverge with `return`, `break`, or `continue`",
+                    ));
+                }
+                None
+            };
+            self.scopes.pop();
+
+            typed_arms.push(TypedMatchExprArm {
+                pattern: typed_pat,
+                guard: typed_guard,
+                stmts: typed_stmts,
+                value: arm_val,
+            });
+        }
+
+        if !covered_all {
+            match scrutinee_ty {
+                Type::Enum(eid) => {
+                    let missing: Vec<&str> = self.mono.mono_enums[eid.0]
+                        .variants
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !covered_variants[*i])
+                        .map(|(_, v)| v.name.as_str())
+                        .collect();
+                    return Err(err(
+                        span,
+                        &format!(
+                            "non-exhaustive `match`: missing enum variant(s): {}",
+                            missing.join(", ")
+                        ),
+                    ));
+                }
+                Type::Bool => {
+                    return Err(err(
+                        span,
+                        "non-exhaustive `match` on Bool: cover both `true` and `false`, or add `case _`",
+                    ));
+                }
+                _ => {
+                    return Err(err(
+                        span,
+                        "non-exhaustive `match`: add a wildcard `case _` arm",
+                    ));
+                }
+            }
+        }
+
+        Ok(TypedExpr {
+            ty: result_ty.unwrap_or(Type::Void),
+            kind: TypedExprKind::MatchExpr {
+                expr: Box::new(typed_expr),
+                arms: typed_arms,
+            },
+        })
+    }
+
     pub(super) fn check_match(
         &mut self,
         expr: &Expr,
@@ -962,6 +1240,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         let mut covered_all = false;
 
         let mut typed_arms = Vec::with_capacity(arms.len());
+        let mut unguarded_pats: Vec<TypedPattern> = Vec::new();
         let mut all_arms_return = true;
 
         for arm in arms {
@@ -1020,8 +1299,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ..
                             },
                             Type::Enum(_),
-                        ) => {
-                            if bindings.iter().all(pattern_is_irrefutable) {
+                        )
+                            if bindings.iter().all(pattern_is_irrefutable) => {
                                 if covered_variants[*variant_idx] {
                                     return Err(err(arm.span, "duplicate match arm for enum variant"));
                                 }
@@ -1030,7 +1309,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                     covered_all = true;
                                 }
                             }
-                        }
                         _ => {}
                     }
                     Ok(())
@@ -1050,6 +1328,21 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 if let Err(e) = track_res {
                     self.scopes.pop();
                     return Err(e);
+                }
+                unguarded_pats.push(typed_pat.clone());
+                if !covered_all
+                    && let Type::Enum(eid) = scrutinee_ty
+                {
+                    for (v_idx, covered) in covered_variants.iter_mut().enumerate() {
+                        if !*covered
+                            && is_enum_variant_covered(self.mono, eid, v_idx, &unguarded_pats)
+                        {
+                            *covered = true;
+                        }
+                    }
+                    if covered_variants.iter().all(|&c| c) {
+                        covered_all = true;
+                    }
                 }
             }
 
@@ -1214,9 +1507,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             }
             PatternKind::Binding { mutable, name } => {
                 // Allow shorthand unit enum variants like `None` or `Active` when matching an enum.
-                if !*mutable {
-                    if let Type::Enum(eid) = expected {
-                        if let Some((v_idx, v)) = self.mono.mono_enums[eid.0]
+                if !*mutable
+                    && let Type::Enum(eid) = expected
+                        && let Some((v_idx, v)) = self.mono.mono_enums[eid.0]
                             .variants
                             .iter()
                             .enumerate()
@@ -1238,8 +1531,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 bindings: Vec::new(),
                             });
                         }
-                    }
-                }
                 self.insert_var(
                     name.clone(),
                     BindingInfo::Value {
@@ -1274,7 +1565,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         .mono
                         .enum_cache
                         .iter()
-                        .find_map(|((n, _), &id)| (id == eid).then(|| n.as_str()))
+                        .find_map(|((n, _), &id)| (id == eid).then_some(n.as_str()))
                         .expect("enum in cache");
                     if en != expected_raw {
                         return Err(err(
@@ -1361,5 +1652,139 @@ fn stmt_span(stmt: &Stmt) -> Span {
         | Stmt::Break { span }
         | Stmt::Continue { span }
         | Stmt::Expr { span, .. } => *span,
+    }
+}
+
+
+fn flatten_or_patterns<'p>(pat: &'p TypedPattern, out: &mut Vec<&'p TypedPattern>) {
+    match pat {
+        TypedPattern::Or(alts) => {
+            for alt in alts {
+                flatten_or_patterns(alt, out);
+            }
+        }
+        other => out.push(other),
+    }
+}
+
+fn is_matrix_exhaustive(mono: &MonoCtx<'_>, tys: &[Type], rows: &[Vec<TypedPattern>]) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    if tys.is_empty() {
+        return true;
+    }
+
+    let mut expanded: Vec<Vec<TypedPattern>> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut col0 = Vec::new();
+        flatten_or_patterns(&row[0], &mut col0);
+        for p0 in col0 {
+            let mut new_row = Vec::with_capacity(row.len());
+            new_row.push(p0.clone());
+            new_row.extend_from_slice(&row[1..]);
+            expanded.push(new_row);
+        }
+    }
+
+    let head_ty = tys[0];
+    let rest_tys = &tys[1..];
+
+    match head_ty {
+        Type::Bool => {
+            for b in [true, false] {
+                let mut sub_rows = Vec::new();
+                for row in &expanded {
+                    match &row[0] {
+                        TypedPattern::Wildcard | TypedPattern::Binding { .. } => {
+                            sub_rows.push(row[1..].to_vec());
+                        }
+                        TypedPattern::Bool(v) if *v == b => {
+                            sub_rows.push(row[1..].to_vec());
+                        }
+                        _ => {}
+                    }
+                }
+                if !is_matrix_exhaustive(mono, rest_tys, &sub_rows) {
+                    return false;
+                }
+            }
+            true
+        }
+        Type::Enum(eid) => {
+            let variants = &mono.mono_enums[eid.0].variants;
+            for (v_idx, var) in variants.iter().enumerate() {
+                let mut sub_tys = Vec::with_capacity(var.fields.len() + rest_tys.len());
+                sub_tys.extend_from_slice(&var.fields);
+                sub_tys.extend_from_slice(rest_tys);
+
+                let mut sub_rows = Vec::new();
+                for row in &expanded {
+                    match &row[0] {
+                        TypedPattern::Wildcard | TypedPattern::Binding { .. } => {
+                            let mut nr = vec![TypedPattern::Wildcard; var.fields.len()];
+                            nr.extend_from_slice(&row[1..]);
+                            sub_rows.push(nr);
+                        }
+                        TypedPattern::Variant {
+                            variant_idx,
+                            bindings,
+                            ..
+                        } if *variant_idx == v_idx => {
+                            let mut nr = Vec::with_capacity(bindings.len() + rest_tys.len());
+                            nr.extend_from_slice(bindings);
+                            nr.extend_from_slice(&row[1..]);
+                            sub_rows.push(nr);
+                        }
+                        _ => {}
+                    }
+                }
+                if !is_matrix_exhaustive(mono, &sub_tys, &sub_rows) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => {
+            let mut default_rows = Vec::new();
+            for row in &expanded {
+                if matches!(row[0], TypedPattern::Wildcard | TypedPattern::Binding { .. }) {
+                    default_rows.push(row[1..].to_vec());
+                }
+            }
+            is_matrix_exhaustive(mono, rest_tys, &default_rows)
+        }
+    }
+}
+
+fn is_enum_variant_covered(
+    mono: &MonoCtx<'_>,
+    eid: EnumId,
+    target_v_idx: usize,
+    unguarded_pats: &[TypedPattern],
+) -> bool {
+    let field_tys = &mono.mono_enums[eid.0].variants[target_v_idx].fields;
+    let mut rows: Vec<Vec<TypedPattern>> = Vec::new();
+    for pat in unguarded_pats {
+        let mut flat = Vec::new();
+        flatten_or_patterns(pat, &mut flat);
+        for p in flat {
+            match p {
+                TypedPattern::Wildcard | TypedPattern::Binding { .. } => return true,
+                TypedPattern::Variant {
+                    variant_idx,
+                    bindings,
+                    ..
+                } if *variant_idx == target_v_idx => {
+                    rows.push(bindings.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    if field_tys.is_empty() {
+        !rows.is_empty()
+    } else {
+        is_matrix_exhaustive(mono, field_tys, &rows)
     }
 }

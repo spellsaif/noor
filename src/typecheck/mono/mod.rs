@@ -16,6 +16,7 @@ pub(super) struct MonoCtx<'a> {
     pub(super) enum_defs: &'a HashMap<String, EnumDef>,
     pub(super) func_defs: &'a HashMap<String, &'a Function>,
     pub(super) extern_funcs: &'a HashMap<String, TypedExternFunc>,
+    pub(super) const_values: &'a HashMap<String, ConstValue>,
     pub(super) impl_entries: &'a HashMap<(ImplTargetKey, String), Vec<ImplEntry<'a>>>,
 
     pub(super) mono_structs: Vec<MonoStructDef>,
@@ -53,6 +54,8 @@ pub(super) struct MonoCtx<'a> {
     pub(super) receiver_cache: HashMap<Type, ReceiverId>,
     pub(super) func_cache: HashMap<(String, Vec<Type>), FuncSig>,
     pub(super) method_cache: HashMap<(TargetTypeKey, String, Vec<Type>), FuncSig>,
+    pub(super) json_encode_cache: HashMap<Type, String>,
+    pub(super) json_decode_cache: HashMap<Type, String>,
     pub(super) depth: usize,
 }
 
@@ -579,7 +582,7 @@ impl<'a> MonoCtx<'a> {
         args: &[Type],
         span: Span,
     ) -> Result<StructId, String> {
-        if args.iter().any(|&t| t == Type::Arena) {
+        if args.contains(&Type::Arena) {
             return Err(err(span, "scoped `Arena` cannot be used as a struct generic argument"));
         }
         let key = (name.to_string(), args.to_vec());

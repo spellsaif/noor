@@ -229,8 +229,8 @@ impl<'a> LowerCtx<'a> {
                 });
             }
             InitState::MaybeMoved => {
-                if let Type::Struct(sid) = ty {
-                    if self.structs[sid.0].drop_fn.is_none() {
+                if let Type::Struct(sid) = ty
+                    && self.structs[sid.0].drop_fn.is_none() {
                         for f in self.structs[sid.0].fields.iter().rev() {
                             let mut fp = path.clone();
                             fp.push(f.name.clone());
@@ -245,7 +245,6 @@ impl<'a> LowerCtx<'a> {
                         }
                         return;
                     }
-                }
                 let flag_name = self.flag_name(local, &path);
                 out.push(IrStmt::DropIfFlag {
                     flag_name,
@@ -519,6 +518,23 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         TypedExprKind::Index { base, index } => {
             typed_expr_has_try(base) || typed_expr_has_try(index)
         }
+        TypedExprKind::IfExpr {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            typed_expr_has_try(cond)
+                || typed_expr_has_try(then_expr)
+                || typed_expr_has_try(else_expr)
+        }
+        TypedExprKind::MatchExpr { expr, arms } => {
+            typed_expr_has_try(expr)
+                || arms.iter().any(|a| {
+                    a.guard.as_ref().is_some_and(typed_expr_has_try)
+                        || a.value.as_ref().is_some_and(typed_expr_has_try)
+                        || !a.stmts.is_empty()
+                })
+        }
         TypedExprKind::StringConcat { left, right }
         | TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::NullCoalesce {
@@ -545,6 +561,10 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::PtrReadInt { ptr: e }
         | TypedExprKind::PtrToString { ptr: e }
         | TypedExprKind::IntToString { expr: e }
+        | TypedExprKind::UIntToString { expr: e }
+        | TypedExprKind::FloatToString { expr: e }
+        | TypedExprKind::BoolToString { expr: e }
+        | TypedExprKind::StringFromByte { byte: e }
         | TypedExprKind::FileReadAll { file: e }
         | TypedExprKind::FileReadLine { file: e, .. }
         | TypedExprKind::FileFlush { file: e }
@@ -554,6 +574,7 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::BlockOn { future: e, .. }
         | TypedExprKind::SpawnTask { future: e, .. }
         | TypedExprKind::SleepMs { ms: e, .. }
+        | TypedExprKind::Print { arg: e }
         | TypedExprKind::Println { arg: e }
         | TypedExprKind::Assert { cond: e, .. }
         | TypedExprKind::AtomicIntNew { val: e }
@@ -572,8 +593,13 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
         | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
         | TypedExprKind::StringSlice { s: a, span: b }
+        | TypedExprKind::StringTrySlice { s: a, span: b, .. }
+        | TypedExprKind::ListTryGet { list: a, index: b, .. }
+        | TypedExprKind::MapTryGet { map: a, key: b, .. }
+        | TypedExprKind::PoolTryGet { pool: a, handle: b, .. }
         | TypedExprKind::StringContains { s: a, arg: b }
         | TypedExprKind::StringStartsWith { s: a, arg: b }
+        | TypedExprKind::StringCompare { s: a, arg: b }
         | TypedExprKind::StringEndsWith { s: a, arg: b }
         | TypedExprKind::StringSplit { s: a, arg: b, .. }
         | TypedExprKind::AtomicIntStore { atom: a, val: b }

@@ -16,19 +16,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
       - name: Run full test suite (-O0 ASan/UBSan/TSan)
         run: cargo test
       - name: Run integration sanitizer suites at -O2
         env:
           NOOR_TEST_OPT: -O2
         run: cargo test --test ownership --test containers --test concurrency --test stdlib_and_ffi --test memory_audit
+      - name: Verify formatting (noor fmt --check)
+        run: cargo run -- fmt --check std examples
       - name: Smoke-test CLI (bundled TCC dev run & clang -O3 release build)
         run: |
           cargo run -- run examples/hello.noor
           cargo run -- run examples/concurrency.noor
           cargo run -- run examples/async_net.noor
           cargo run -- build --release examples/pool_graph.noor
+      - name: Run stress-test examples under ASan/UBSan
+        run: |
+          cargo run -- test --asan examples/kvdb.noor
+          cargo run -- test --asan examples/async_load_test.noor
       - name: Dogfood task_tracker project (noor test & release build)
         run: |
           cargo build

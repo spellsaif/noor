@@ -114,26 +114,19 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
         writeln!(out, "extern void *memset(void *dst, int c, noor_usize n);").unwrap();
         writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
+        writeln!(out, "extern void *memchr(const void *s, int c, noor_usize n);").unwrap();
         if !has_file && !has_io {
-            writeln!(out, "extern int fflush(void *stream);").unwrap();
+            writeln!(out, "extern int snprintf(char *str, noor_usize size, const char *fmt, ...);").unwrap();
         }
-        writeln!(out, "extern void abort(void);").unwrap();
-        writeln!(out).unwrap();
-        emit_panic_macro_and_fn(&mut out);
-    } else if !program.decl_order.is_empty()
-        || !program.callbacks.is_empty()
-        || !program.arena_refs.is_empty()
-        || !program.externs.is_empty()
-    {
-        if !program.externs.is_empty() {
-            writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
-        }
-        writeln!(out, "#if defined(__GNUC__) || defined(__clang__)").unwrap();
-        writeln!(out, "#define NOOR_UNUSED __attribute__((unused))").unwrap();
-        writeln!(out, "#else").unwrap();
-        writeln!(out, "#define NOOR_UNUSED").unwrap();
-        writeln!(out, "#endif").unwrap();
+    } else if !program.externs.is_empty() {
+        writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
     }
+    if !has_file && !has_io {
+        writeln!(out, "extern int fflush(void *stream);").unwrap();
+    }
+    writeln!(out, "extern void abort(void);").unwrap();
+    writeln!(out).unwrap();
+    emit_panic_macro_and_fn(&mut out);
     if has_args {
         writeln!(out, "static int __noor_argc = 0;").unwrap();
         writeln!(out, "static char **__noor_argv = (char **)0;").unwrap();
@@ -162,6 +155,24 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
     if program.externs.iter().any(|e| e.name.starts_with("noor_fs_")) {
         emit_fs_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_env_")) {
+        emit_env_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_proc_")) {
+        emit_process_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_math_")) {
+        emit_math_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_rand_")) {
+        emit_rand_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_bytes_")) {
+        emit_bytes_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_crypto_")) {
+        emit_crypto_runtime(&mut out);
     }
     if has_io {
         emit_io_runtime(&mut out);
@@ -777,6 +788,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     if has_args {
         emit_args_runtime_helpers(&mut out, program);
     }
+    emit_string_try_slice_helper(&mut out, program);
 
     if !program.futures.is_empty() {
         async_emit::emit_all_async_frames_and_decls(&mut out, program);
@@ -977,7 +989,7 @@ mod tests {
         );
 
         assert!(c_code.contains("long long noor_sum(long long noor_x, long long *restrict noor_y)"));
-        assert!(c_code.contains("(*noor_y) += noor_x;"));
+        assert!(c_code.contains("*__noor_slot_0 = ((long long)((unsigned long long)(*__noor_slot_0) + (unsigned long long)(noor_x)));"));
         assert!(c_code.contains("noor_sum(5LL, &noor_total)"));
         assert!(c_code.contains("printf(\"%lld\\n\", noor_res);"));
     }

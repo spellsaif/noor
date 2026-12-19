@@ -5,6 +5,7 @@ mod concurrency;
 mod containers;
 
 impl<'a, 'b> FuncChecker<'a, 'b> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn check_method_or_assoc_call(
         &mut self,
         receiver: &Expr,
@@ -16,8 +17,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         span: Span,
     ) -> Result<TypedExpr, String> {
         // Associated function or enum variant constructor on a type name (`Struct.fn`, `Enum.Variant`, `List<T>.new`, `Span.new`, `Arena.new`).
-        if let ExprKind::Var(name) = &receiver.kind {
-            if self.lookup_binding(name).is_none() {
+        if let ExprKind::Var(name) = &receiver.kind
+            && self.lookup_binding(name).is_none() {
                 if name == "Task" {
                     if !receiver_type_args.is_empty() || !method_type_args.is_empty() {
                         return Err(err(span, "`Task` methods do not take generic type arguments"));
@@ -172,6 +173,38 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ));
                         }
                     }
+                }
+                if name == "String" {
+                    if method != "from_byte"
+                        || !receiver_type_args.is_empty()
+                        || !method_type_args.is_empty()
+                    {
+                        return Err(err(
+                            span,
+                            "`String` only supports `String.from_byte(b)` as an associated constructor",
+                        ));
+                    }
+                    let mut typed_args = self.check_call_args(
+                        "String.from_byte",
+                        &[FuncParamSig::Value {
+                            mode: ParamMode::In,
+                            name: "b".to_string(),
+                            ty: Type::Int,
+                        }],
+                        args,
+                        None,
+                        span,
+                    )?;
+                    let byte_arg = match typed_args.pop().unwrap() {
+                        TypedCallArg::Value { expr, .. } => expr,
+                        TypedCallArg::Callback { .. } => unreachable!(),
+                    };
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringFromByte {
+                            byte: Box::new(byte_arg),
+                        },
+                        ty: Type::String,
+                    });
                 }
                 if name == "Span" {
                     if method != "new" || !receiver_type_args.is_empty() || !method_type_args.is_empty() {
@@ -502,8 +535,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     };
 
                     let typed_val = self.check_expr(&args[0].expr, explicit_or_expected_ty)?;
-                    if let Some(expected_ty) = explicit_or_expected_ty {
-                        if typed_val.ty != expected_ty {
+                    if let Some(expected_ty) = explicit_or_expected_ty
+                        && typed_val.ty != expected_ty {
                             return Err(err(
                                 args[0].span,
                                 &format!(
@@ -513,7 +546,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ),
                             ));
                         }
-                    }
                     let elem_ty = typed_val.ty;
                     if elem_ty == Type::Arena {
                         return Err(err(
@@ -531,8 +563,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "parameter 'val' of 'Shared.new' is `move`; pass it as `move <place>`",
                         ));
                     }
-                    if let Some(p) = &place {
-                        if !elem_ty.is_copy() {
+                    if let Some(p) = &place
+                        && !elem_ty.is_copy() {
                             self.record_place_access(
                                 p,
                                 true,
@@ -540,7 +572,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 format_place_or_expr(&args[0].expr),
                             )?;
                         }
-                    }
                     let shared_id = self.mono.instantiate_shared(elem_ty);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::SharedNew {
@@ -593,8 +624,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         None
                     };
                     let typed_val = self.check_expr(&args[0].expr, explicit_or_expected_ty)?;
-                    if let Some(expected_ty) = explicit_or_expected_ty {
-                        if typed_val.ty != expected_ty {
+                    if let Some(expected_ty) = explicit_or_expected_ty
+                        && typed_val.ty != expected_ty {
                             return Err(err(
                                 args[0].span,
                                 &format!(
@@ -604,7 +635,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ),
                             ));
                         }
-                    }
                     let elem_ty = typed_val.ty;
                     if elem_ty == Type::Arena || elem_ty == Type::Void {
                         return Err(err(args[0].span, &format!("cannot store `{}` inside `{name}`", self.mono.format_type(elem_ty))));
@@ -616,11 +646,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             &format!("parameter 'val' of '{name}.new' is `move`; pass it as `move <place>`"),
                         ));
                     }
-                    if let Some(p) = &place {
-                        if !elem_ty.is_copy() {
+                    if let Some(p) = &place
+                        && !elem_ty.is_copy() {
                             self.record_place_access(p, true, args[0].span, format_place_or_expr(&args[0].expr))?;
                         }
-                    }
                     if !is_rw {
                         let mutex_id = self.mono.instantiate_mutex(elem_ty);
                         return Ok(TypedExpr {
@@ -762,8 +791,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     if receiver_type_args.is_empty()
                         && !self.mono.struct_defs[name].generic_params.is_empty()
                         && expected.is_none()
-                    {
-                        if let Some(inferred_sid) =
+                        && let Some(inferred_sid) =
                             self.infer_assoc_struct_from_call(name, method, args, span)?
                         {
                             return self.check_assoc_impl_call(
@@ -776,7 +804,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 span,
                             );
                         }
-                    }
                     let sid =
                         self.instantiate_named_struct(name, receiver_type_args, expected, span)?;
                     let target_ty = Type::Struct(sid);
@@ -791,7 +818,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     );
                 }
             }
-        }
 
         // Instance method call: `expr.method(...)`.
         let typed_receiver = self.check_expr(receiver, None)?;
@@ -801,7 +827,23 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
         if (matches!(
             target_ty,
-            Type::Int | Type::String | Type::Ptr | Type::File | Type::AtomicInt | Type::AtomicBool | Type::Span
+            Type::Int
+                | Type::Int8
+                | Type::Int16
+                | Type::Int32
+                | Type::UInt8
+                | Type::UInt16
+                | Type::UInt32
+                | Type::UInt64
+                | Type::Float
+                | Type::Float32
+                | Type::Bool
+                | Type::String
+                | Type::Ptr
+                | Type::File
+                | Type::AtomicInt
+                | Type::AtomicBool
+                | Type::Span
         ) && method_type_args.is_empty())
             || target_ty == Type::Arena
         {

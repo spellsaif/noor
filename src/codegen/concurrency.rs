@@ -890,6 +890,42 @@ pub(super) fn emit_channel_runtime_helpers(out: &mut String, c: &MonoChannelDef,
         writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
         writeln!(out, "    return {some_c};").unwrap();
         writeln!(out, "}}").unwrap();
+
+        writeln!(out, "NOOR_UNUSED static inline noor_{opt_c} noor_chan_try_recv_{cc}(noor_{cc}_State *st) {{").unwrap();
+        writeln!(out, "    if (st->cap_limit > 0LL) {{").unwrap();
+        writeln!(out, "        for (;;) {{").unwrap();
+        writeln!(out, "            long long pos = __atomic_load_n(&st->deq_pos, __ATOMIC_RELAXED);").unwrap();
+        writeln!(out, "            long long slot = st->is_pow2 ? (pos & (long long)st->mask) : (pos % st->cap);").unwrap();
+        writeln!(out, "            long long seq = __atomic_load_n(&st->cells[slot].seq, __ATOMIC_ACQUIRE);").unwrap();
+        writeln!(out, "            long long diff = seq - (pos + 1LL);").unwrap();
+        writeln!(out, "            if (diff == 0LL) {{").unwrap();
+        writeln!(out, "                if (__atomic_compare_exchange_n(&st->deq_pos, &pos, pos + 1LL, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {{").unwrap();
+        writeln!(out, "                    {elem_c} out = st->cells[slot].val;").unwrap();
+        writeln!(out, "                    __atomic_store_n(&st->cells[slot].seq, pos + st->cap, __ATOMIC_RELEASE);").unwrap();
+        writeln!(out, "                    __atomic_thread_fence(__ATOMIC_SEQ_CST);").unwrap();
+        writeln!(out, "                    if (NOOR_UNLIKELY(__atomic_load_n(&st->wait_send, __ATOMIC_RELAXED) > 0LL)) {{").unwrap();
+        writeln!(out, "                        pthread_mutex_lock(&st->mtx);").unwrap();
+        writeln!(out, "                        pthread_cond_signal(&st->not_full);").unwrap();
+        writeln!(out, "                        pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "                    }}").unwrap();
+        writeln!(out, "                    return {some_c};").unwrap();
+        writeln!(out, "                }}").unwrap();
+        writeln!(out, "            }} else if (diff < 0LL) {{").unwrap();
+        writeln!(out, "                return {none_c};").unwrap();
+        writeln!(out, "            }}").unwrap();
+        writeln!(out, "        }}").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    pthread_mutex_lock(&st->mtx);").unwrap();
+        writeln!(out, "    if (st->len == 0LL) {{").unwrap();
+        writeln!(out, "        pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "        return {none_c};").unwrap();
+        writeln!(out, "    }}").unwrap();
+        writeln!(out, "    {elem_c} out = st->buf[st->head];").unwrap();
+        writeln!(out, "    st->head = (st->head + 1LL) % st->cap;").unwrap();
+        writeln!(out, "    st->len -= 1LL;").unwrap();
+        writeln!(out, "    pthread_mutex_unlock(&st->mtx);").unwrap();
+        writeln!(out, "    return {some_c};").unwrap();
+        writeln!(out, "}}").unwrap();
     }
     writeln!(out).unwrap();
 }
@@ -902,16 +938,17 @@ pub(super) fn find_channel_recv_enum(chan_id: ChannelId, program: &IrProgram) ->
             IrExprKind::ChannelRecv {
                 channel,
                 option_enum,
+                ..
             } if channel.ty == Type::Channel(chan_id) => Some(*option_enum),
             IrExprKind::ReceiverRecv {
                 receiver,
                 option_enum,
+                ..
             } => {
-                if let Type::Receiver(rid) = receiver.ty {
-                    if program.receivers[rid.0].channel_id == chan_id {
+                if let Type::Receiver(rid) = receiver.ty
+                    && program.receivers[rid.0].channel_id == chan_id {
                         return Some(*option_enum);
                     }
-                }
                 None
             }
             _ => None,

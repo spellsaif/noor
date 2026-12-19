@@ -701,7 +701,7 @@ fn asan_std_json_parse_and_stringify() {
             import "std/json" { JsonValue };
 
             fun main() {
-                let raw = "  { \"lang\": \"noor\\n\", \"ver\": 1, \"ok\": true, \"items\": [10, -2, null] } ";
+                let raw = "  {{ \"lang\": \"noor\\n\", \"ver\": 1, \"ok\": true, \"items\": [10, -2, null] }} ";
                 match json.parse(raw) {
                     case Ok(doc) {
                         doc.with_field("lang", fun(v) {
@@ -728,7 +728,7 @@ fn asan_std_json_parse_and_stringify() {
                         println("ERR:" + e);
                     }
                 }
-                match json.parse("{bad") {
+                match json.parse("{{bad") {
                     case Ok(_) { println("unexpected"); }
                     case Err(_) { println("bad-err"); }
                 }
@@ -1192,7 +1192,7 @@ fn asan_string_helpers_and_stdlib_audit_fixes() {
                 }
 
                 // 3. std/json has_field, with_array, and Int64 overflow guard
-                if let Ok(v) = json.parse("{\"ok\":true,\"arr\":[10,20,30]}") {
+                if let Ok(v) = json.parse("{{\"ok\":true,\"arr\":[10,20,30]}}") {
                     println(v.has_field("ok"));
                     println(v.has_field("nope"));
                     v.with_field("arr", fun(a) {
@@ -1234,3 +1234,1542 @@ fn asan_string_helpers_and_stdlib_audit_fixes() {
 }
 
 
+
+
+#[test]
+fn asan_std_json_edge_cases_and_rfc8259() {
+    let dir = std::env::temp_dir().join(format!("noor_std_json_rfc8259_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/json";
+
+            fun main() {
+                // 1. INT64_MIN and INT64_MAX
+                let min_i = -9223372036854775807 - 1;
+                if let Ok(v) = json.parse("-9223372036854775808") {
+                    if let Some(n) = v.as_int() {
+                        println(n == min_i);
+                    }
+                }
+                if let Err(_) = json.parse("-9223372036854775809") {
+                    println("underflow-rejected");
+                }
+
+                // 2. Float parsing & stringify round-trip
+                if let Ok(fv) = json.parse("3.25") {
+                    if let Some(f) = fv.as_float() {
+                        println(f == 3.25);
+                        println(json.stringify(fv));
+                    }
+                }
+                if let Ok(ev) = json.parse("1.5e-2") {
+                    if let Some(f) = ev.as_float() {
+                        println(f > 0.014 && f < 0.016);
+                    }
+                }
+
+                // 3. \b, \f, \uXXXX ASCII, BMP UTF-8, and UTF-16 surrogate pair
+                if let Ok(sv) = json.parse("\"A\\b\\f\\u0042\\u00e9\\uD83D\\uDE00\"") {
+                    if let Some(s) = sv.as_str() {
+                        println(s.byte_at(0) == 65);
+                        println(s.byte_at(1) == 8);
+                        println(s.byte_at(2) == 12);
+                        println(s.byte_at(3) == 66);
+                        // U+00E9 -> 0xC3 0xA9 (195, 169)
+                        println(s.byte_at(4) == 195 && s.byte_at(5) == 169);
+                        // U+1F600 -> 0xF0 0x9F 0x98 0x80 (240, 159, 152, 128)
+                        println(s.byte_at(6) == 240 && s.byte_at(7) == 159 && s.byte_at(8) == 152 && s.byte_at(9) == 128);
+                    }
+                }
+
+                // 4. Control character escaping (< 0x20) in stringify
+                let ctrl = String.from_byte(1) + String.from_byte(8) + String.from_byte(12);
+                println(json.stringify(json.JsonValue.Str(ctrl)));
+
+                // 5. Reject leading zeros
+                if let Err(_) = json.parse("01") {
+                    println("leading-zero-rejected");
+                }
+                if let Err(_) = json.parse("-01") {
+                    println("neg-leading-zero-rejected");
+                }
+
+                // 6. Reject excessive nesting depth (> 128)
+                mut deep = "";
+                mut i = 0;
+                while i < 135 {
+                    deep = deep + "[";
+                    i += 1;
+                }
+                i = 0;
+                while i < 135 {
+                    deep = deep + "]";
+                    i += 1;
+                }
+                if let Err(_) = json.parse(deep) {
+                    println("deep-nesting-rejected");
+                }
+            }
+        "#,
+    )
+    .expect("write json edge test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std_json_rfc8259");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std_json_rfc8259");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std_json_rfc8259 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        "true\nunderflow-rejected\ntrue\n3.25\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n\"\\u0001\\b\\f\"\nleading-zero-rejected\nneg-leading-zero-rejected\ndeep-nesting-rejected\n"
+    );
+}
+
+#[test]
+fn asan_std_http_header_dedup_crlf_and_body_cap() {
+    let dir = std::env::temp_dir().join(format!("noor_std_http_hardening_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(
+        &entry_path,
+        r#"
+            import "std/http";
+            import "std/net";
+
+            fun count_substr(in hay: String, in needle: String) Int {
+                mut c = 0;
+                mut i = 0;
+                let n = hay.len();
+                let m = needle.len();
+                while i + m <= n {
+                    if hay.slice(Span.new(i, m)) == needle {
+                        c += 1;
+                    }
+                    i += 1;
+                }
+                return c;
+            }
+
+            fun main() {
+                // 1. Header deduplication + CRLF injection sanitization
+                let resp = http.Response.text(200, "ok")
+                    .with_header("content-type", "application/custom\r\nX-Injected: evil")
+                    .with_header("Connection", "keep-alive");
+                let wire = http.format_http_response(resp);
+                println(count_substr(wire, "Content-Type:") == 0);
+                println(count_substr(wire, "content-type:") == 1);
+                println(count_substr(wire, "Connection:") == 1);
+                println(!wire.contains("\r\nX-Injected:"));
+
+                // 2. Oversized Content-Length (> 16 MiB) rejected cleanly over loopback
+                if let Ok(srv) = http.Server.bind("127.0.0.1", 0) {
+                    if let Ok(port) = srv.local_port() {
+                        if let Ok(mut client) = net.TcpStream.connect("127.0.0.1", port) {
+                            let _ = client.write_all("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 20000000\r\n\r\n");
+                            match srv.accept_once(fun(in req) {
+                                return http.Response.text(200, req.path);
+                            }) {
+                                case Err(msg) {
+                                    println(msg.contains("16 MiB"));
+                                }
+                                case Ok(_) {
+                                    println("should-have-failed");
+                                }
+                            }
+                            client.close();
+                        }
+                    }
+                }
+            }
+        "#,
+    )
+    .expect("write http hardening test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std_http_hardening");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std_http_hardening");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std_http_hardening failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(stdout, "true\ntrue\ntrue\ntrue\ntrue\n");
+}
+
+#[test]
+fn asan_std_env_vars_cwd_and_metadata() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_env_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let sub_dir = dir.join("nested_cwd");
+    fs::create_dir_all(&sub_dir).expect("create nested dir");
+    let sub_lit = sub_dir.to_string_lossy().replace('\\', "/");
+
+    let entry_path = dir.join("main.noor");
+    fs::write(
+        &entry_path,
+        format!(
+            r#"
+            import "std/env";
+
+            fun main() {{
+                // 1. Missing env var & fallback
+                match env.get("NOOR_TEST_UNSET_XYZ_999") {{
+                    case None {{ println("missing-ok"); }}
+                    case Some(_) {{ println("unexpected-some"); }}
+                }}
+                println(env.get_or("NOOR_TEST_UNSET_XYZ_999", "fallback-val"));
+
+                // 2. Set, read, overwrite, remove (including >23 byte heap strings)
+                match env.set("NOOR_TEST_KEY", "hello-from-noor-env-module-heap-str") {{
+                    case Ok(ok) {{ println(ok); }}
+                    case Err(e) {{ println("set-err:" + e); }}
+                }}
+                match env.get("NOOR_TEST_KEY") {{
+                    case Some(v) {{ println(v); }}
+                    case None {{ println("missing-after-set"); }}
+                }}
+                println(env.get_or("NOOR_TEST_KEY", "unused"));
+                match env.remove("NOOR_TEST_KEY") {{
+                    case Ok(ok) {{ println(ok); }}
+                    case Err(e) {{ println("rm-err:" + e); }}
+                }}
+                match env.get("NOOR_TEST_KEY") {{
+                    case None {{ println("removed-ok"); }}
+                    case Some(_) {{ println("still-present"); }}
+                }}
+
+                // 3. Invalid key rejection
+                match env.set("", "val") {{
+                    case Err(_) {{ println("empty-key-err"); }}
+                    case Ok(_) {{ println("empty-key-ok"); }}
+                }}
+                match env.set("BAD=KEY", "val") {{
+                    case Err(_) {{ println("eq-key-err"); }}
+                    case Ok(_) {{ println("eq-key-ok"); }}
+                }}
+
+                // 4. Current working directory & chdir
+                match env.current_dir() {{
+                    case Ok(orig) {{
+                        println(orig.len() > 0);
+                        match env.set_current_dir("{sub_lit}") {{
+                            case Ok(ok) {{ println(ok); }}
+                            case Err(e) {{ println("chdir-err:" + e); }}
+                        }}
+                        match env.current_dir() {{
+                            case Ok(now) {{ println(now.contains("nested_cwd")); }}
+                            case Err(e) {{ println("cwd2-err:" + e); }}
+                        }}
+                        let _ = env.set_current_dir(orig);
+                    }}
+                    case Err(e) {{ println("cwd-err:" + e); }}
+                }}
+
+                // 5. Platform metadata, temp_dir, and CLI args
+                println(env.os().len() > 0);
+                println(env.arch().len() > 0);
+                println(env.temp_dir().len() > 0);
+                let argv = env.cli_args();
+                println(argv.len());
+                if argv.len() >= 3 {{
+                    println(argv[1]);
+                    println(argv[2]);
+                }}
+            }}
+            "#
+        ),
+    )
+    .expect("write env test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/env test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path)
+        .args(["--mode", "fast"])
+        .output()
+        .expect("run std/env binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/env test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        concat!(
+            "missing-ok\n",
+            "fallback-val\n",
+            "true\n",
+            "hello-from-noor-env-module-heap-str\n",
+            "hello-from-noor-env-module-heap-str\n",
+            "true\n",
+            "removed-ok\n",
+            "empty-key-err\n",
+            "eq-key-err\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "3\n",
+            "--mode\n",
+            "fast\n",
+        )
+    );
+}
+
+#[test]
+fn asan_std_process_command_capture_env_cwd_and_errors() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_proc_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let work_dir = dir.join("child_workdir");
+    fs::create_dir_all(&work_dir).expect("create child workdir");
+    let work_lit = work_dir.to_string_lossy().replace('\\', "/");
+
+    let entry_path = dir.join("main.noor");
+    fs::write(
+        &entry_path,
+        format!(
+            r#"
+            import "std/process";
+            import "std/process" {{ Command }};
+
+            fun main() {{
+                // 1. Current PID
+                println(process.pid() > 0);
+
+                // 2. Capture both stdout and stderr concurrently
+                let cmd1 = Command.new("sh")
+                    .arg("-c")
+                    .arg("printf 'hello-out'; printf 'hello-err' >&2");
+                match cmd1.output() {{
+                    case Ok(out) {{
+                        println(out.success());
+                        println(out.status);
+                        println(out.stdout);
+                        println(out.stderr);
+                    }}
+                    case Err(e) {{ println("cmd1-err:" + e); }}
+                }}
+
+                // 3. Non-zero exit code
+                let cmd2 = Command.new("sh").arg("-c").arg("exit 42");
+                match cmd2.output() {{
+                    case Ok(out) {{
+                        println(out.success());
+                        println(out.status);
+                    }}
+                    case Err(e) {{ println("cmd2-err:" + e); }}
+                }}
+
+                // 4. Child env var + current_dir + .args() list builder
+                mut extra = List<String>.new();
+                extra.push("-c");
+                extra.push("printf '%s|' \"$NOOR_CHILD_VAR\"; pwd");
+                let cmd3 = Command.new("sh")
+                    .args(extra)
+                    .env("NOOR_CHILD_VAR", "passed-to-child-over-23-bytes!")
+                    .current_dir("{work_lit}");
+                match cmd3.output() {{
+                    case Ok(out) {{
+                        println(out.success());
+                        println(out.stdout.contains("passed-to-child-over-23-bytes!|"));
+                        println(out.stdout.contains("child_workdir"));
+                    }}
+                    case Err(e) {{ println("cmd3-err:" + e); }}
+                }}
+
+                // 5. status() without capturing
+                let cmd4 = Command.new("sh").arg("-c").arg("exit 7");
+                match cmd4.status() {{
+                    case Ok(code) {{ println(code); }}
+                    case Err(e) {{ println("cmd4-err:" + e); }}
+                }}
+
+                // 6. Nonexistent executable returns Err cleanly
+                let cmd5 = Command.new("definitely_nonexistent_noor_binary_xyz_999");
+                match cmd5.output() {{
+                    case Ok(_) {{ println("unexpected-ok"); }}
+                    case Err(e) {{ println(e.len() > 0); }}
+                }}
+            }}
+            "#
+        ),
+    )
+    .expect("write process test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/process test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std/process binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/process test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        concat!(
+            "true\n",
+            "true\n",
+            "0\n",
+            "hello-out\n",
+            "hello-err\n",
+            "false\n",
+            "42\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "7\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn asan_std_process_exit_and_large_pipes() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_proc_pipe_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    // 1. Verify large simultaneous stdout + stderr (> 64 KiB pipe buffer) never deadlocks.
+    let pipe_path = dir.join("pipe.noor");
+    fs::write(
+        &pipe_path,
+        r#"
+        import "std/process" { Command };
+
+        fun main() {
+            let cmd = Command.new("sh")
+                .arg("-c")
+                .arg("python3 -c 'import sys; sys.stdout.write(\"A\" * 100000); sys.stdout.flush(); sys.stderr.write(\"B\" * 100000); sys.stderr.flush()'");
+            match cmd.output() {
+                case Ok(out) {
+                    println(out.success());
+                    println(out.stdout.len());
+                    println(out.stderr.len());
+                }
+                case Err(e) {
+                    println("err:" + e);
+                }
+            }
+        }
+        "#,
+    )
+    .expect("write pipe.noor");
+
+    let c_code = noor::compile_file_to_c(&pipe_path).expect("compile pipe.noor");
+    let c_path = dir.join("pipe.c");
+    let bin_path = dir.join(format!("pipe.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write pipe.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run pipe binary");
+    assert!(
+        out.status.success(),
+        "large pipe test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "true\n100000\n100000\n"
+    );
+
+    // 2. Verify process.exit(5) terminates immediately with status 5.
+    let exit_path = dir.join("exit.noor");
+    fs::write(
+        &exit_path,
+        r#"
+        import "std/process";
+
+        fun main() {
+            println("before-exit");
+            process.exit(5);
+            println("after-exit");
+        }
+        "#,
+    )
+    .expect("write exit.noor");
+
+    let c_code2 = noor::compile_file_to_c(&exit_path).expect("compile exit.noor");
+    let c_path2 = dir.join("exit.c");
+    let bin_path2 = dir.join(format!("exit.{}", exe_ext()));
+    fs::write(&c_path2, &c_code2).expect("write exit.c");
+    compile_c_file(&c_path2, &bin_path2, &c_code2, Some("-fsanitize=address,undefined"), None);
+
+    let out2 = Command::new(&bin_path2).output().expect("run exit binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(out2.status.code(), Some(5));
+    assert_eq!(
+        String::from_utf8_lossy(&out2.stdout).replace("\r\n", "\n"),
+        "before-exit\n"
+    );
+}
+
+#[test]
+fn asan_std_math_constants_trig_logs_and_ints() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_math_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/math";
+        import "std/math" { E };
+
+        fun main() {
+            let eps = 1e-9;
+            // Constants & classification (both const and fn forms)
+            println(math.approx_eq(math.tau(), math.pi() * 2.0, eps) && math.approx_eq(math.TAU, math.PI * 2.0, eps) && math.approx_eq(E, math.e(), eps));
+            println(math.approx_eq(math.exp(1.0), math.e(), eps));
+            println(math.approx_eq(math.sqrt(2.0), math.sqrt2(), eps));
+            println(math.approx_eq(math.ln(2.0), math.ln2(), eps));
+            println(math.approx_eq(math.ln(10.0), math.ln10(), eps));
+            println(math.is_nan(math.nan()));
+            println(math.is_inf(math.inf()));
+            println(math.is_finite(42.5));
+            println(!math.is_finite(math.inf()));
+            println(!math.is_finite(math.nan()));
+
+            // Basic float ops
+            println(math.approx_eq(math.abs(-3.5), 3.5, eps));
+            println(math.approx_eq(math.min(2.0, 5.0), 2.0, eps));
+            println(math.approx_eq(math.max(2.0, 5.0), 5.0, eps));
+            println(math.approx_eq(math.clamp(12.0, 0.0, 10.0), 10.0, eps));
+            println(math.approx_eq(math.clamp(-3.0, 0.0, 10.0), 0.0, eps));
+            println(math.approx_eq(math.sign(-9.0), -1.0, eps));
+            println(math.approx_eq(math.sign(0.0), 0.0, eps));
+            println(math.approx_eq(math.sign(9.0), 1.0, eps));
+            println(math.approx_eq(math.lerp(10.0, 20.0, 0.25), 12.5, eps));
+            println(math.approx_eq(math.floor(2.9), 2.0, eps));
+            println(math.approx_eq(math.ceil(2.1), 3.0, eps));
+            println(math.approx_eq(math.round(2.6), 3.0, eps));
+            println(math.approx_eq(math.trunc(-2.9), -2.0, eps));
+            println(math.approx_eq(math.fract(3.25), 0.25, eps));
+            println(math.approx_eq(math.fmod(7.5, 2.0), 1.5, eps));
+
+            // Powers, roots, logs
+            println(math.approx_eq(math.sqrt(81.0), 9.0, eps));
+            println(math.approx_eq(math.cbrt(27.0), 3.0, eps));
+            println(math.approx_eq(math.pow(2.0, 10.0), 1024.0, eps));
+            println(math.approx_eq(math.hypot(3.0, 4.0), 5.0, eps));
+            println(math.approx_eq(math.exp2(8.0), 256.0, eps));
+            println(math.approx_eq(math.log2(1024.0), 10.0, eps));
+            println(math.approx_eq(math.log10(1000.0), 3.0, eps));
+            println(math.approx_eq(math.log_base(81.0, 3.0), 4.0, eps));
+
+            // Trig & hyperbolic
+            println(math.approx_eq(math.sin(math.pi() / 2.0), 1.0, eps));
+            println(math.approx_eq(math.cos(0.0), 1.0, eps));
+            println(math.approx_eq(math.tan(math.pi() / 4.0), 1.0, eps));
+            println(math.approx_eq(math.asin(1.0), math.pi() / 2.0, eps));
+            println(math.approx_eq(math.acos(1.0), 0.0, eps));
+            println(math.approx_eq(math.atan(1.0), math.pi() / 4.0, eps));
+            println(math.approx_eq(math.atan2(1.0, 1.0), math.pi() / 4.0, eps));
+            println(math.approx_eq(math.sinh(0.0), 0.0, eps));
+            println(math.approx_eq(math.cosh(0.0), 1.0, eps));
+            println(math.approx_eq(math.tanh(0.0), 0.0, eps));
+            println(math.approx_eq(math.to_degrees(math.pi()), 180.0, eps));
+            println(math.approx_eq(math.to_radians(180.0), math.pi(), eps));
+
+            // Integer helpers
+            println(math.abs_int(-42) == 42);
+            println(math.min_int(-5, 3) == -5);
+            println(math.max_int(-5, 3) == 3);
+            println(math.clamp_int(99, 0, 10) == 10);
+            println(math.gcd(48, 18) == 6);
+            println(math.gcd(-48, 18) == 6);
+            println(math.lcm(12, 18) == 36);
+            println(math.pow_int(3, 5) == 243);
+            println(math.pow_int(2, 0) == 1);
+        }
+        "#,
+    )
+    .expect("write math test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/math test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std/math binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/math test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 54, "stdout:\n{stdout}");
+    assert!(
+        lines.iter().all(|l| *l == "true"),
+        "some std/math checks failed:\n{stdout}"
+    );
+}
+
+#[test]
+fn asan_std_rand_seeded_ranges_shuffle_and_entropy() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_rand_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/rand";
+        import "std/rand" { Rng };
+
+        fun main() {
+            // 1. Determinism for identical seeds
+            mut a = Rng.seed(123456789);
+            mut b = Rng.seed(123456789);
+            mut same = true;
+            mut i = 0;
+            while i < 20 {
+                if a.next_int() != b.next_int() {
+                    same = false;
+                }
+                i += 1;
+            }
+            println(same);
+
+            // 2. Float ranges and probability helpers
+            mut rng = Rng.seed(42);
+            mut floats_ok = true;
+            mut saw_true = false;
+            mut saw_false = false;
+            mut k = 0;
+            while k < 200 {
+                let f = rng.next_float();
+                if f < 0.0 || f >= 1.0 {
+                    floats_ok = false;
+                }
+                let fr = rng.float_range(-5.0, 5.0);
+                if fr < -5.0 || fr >= 5.0 {
+                    floats_ok = false;
+                }
+                if rng.next_bool() {
+                    saw_true = true;
+                } else {
+                    saw_false = true;
+                }
+                if rng.chance(0.0) {
+                    floats_ok = false;
+                }
+                if !rng.chance(1.0) {
+                    floats_ok = false;
+                }
+                k += 1;
+            }
+            println(floats_ok);
+            println(saw_true && saw_false);
+
+            // 3. Unbiased integer ranges [10, 20) and inclusive [1, 6]
+            mut range_ok = true;
+            mut saw_one = false;
+            mut saw_six = false;
+            mut m = 0;
+            while m < 200 {
+                let r = rng.int_range(10, 20);
+                if r < 10 || r >= 20 {
+                    range_ok = false;
+                }
+                let die = rng.int_inclusive(1, 6);
+                if die < 1 || die > 6 {
+                    range_ok = false;
+                }
+                if die == 1 { saw_one = true; }
+                if die == 6 { saw_six = true; }
+                m += 1;
+            }
+            println(range_ok);
+            println(saw_one && saw_six);
+
+            // 4. choose_index
+            match rng.choose_index(0) {
+                case None { println("empty-none"); }
+                case Some(_) { println("empty-some"); }
+            }
+            match rng.choose_index(5) {
+                case Some(idx) { println(idx >= 0 && idx < 5); }
+                case None { println(false); }
+            }
+
+            // 5. Generic Fisher-Yates shuffle on List<Int> and List<String>
+            mut nums = List<Int>.new();
+            mut x = 0;
+            while x < 10 {
+                nums.push(x);
+                x += 1;
+            }
+            rand.shuffle(mut rng, mut nums);
+            mut sum = 0;
+            mut moved = false;
+            mut idx = 0;
+            while idx < nums.len() {
+                sum += nums[idx];
+                if nums[idx] != idx {
+                    moved = true;
+                }
+                idx += 1;
+            }
+            println(sum == 45);
+            println(moved);
+
+            mut words = List<String>.new();
+            words.push("alpha-heap-string-over-23-bytes!");
+            words.push("beta-heap-string-over-23-bytes!!");
+            words.push("gamma-heap-string-over-23-bytes!");
+            words.push("delta-heap-string-over-23-bytes!");
+            rand.shuffle(mut rng, mut words);
+            println(words.len() == 4);
+
+            // 6. OS entropy seeding produces non-identical streams
+            mut e1 = Rng.from_entropy();
+            mut e2 = Rng.from_entropy();
+            let v1 = e1.next_int();
+            let v2 = e2.next_int();
+            println(v1 != v2);
+        }
+        "#,
+    )
+    .expect("write rand test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/rand test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std/rand binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/rand test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        concat!(
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "empty-none\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn asan_std_bytes_buf_reader_codecs_and_crc32() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_bytes_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/bytes";
+        import "std/bytes" { ByteBuf, ByteReader };
+
+        fun main() {
+            // 1. Hex encode/decode + error handling
+            println(bytes.hex_encode("Noor!"));
+            match bytes.hex_decode("4e6f6f7221") {
+                case Ok(b) { println(b.to_string()); }
+                case Err(e) { println("hex-err:" + e); }
+            }
+            match bytes.hex_decode("abc") {
+                case Err(_) { println("odd-hex-err"); }
+                case Ok(_) { println("unexpected"); }
+            }
+            match bytes.hex_decode("zzzz") {
+                case Err(_) { println("bad-hex-err"); }
+                case Ok(_) { println("unexpected"); }
+            }
+
+            // 2. Base64 RFC 4648 test vectors (0, 1, 2 padding bytes + whitespace)
+            println(bytes.base64_encode(""));
+            println(bytes.base64_encode("f"));
+            println(bytes.base64_encode("fo"));
+            println(bytes.base64_encode("foo"));
+            println(bytes.base64_encode("foobar"));
+            match bytes.base64_decode("Zm9v\n YmFy") {
+                case Ok(b) { println(b.to_string()); }
+                case Err(e) { println("b64-err:" + e); }
+            }
+            match bytes.base64_decode("Zm9v=") {
+                case Err(_) { println("bad-b64-err"); }
+                case Ok(_) { println("unexpected"); }
+            }
+
+            // 3. Endian packing & ByteReader round-trip (including negative i64)
+            mut pkt = ByteBuf.new();
+            pkt.push(127);
+            pkt.push_u16_be(4660);
+            pkt.push_u16_le(22136);
+            pkt.push_u32_be(3735928559);
+            pkt.push_u32_le(287454020);
+            pkt.push_i64_be(-987654321012345);
+            pkt.push_i64_le(-1);
+            pkt.push_str("payload");
+            println(pkt.len());
+
+            mut r = ByteReader.from_buf(move pkt);
+            match r.read_u8() {
+                case Some(v) { println(v == 127); }
+                case None { println(false); }
+            }
+            match r.read_u16_be() {
+                case Some(v) { println(v == 4660); }
+                case None { println(false); }
+            }
+            match r.read_u16_le() {
+                case Some(v) { println(v == 22136); }
+                case None { println(false); }
+            }
+            match r.read_u32_be() {
+                case Some(v) { println(v == 3735928559); }
+                case None { println(false); }
+            }
+            match r.read_u32_le() {
+                case Some(v) { println(v == 287454020); }
+                case None { println(false); }
+            }
+            match r.read_i64_be() {
+                case Some(v) { println(v == -987654321012345); }
+                case None { println(false); }
+            }
+            match r.read_i64_le() {
+                case Some(v) { println(v == -1); }
+                case None { println(false); }
+            }
+            match r.read_bytes(7) {
+                case Some(tail) { println(tail.to_string()); }
+                case None { println("missing-tail"); }
+            }
+            println(r.is_eof());
+            match r.read_u8() {
+                case None { println("eof-none"); }
+                case Some(_) { println("unexpected"); }
+            }
+
+            // 4. Search, slice, starts_with, ends_with, repeat, equals
+            let hay = ByteBuf.from_string("hello-binary-world");
+            let pre = ByteBuf.from_string("hello");
+            let suf = ByteBuf.from_string("world");
+            let mid = ByteBuf.from_string("binary");
+            println(hay.starts_with(pre));
+            println(hay.ends_with(suf));
+            match hay.find(mid) {
+                case Some(pos) { println(pos == 6); }
+                case None { println(false); }
+            }
+            let sl = hay.slice(6, 6);
+            println(sl.equals(mid));
+            let rep = ByteBuf.repeat(65, 4);
+            println(rep.to_string());
+
+            // 5. IEEE 802.3 CRC-32 standard check value ("123456789" -> 0xCBF43926 = 3421780262)
+            let check = ByteBuf.from_string("123456789");
+            println(check.crc32() == 3421780262);
+        }
+        "#,
+    )
+    .expect("write bytes test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/bytes test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std/bytes binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/bytes test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        concat!(
+            "4e6f6f7221\n",
+            "Noor!\n",
+            "odd-hex-err\n",
+            "bad-hex-err\n",
+            "\n",
+            "Zg==\n",
+            "Zm8=\n",
+            "Zm9v\n",
+            "Zm9vYmFy\n",
+            "foobar\n",
+            "bad-b64-err\n",
+            "36\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "payload\n",
+            "true\n",
+            "eof-none\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "AAAA\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn asan_std_cli_flags_options_positionals_and_errors() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_cli_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/cli" { Parser };
+
+        fun build_parser() Parser {
+            return Parser.new("mytool", "Fast Noor CLI demo")
+                .flag("verbose", "v", "Enable verbose logging")
+                .flag("force", "f", "Overwrite existing files")
+                .option("port", "p", "8080", "Port to listen on")
+                .optional("include", "I", "Include directory (repeatable)")
+                .required_option("config", "c", "Path to config file");
+        }
+
+        fun main() {
+            let p = build_parser();
+
+            // 1. Auto-generated help text
+            let help = p.help_text();
+            println(help.contains("mytool - Fast Noor CLI demo"));
+            println(help.contains("--port <VALUE>"));
+            println(help.contains("[default: 8080]"));
+            println(help.contains("(required)"));
+
+            // 2. Parse actual process CLI args passed by test harness
+            match p.parse() {
+                case Ok(m) {
+                    println(m.has_flag("verbose"));
+                    println(m.has_flag("force"));
+                    println(m.get_or("config", ""));
+                    match m.get_int("port") {
+                        case Ok(opt) {
+                            match opt {
+                                case Some(port) { println(port); }
+                                case None { println(-1); }
+                            }
+                        }
+                        case Err(e) { println("port-err:" + e); }
+                    }
+                    let incs = m.get_all("include");
+                    println(incs.len());
+                    if incs.len() == 2 {
+                        println(incs[0] + "|" + incs[1]);
+                    }
+                    println(m.positional_len());
+                    match m.positional_at(0) {
+                        case Some(v) { println(v); }
+                        case None { println("no-pos0"); }
+                    }
+                    match m.positional_at(1) {
+                        case Some(v) { println(v); }
+                        case None { println("no-pos1"); }
+                    }
+                }
+                case Err(e) {
+                    println("parse-err:" + e);
+                }
+            }
+
+            // 3. Default port when omitted + --help bypasses required option
+            mut help_argv = List<String>.new();
+            help_argv.push("mytool");
+            help_argv.push("--help");
+            match p.parse_argv(help_argv) {
+                case Ok(m) { println(m.help_requested); }
+                case Err(e) { println("help-err:" + e); }
+            }
+
+            mut def_argv = List<String>.new();
+            def_argv.push("mytool");
+            def_argv.push("-c=app.toml");
+            match p.parse_argv(def_argv) {
+                case Ok(m) { println(m.get_or("port", "bad")); }
+                case Err(e) { println("def-err:" + e); }
+            }
+
+            // 4. Error cases: missing required, unknown option, missing value, bad int
+            mut missing_req = List<String>.new();
+            missing_req.push("mytool");
+            match p.parse_argv(missing_req) {
+                case Err(e) { println(e.contains("missing required option '--config'")); }
+                case Ok(_) { println(false); }
+            }
+
+            mut unknown_opt = List<String>.new();
+            unknown_opt.push("mytool");
+            unknown_opt.push("--bogus");
+            match p.parse_argv(unknown_opt) {
+                case Err(e) { println(e.contains("unknown option '--bogus'")); }
+                case Ok(_) { println(false); }
+            }
+
+            mut missing_val = List<String>.new();
+            missing_val.push("mytool");
+            missing_val.push("--config");
+            match p.parse_argv(missing_val) {
+                case Err(e) { println(e.contains("requires a value")); }
+                case Ok(_) { println(false); }
+            }
+
+            mut bad_int = List<String>.new();
+            bad_int.push("mytool");
+            bad_int.push("-c");
+            bad_int.push("x.toml");
+            bad_int.push("--port=notanumber");
+            match p.parse_argv(bad_int) {
+                case Ok(m) {
+                    match m.get_int("port") {
+                        case Err(e) { println(e.contains("invalid integer")); }
+                        case Ok(_) { println(false); }
+                    }
+                }
+                case Err(_) { println(false); }
+            }
+        }
+        "#,
+    )
+    .expect("write cli test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/cli test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path)
+        .args([
+            "-vf",
+            "--config",
+            "prod-config-over-twenty-three-bytes.toml",
+            "--port=9090",
+            "-I",
+            "src",
+            "-I=include",
+            "input.noor",
+            "--",
+            "--literal-dash-file",
+        ])
+        .output()
+        .expect("run std/cli binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/cli test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        concat!(
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "prod-config-over-twenty-three-bytes.toml\n",
+            "9090\n",
+            "2\n",
+            "src|include\n",
+            "2\n",
+            "input.noor\n",
+            "--literal-dash-file\n",
+            "true\n",
+            "8080\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn asan_std_crypto_sha256_hmac_ct_eq_and_tokens() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_crypto_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/crypto";
+
+        fun main() {
+            // 1. Official NIST FIPS 180-4 SHA-256 test vectors
+            println(crypto.sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+            println(crypto.sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+            println(
+                crypto.sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+                    == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            );
+            let raw_hash = crypto.sha256_raw("abc");
+            println(raw_hash.len() == 32);
+            println(raw_hash.byte_at(0) == 186); // 0xba
+
+            // 2. Official RFC 4231 HMAC-SHA256 test vector #2 ("Jefe" / "what do ya want for nothing?")
+            let mac = crypto.hmac_sha256("Jefe", "what do ya want for nothing?");
+            println(mac == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+
+            // Long key (> 64 bytes) HMAC-SHA256
+            let long_key = "01234567890123456789012345678901234567890123456789012345678901234567890123456789";
+            let mac_long = crypto.hmac_sha256(long_key, "hello-world");
+            println(mac_long.len() == 64);
+            let raw_mac = crypto.hmac_sha256_raw("Jefe", "what do ya want for nothing?");
+            println(raw_mac.len() == 32);
+            println(raw_mac.byte_at(0) == 91); // 0x5b
+
+            // 3. Constant-time comparison & HMAC verification (case-insensitive)
+            println(crypto.constant_time_eq("secret-token-123", "secret-token-123"));
+            println(!crypto.constant_time_eq("secret-token-123", "secret-token-124"));
+            println(!crypto.constant_time_eq("short", "longer"));
+            println(crypto.verify_hmac_sha256(
+                "Jefe",
+                "what do ya want for nothing?",
+                "5BDCC146BF60754E6A042426089575C75A003F089D2739839DEC58B964EC3843"
+            ));
+            println(!crypto.verify_hmac_sha256(
+                "Jefe",
+                "tampered message",
+                "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+            ));
+
+            // 4. Cryptographic random hex tokens
+            match crypto.random_token_hex(16) {
+                case Ok(t1) {
+                    match crypto.random_token_hex(16) {
+                        case Ok(t2) {
+                            println(t1.len() == 32);
+                            println(t2.len() == 32);
+                            println(t1 != t2);
+                        }
+                        case Err(_) { println(false); }
+                    }
+                }
+                case Err(_) { println(false); }
+            }
+            match crypto.random_token_hex(0) {
+                case Err(_) { println(true); }
+                case Ok(_) { println(false); }
+            }
+        }
+        "#,
+    )
+    .expect("write crypto test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile std/crypto test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run std/crypto binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "std/crypto test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 18, "stdout:\n{stdout}");
+    assert!(
+        lines.iter().all(|l| *l == "true"),
+        "some std/crypto checks failed:\n{stdout}"
+    );
+}
+
+#[test]
+fn asan_std_json_struct_encode_and_decode() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_std_json_serde_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let entry_path = dir.join("main.noor");
+    fs::write(
+        &entry_path,
+        r#"
+        import "std/json";
+        import "std/json" { encode, decode };
+
+        enum Role {
+            Admin,
+            Member,
+        }
+
+        struct Address {
+            city: String,
+            zip: UInt32,
+        }
+
+        struct User {
+            id: Int,
+            name: String,
+            active: Bool,
+            score: Float,
+            port: UInt16,
+            role: Role,
+            tags: List<String>,
+            bio: Option<String>,
+            address: Address,
+        }
+
+        struct Page<T> {
+            total: Int,
+            items: List<T>,
+        }
+
+        fun main() {
+            // 1. Full round-trip struct encode -> decode (heap strings > 23 bytes, escapes, nested structs, lists, Option, enum)
+            let u1 = User {
+                id: 42,
+                name: "Ada \"Lovelace\"\nLong-Heap-Name-Over-23-Bytes!",
+                active: true,
+                score: 98.5,
+                port: 8080 as UInt16,
+                role: Role.Admin,
+                tags: ["compiler", "systems-programming-over-23-bytes!"],
+                bio: Some("first computer programmer in history (heap string)"),
+                address: Address {
+                    city: "London, United Kingdom (heap city string)",
+                    zip: 10001 as UInt32,
+                },
+            };
+
+            let raw1 = json.encode(u1);
+            match json.decode<User>(raw1) {
+                case Ok(back) {
+                    println("id={}", back.id);
+                    println("active={}", back.active);
+                    println("port={}", back.port);
+                    println("tags_len={}", back.tags.len());
+                    println("tag1={}", back.tags[1]);
+                    println("city={}", back.address.city);
+                    println("zip={}", back.address.zip);
+                    println("role={}", match back.role {
+                        case Role.Admin { "Admin" }
+                        case Role.Member { "Member" }
+                    });
+                    println("bio={}", match back.bio.clone() {
+                        case Some(b) { b }
+                        case None { "none" }
+                    });
+                    // Re-encoding decoded struct produces identical JSON
+                    println("roundtrip_eq={}", encode(back) == raw1);
+                }
+                case Err(e) {
+                    println("ERR1:" + e);
+                }
+            }
+
+            // 2. Generic struct Page<User> with Option::None
+            let u2 = User {
+                id: 7,
+                name: "Grace",
+                active: false,
+                score: 100.0,
+                port: 443 as UInt16,
+                role: Role.Member,
+                tags: [],
+                bio: None,
+                address: Address { city: "NYC", zip: 10002 as UInt32 },
+            };
+            let page = Page<User> { total: 1, items: [move u2] };
+            let page_json = json.encode(page);
+            match decode<Page<User>>(page_json) {
+                case Ok(p) {
+                    println("page_total={}", p.total);
+                    println("page_user={}", p.items[0].name);
+                    println("page_bio_none={}", match p.items[0].bio {
+                        case Some(_) { false }
+                        case None { true }
+                    });
+                }
+                case Err(e) {
+                    println("ERR2:" + e);
+                }
+            }
+
+            // 3. Omitted Option field defaults to None, extra fields ignored, Int accepted for Float
+            let sparse = `{"id": 9, "name": "Alan", "active": true, "score": 50, "port": 80, "role": "Member", "tags": ["math"], "extra_ignored": [1, 2, 3], "address": {"city": "Cambridge", "zip": 12345}}`;
+            match json.decode<User>(sparse) {
+                case Ok(u) {
+                    println("sparse_ok={} score={} bio_none={}", u.name, u.score, match u.bio {
+                        case Some(_) { false }
+                        case None { true }
+                    });
+                }
+                case Err(e) {
+                    println("ERR3:" + e);
+                }
+            }
+
+            // 4. Runtime decode errors (must clean up already-decoded heap Strings with zero leaks)
+            let missing_req = `{"id": 1, "name": "a very long heap string allocated before missing field error!"}`;
+            match json.decode<User>(missing_req) {
+                case Ok(_) { println("unexpected-ok-missing"); }
+                case Err(e) { println("missing_err={}", e.contains("missing required field")); }
+            }
+
+            let bad_range = `{"id": 1, "name": "heap-string-before-range-error-over-23-bytes!", "active": true, "score": 1.0, "port": 99999, "role": "Admin", "tags": [], "address": {"city": "X", "zip": 1}}`;
+            match json.decode<User>(bad_range) {
+                case Ok(_) { println("unexpected-ok-range"); }
+                case Err(e) { println("range_err={}", e.contains("out of range")); }
+            }
+
+            let bad_enum = `{"id": 1, "name": "heap-string-before-enum-error-over-23-bytes!", "active": true, "score": 1.0, "port": 80, "role": "SuperRoot", "tags": [], "address": {"city": "X", "zip": 1}}`;
+            match json.decode<User>(bad_enum) {
+                case Ok(_) { println("unexpected-ok-enum"); }
+                case Err(e) { println("enum_err={}", e.contains("unknown variant")); }
+            }
+
+            // 5. Top-level List<Int> encode/decode
+            let nums = [10, 20, 30];
+            let nums_raw = json.encode(nums);
+            println("nums={nums_raw}");
+            match json.decode<List<Int>>(nums_raw) {
+                case Ok(v) { println("nums_sum={}", v[0] + v[1] + v[2]); }
+                case Err(e) { println("ERR5:" + e); }
+            }
+        }
+        "#,
+    )
+    .expect("write json serde test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile json serde test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run json serde binary");
+    assert!(
+        out.status.success(),
+        "json serde test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        concat!(
+            "id=42\n",
+            "active=true\n",
+            "port=8080\n",
+            "tags_len=2\n",
+            "tag1=systems-programming-over-23-bytes!\n",
+            "city=London, United Kingdom (heap city string)\n",
+            "zip=10001\n",
+            "role=Admin\n",
+            "bio=first computer programmer in history (heap string)\n",
+            "roundtrip_eq=true\n",
+            "page_total=1\n",
+            "page_user=Grace\n",
+            "page_bio_none=true\n",
+            "sparse_ok=Alan score=50 bio_none=true\n",
+            "missing_err=true\n",
+            "range_err=true\n",
+            "enum_err=true\n",
+            "nums=[10,20,30]\n",
+            "nums_sum=60\n",
+        )
+    );
+
+    // 6. Compile-time rejection of unsupported types (payload enum / File)
+    let bad_path = dir.join("bad_enc.noor");
+    fs::write(
+        &bad_path,
+        r#"
+        import "std/json";
+        enum Payload { Val(Int) }
+        fun main() {
+            let p = Payload.Val(1);
+            let _ = json.encode(p);
+        }
+        "#,
+    )
+    .expect("write bad_enc.noor");
+    let err = noor::compile_file_to_c(&bad_path).expect_err("expected payload enum encode error");
+    assert!(
+        err.contains("cannot JSON-encode enum"),
+        "unexpected error: {err}"
+    );
+
+    let bad_dec_path = dir.join("bad_dec.noor");
+    fs::write(
+        &bad_dec_path,
+        r#"
+        import "std/json";
+        fun main() {
+            let _ = json.decode<File>("{}");
+        }
+        "#,
+    )
+    .expect("write bad_dec.noor");
+    let err = noor::compile_file_to_c(&bad_dec_path).expect_err("expected File decode error");
+    assert!(
+        err.contains("cannot JSON-decode type 'File'"),
+        "unexpected error: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn asan_std_bytes_zero_copy_bytes_view_and_str_view() {
+    let src = r#"
+        import "std/bytes" { ByteBuf, BytesView, StrView };
+
+        struct HttpRequest {
+            method: StrView,
+            path: StrView,
+            version: StrView,
+        }
+
+        fun parse_request_line(move raw: String) Option<HttpRequest> {
+            let view = StrView.from_string(move raw);
+            let m = view.try_slice(0, 3)?;
+            let p = view.try_slice(4, 14)?;
+            let v = view.try_slice(19, 8)?;
+            return Some(HttpRequest {
+                method: m,
+                path: p,
+                version: v,
+            });
+        }
+
+        fun main() {
+            let line = "GET /api/v1/status HTTP/1.1 — long backing buffer over 23 bytes";
+            match parse_request_line(move line) {
+                case Some(req) {
+                    // All 3 StrViews share the exact same backing Shared<String> (count == 3)
+                    println(req.method.strong_count());
+                    println(req.method.eq_str("GET"));
+                    println(req.path.starts_with("/api/"));
+                    println(req.path.to_string());
+                    println(req.version.to_string());
+                }
+                case None {
+                    println("parse-failed");
+                }
+            }
+
+            let raw_bytes = BytesView.from_string("HEADER:payload_zero_copy_buffer_over_23_bytes");
+            let hdr = raw_bytes.slice(0, 6);
+            let body = raw_bytes.try_slice(7, 7);
+            println(raw_bytes.strong_count());
+            println(hdr.to_string());
+            match body {
+                case Some(b) {
+                    println(b.to_string());
+                    println(b.eq(BytesView.from_string("payload")));
+                }
+                case None { println("bad"); }
+            }
+            match raw_bytes.try_slice(999, 4) {
+                case Some(_) { println("bad"); }
+                case None { println("oob-view-none"); }
+            }
+        }
+    "#;
+    let dir = std::env::temp_dir().join(format!("noor_bytes_view_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write bytes_view test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile BytesView/StrView test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run BytesView/StrView binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "BytesView/StrView ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "3\ntrue\ntrue\n/api/v1/status\nHTTP/1.1\n3\nHEADER\npayload\ntrue\noob-view-none\n"
+    );
+}

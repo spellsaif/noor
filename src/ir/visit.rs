@@ -12,6 +12,7 @@ pub fn find_in_expr<T>(
         | IrExprKind::Unary { expr: base, .. }
         | IrExprKind::Cast { expr: base, .. }
         | IrExprKind::Clone { expr: base }
+        | IrExprKind::Print { arg: base }
         | IrExprKind::Println { arg: base }
         | IrExprKind::Assert { cond: base, .. }
         | IrExprKind::StringLen { expr: base }
@@ -25,6 +26,10 @@ pub fn find_in_expr<T>(
         | IrExprKind::PtrReadInt { ptr: base }
         | IrExprKind::PtrToString { ptr: base }
         | IrExprKind::IntToString { expr: base }
+        | IrExprKind::UIntToString { expr: base }
+        | IrExprKind::FloatToString { expr: base }
+        | IrExprKind::BoolToString { expr: base }
+        | IrExprKind::StringFromByte { byte: base }
         | IrExprKind::FileReadAll { file: base }
         | IrExprKind::FileReadLine { file: base, .. }
         | IrExprKind::FileFlush { file: base }
@@ -34,6 +39,7 @@ pub fn find_in_expr<T>(
         | IrExprKind::EnumVariantField { expr: base, .. }
         | IrExprKind::ListPop { list: base, .. }
         | IrExprKind::MapLen { expr: base }
+        | IrExprKind::MapKeys { map: base, .. }
         | IrExprKind::PoolLen { expr: base }
         | IrExprKind::ThreadJoin { thread: base }
         | IrExprKind::ChannelSender { channel: base, .. }
@@ -46,6 +52,7 @@ pub fn find_in_expr<T>(
         | IrExprKind::SharedStrongCount { expr: base }
         | IrExprKind::SharedWeakCount { expr: base }
         | IrExprKind::WeakUpgrade { weak: base, .. }
+        | IrExprKind::SharedNew { val: base, .. }
         | IrExprKind::MutexNew { val: base, .. }
         | IrExprKind::MutexGet { expr: base }
         | IrExprKind::RwLockNew { val: base, .. }
@@ -67,8 +74,13 @@ pub fn find_in_expr<T>(
         | IrExprKind::StringConcat { left, right }
         | IrExprKind::StringByteAt { s: left, index: right }
         | IrExprKind::StringSlice { s: left, span: right }
+        | IrExprKind::StringTrySlice { s: left, span: right, .. }
+        | IrExprKind::ListTryGet { list: left, index: right, .. }
+        | IrExprKind::MapTryGet { map: left, key: right, .. }
+        | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
         | IrExprKind::StringContains { s: left, arg: right }
         | IrExprKind::StringStartsWith { s: left, arg: right }
+        | IrExprKind::StringCompare { s: left, arg: right }
         | IrExprKind::StringEndsWith { s: left, arg: right }
         | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::SpanNew { start: left, len: right }

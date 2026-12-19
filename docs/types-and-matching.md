@@ -34,7 +34,7 @@ fun main() {
 
 ## Enums & Exhaustive `match`
 
-Enums are tagged unions. `match` requires every variant to be handled, and supports `|` OR-patterns, literal ranges, and `if` guards.
+Enums are tagged unions. `match` requires every variant to be handled, and supports `|` OR-patterns, literal ranges, and `if` guards. You can `match` directly on borrowed `in` enum parameters without cloning (moves out of borrowed payloads are rejected at compile time).
 
 ```noor
 enum Event {
@@ -96,3 +96,9 @@ fun main() {
     }
 }
 ```
+
+---
+
+## Primitive `.to_string()` & Typed JSON
+
+All scalar primitives—`Int`, sized integers (`Int8`/`Int16`/`Int32`, `UInt8`/`UInt16`/`UInt32`/`UInt64`), `Float`, `Float32`, and `Bool`—support `.to_string()`. User `struct` and `enum` types also work directly with compile-time `json.encode(val)` and `json.decode<T>(text)` via `import "std/json";`.

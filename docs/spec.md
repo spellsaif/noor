@@ -70,10 +70,10 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 - **Explicit `as` casts:** `expr as TargetType` converts between numeric types (`Int8`–`Int64`, `UInt8`–`UInt64`, `Float32`, `Float64`). Non-numeric casts (e.g. `"Saif" as Int`) are rejected at compile time.
 
 ### 3.2 Built-in Heap, Container & Handle Types
-- **`String`:** Single-owned, 24-byte Small-String Optimized (SSO: $\le 23$ bytes inline, heap-allocated above 23 bytes). Supports `+` concatenation, `.len()`, `.byte_at(i)`, `.slice(span)`, `.with_cstr(fun(p) { ... })`.
-- **`List<T>`:** Monomorphized dynamic array (`len`, `push`, `pop`, `swap`, `with_pair_mut`, `with_split_mut`, `[i]`, `for x in list`).
-- **`Map<K, V>`:** Flat open-addressing Robin Hood hash map (`new`, `len`, `contains`, `insert`, `remove`, `with`, `with_mut`, `upsert`). Hashable keys: all integer types, `Bool`, `String`, `Span`, `ArenaRef<T>`, `Handle<T>`.
-- **`Pool<T>` & `Handle<T>`:** 3-array generational SlotMap (`slots[]`, `values[]`, `dense_to_slot[]`). `Handle<T>` is an 8-byte `Copy` handle; generation `0` is reserved so `Option<Handle<T>>` packs into 8 bytes.
+- **`String`:** Single-owned, 24-byte Small-String Optimized (SSO: $\le 23$ bytes inline, heap-allocated above 23 bytes). Supports `+` concatenation, `.len()`, `.is_empty()`, `.byte_at(i)`, `.slice(span)`, `.try_slice(span)`, `.compare(other)`, `.with_cstr(fun(p) { ... })`.
+- **`List<T>`:** Monomorphized dynamic array (`len`, `is_empty`, `push`, `pop`, `try_get`, `swap`, `with_pair_mut`, `with_split_mut`, `[i]`, `for x in list`).
+- **`Map<K, V>`:** Flat open-addressing Robin Hood hash map (`new`, `len`, `is_empty`, `contains`, `keys`, `try_get`, `insert`, `remove`, `with`, `with_mut`, `upsert`, plus lexical `with [mut] v = map[k] { ... }`). Hashable keys: all integer types, `Bool`, `String`, `Span`, `ArenaRef<T>`, `Handle<T>`.
+- **`Pool<T>` & `Handle<T>`:** 3-array generational SlotMap (`slots[]`, `values[]`, `dense_to_slot[]`) with `try_get` and lexical `with [mut] v = pool[h] { ... }`. `Handle<T>` is an 8-byte `Copy` handle; generation `0` is reserved so `Option<Handle<T>>` packs into 8 bytes.
 - **`Arena`, `ArenaRef<T>` & `Span`:** Lexical `with scratch = Arena.new() { ... }` bump allocator restricted to `TrivialDrop` types with $O(1)$ teardown. `Span { start: u32, len: u32 }` is an 8-byte `Copy` offset slice.
 - **`File`:** RAII OS file handle (`!Copy`, `!TrivialDrop`, `Send`). Automatically closed via `drop` or `?` early return.
 - **`Ptr`:** Raw untyped pointer (`Copy`, `!Send`). Dereferencing/FFI requires `unsafe { ... }`.
@@ -118,6 +118,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 ### 5.3 Field-Sensitive Aliasing & Non-Escaping Callbacks
 - Calls with `mut` arguments check place paths (`a.b.c`): disjoint struct fields (`mut u.profile.age, mut u.level`) are allowed; overlapping prefixes or same-root indexed accesses (`mut data[0], mut data[1]`) are rejected (`list.swap`, `with_pair_mut`, and `with_split_mut` provide safe multi-element / disjoint-range mutation).
 - **Scoped Callbacks (`fun(arg) { ... }`):** Non-escaping closures cannot be stored or returned. Outer variables captured by callbacks participate in aliasing and move checks.
+- **Scoped Borrow Projections (`with [mut] v = map[k]` / `pool[h]`):** Lexically borrows an entry in-place (`const T *` / `T * restrict`) without cloning; container mutation and overlapping borrows inside the block are rejected at compile time.
 
 ### 5.4 Thread Safety (`Shared`, `Mutex`, `RwLock`, `Channel`)
 - **`spawn_thread(fun() { ... }) Thread<T>`:** Captures must be `Send`; non-`Copy` captures are moved into the thread.
@@ -128,7 +129,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 - **`Shared<T>` / `Weak<T>`:** Atomic reference-counted immutable sharing, with compile-time Tarjan SCC cycle warning heuristics.
 - **`Mutex<T>` / `RwLock<T>`:** Synchronized interior mutation via scoped `.lock(fun(mut v) { ... })`, `.read(...)`, `.write(...)`.
 - **`AtomicInt` / `AtomicBool`:** Lock-free atomic primitives (`new`, `load`, `store`, `swap`, `compare_exchange`, plus `fetch_add`/`fetch_sub` on `AtomicInt`). Both are `Send`, `!Copy`, `!TrivialDrop` with `in self` methods so they can be shared directly in `scope` or wrapped in `Shared<T>`.
-- **`Channel<T>` / `Sender<T>` / `Receiver<T>`:** Lock-free bounded Vyukov MPMC / unbounded MPSC typed channels (`Send`-checked).
+- **`Channel<T>` / `Sender<T>` / `Receiver<T>`:** Lock-free bounded Vyukov MPMC / unbounded MPSC typed channels (`Send`-checked), with blocking `.recv()` and non-blocking `.try_recv()`.
 
 ---
 
@@ -136,7 +137,7 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 
 - **Declaration & Type:** `task fun name(...) Ret` compiles to a monomorphized stackless C state machine (`Task<Ret>`) with deterministic `noor_drop_*` cleanup on completion, early return, `?`, and cancellation.
 - **Parameter Rules:** To preserve zero `'a` lifetimes and zero `Pin`, `task fun` parameters must be `Copy` (`in`) or `move` (borrowing `!Copy` `in` or `mut` across suspension points is rejected).
-- **Suspension (`wait`):** `wait expr` is valid only inside `task fun` (outside synchronous callbacks).
+- **Suspension (`wait`) & Deadlock Guard:** `wait expr` is valid only inside `task fun` (outside synchronous callbacks). Blocking `Channel.recv()`, `Receiver.recv()`, and `Thread.join()` are rejected at compile time inside `task fun`—use `.try_recv()` with `wait Task.yield_now()` instead.
 - **Executor & Combinators:**
   - `Task.run(task)` — blocks the current OS thread until `task` completes, driving a **thread-local** (`NOOR_TLS`) cooperative reactor with a dynamically grown FD watch table (`poll()` on POSIX, `WSAPoll()` on Windows).
   - `Task.spawn(task)` — queues a `Task<Void>` background task on the current thread's executor.

@@ -25,6 +25,13 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("time", include_str!("../std/time.noor")),
     ("fs", include_str!("../std/fs.noor")),
     ("io", include_str!("../std/io.noor")),
+    ("env", include_str!("../std/env.noor")),
+    ("process", include_str!("../std/process.noor")),
+    ("math", include_str!("../std/math.noor")),
+    ("rand", include_str!("../std/rand.noor")),
+    ("bytes", include_str!("../std/bytes.noor")),
+    ("cli", include_str!("../std/cli.noor")),
+    ("crypto", include_str!("../std/crypto.noor")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -45,6 +52,7 @@ struct ModuleExports {
     enums: HashMap<String, String>,
     funcs: HashMap<String, String>,
     externs: HashMap<String, String>,
+    consts: HashMap<String, String>,
 }
 
 struct ModuleScope<'a> {
@@ -54,6 +62,7 @@ struct ModuleScope<'a> {
     direct_types: HashMap<String, String>,
     direct_funcs: HashMap<String, String>,
     direct_externs: HashMap<String, String>,
+    direct_consts: HashMap<String, String>,
 }
 
 pub fn load_program_from_file_with_options(
@@ -66,6 +75,43 @@ pub fn load_program_from_file_with_options(
 
     load_disk_module(
         entry_path,
+        opts,
+        &mut stack,
+        &mut index_by_id,
+        &mut modules,
+    )?;
+
+    link_modules(modules)
+}
+
+pub fn load_program_from_source(
+    entry_path: Option<&Path>,
+    source: &str,
+    opts: &LoadOptions,
+) -> Result<Program, String> {
+    let mut modules: Vec<ParsedModule> = Vec::new();
+    let mut index_by_id: HashMap<ModuleId, usize> = HashMap::new();
+    let mut stack: Vec<ModuleId> = Vec::new();
+
+    let (id, label, base_dir) = match entry_path {
+        Some(p) => {
+            let resolved = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let dir = resolved.parent().map(|d| d.to_path_buf());
+            let lbl = resolved.display().to_string();
+            (ModuleId::Disk(resolved), lbl, dir)
+        }
+        None => (
+            ModuleId::Disk(PathBuf::from("<memory>")),
+            "<memory>".to_string(),
+            None,
+        ),
+    };
+
+    parse_and_recurse(
+        id,
+        label,
+        base_dir,
+        source,
         opts,
         &mut stack,
         &mut index_by_id,
@@ -210,6 +256,7 @@ fn disk_std_candidate(rel: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_and_recurse(
     id: ModuleId,
     label: String,
@@ -326,7 +373,7 @@ fn is_builtin_type_name(name: &str) -> bool {
 fn is_builtin_func_name(name: &str) -> bool {
     matches!(
         name,
-        "println" | "spawn_thread" | "read_file" | "write_file" | "read_line" | "args"
+        "print" | "println" | "spawn_thread" | "read_file" | "write_file" | "read_line" | "args" | "__noor_json_encode" | "__noor_json_decode_value"
     )
 }
 
@@ -357,6 +404,7 @@ fn build_exports(modules: &[ParsedModule]) -> Vec<ModuleExports> {
                 enums,
                 funcs,
                 externs,
+                consts: HashMap::new(),
             }
         })
         .collect()
@@ -372,6 +420,7 @@ fn build_module_scope<'a>(
     let mut direct_types: HashMap<String, String> = HashMap::new();
     let mut direct_funcs: HashMap<String, String> = HashMap::new();
     let mut direct_externs: HashMap<String, String> = HashMap::new();
+    let mut direct_consts: HashMap<String, String> = HashMap::new();
 
     // Own module definitions take priority in the module's local scope.
     let own = &exports[mod_idx];
@@ -389,6 +438,9 @@ fn build_module_scope<'a>(
     }
     for (k, v) in &own.externs {
         direct_externs.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &own.consts {
+        direct_consts.insert(k.clone(), v.clone());
     }
 
     for (imp, &dep_idx) in m.program.imports.iter().zip(m.dep_indices.iter()) {
@@ -465,6 +517,17 @@ fn build_module_scope<'a>(
                         } else {
                             direct_externs.insert(sym.clone(), internal.clone());
                         }
+                    } else if let Some(internal) = dep.consts.get(sym) {
+                        if let Some(existing) = direct_consts.get(sym) {
+                            if existing != internal {
+                                return Err(format!(
+                                    "{}:{}:{}: imported const '{sym}' conflicts with another definition in this module",
+                                    m.label, imp.span.line, imp.span.col
+                                ));
+                            }
+                        } else {
+                            direct_consts.insert(sym.clone(), internal.clone());
+                        }
                     } else {
                         return Err(format!(
                             "{}:{}:{}: module '{}' has no symbol '{sym}'",
@@ -483,6 +546,7 @@ fn build_module_scope<'a>(
         direct_types,
         direct_funcs,
         direct_externs,
+        direct_consts,
     })
 }
 
@@ -531,12 +595,17 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
             for ext in &m.program.externs {
                 externs.insert(ext.name.clone(), ext.name.clone());
             }
+            let mut consts = HashMap::new();
+            for c in &m.program.consts {
+                consts.insert(c.name.clone(), mangle(&c.name));
+            }
             ModuleExports {
                 traits,
                 structs,
                 enums,
                 funcs,
                 externs,
+                consts,
             }
         })
         .collect();
@@ -544,6 +613,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
     let mut out = Program {
         imports: Vec::new(),
         externs: Vec::new(),
+        consts: Vec::new(),
         traits: Vec::new(),
         structs: Vec::new(),
         enums: Vec::new(),
@@ -563,6 +633,19 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
             }
         };
 
+        let empty_set: HashSet<String> = HashSet::new();
+        for c in &m.program.consts {
+            out.consts.push(crate::ast::ConstDef {
+                name: exports[idx].consts[&c.name].clone(),
+                ty: c
+                    .ty
+                    .as_ref()
+                    .map(|t| scope.rewrite_type_ref(t, &empty_set, &m.label))
+                    .transpose()?,
+                value: scope.rewrite_expr(&c.value, &empty_set, &empty_set, &m.label)?,
+                span: c.span,
+            });
+        }
         for ext in &m.program.externs {
             if let Some(prev) = seen_externs.get(&ext.name) {
                 if !extern_signatures_match(prev, ext) {
@@ -701,8 +784,8 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
         if idx == entry_idx {
             let empty = HashSet::new();
             for tb in &m.program.tests {
-                let mut locals = HashSet::new();
-                let body = scope.rewrite_block(&tb.body, &empty, &mut locals, &m.label)?;
+                let locals = HashSet::new();
+                let body = scope.rewrite_block(&tb.body, &empty, &locals, &m.label)?;
                 out.tests.push(TestBlock {
                     name: tb.name.clone(),
                     body,
@@ -982,7 +1065,7 @@ impl<'a> ModuleScope<'a> {
                 let expr = self.rewrite_expr(expr, generics, locals, label)?;
                 let mut then_locals = locals.clone();
                 let pattern = self.rewrite_pattern(pattern, generics, &mut then_locals, label)?;
-                let then_block = self.rewrite_block(then_block, generics, &mut then_locals, label)?;
+                let then_block = self.rewrite_block(then_block, generics, &then_locals, label)?;
                 let else_block = match else_block {
                     Some(b) => Some(self.rewrite_block(b, generics, locals, label)?),
                     None => None,
@@ -1047,6 +1130,7 @@ impl<'a> ModuleScope<'a> {
             Stmt::With {
                 init,
                 var_name,
+                is_mut,
                 body,
                 span,
             } => {
@@ -1057,6 +1141,7 @@ impl<'a> ModuleScope<'a> {
                 Ok(Stmt::With {
                     init: new_init,
                     var_name: var_name.clone(),
+                    is_mut: *is_mut,
                     body: new_body,
                     span: *span,
                 })
@@ -1169,12 +1254,34 @@ impl<'a> ModuleScope<'a> {
             ExprKind::Float(f) => ExprKind::Float(*f),
             ExprKind::Bool(b) => ExprKind::Bool(*b),
             ExprKind::String(s) => ExprKind::String(s.clone()),
+            ExprKind::FString { parts } => ExprKind::FString {
+                parts: parts
+                    .iter()
+                    .map(|p| match p {
+                        crate::ast::FStringPart::Literal(s) => Ok(crate::ast::FStringPart::Literal(s.clone())),
+                        crate::ast::FStringPart::Expr(e) => Ok(crate::ast::FStringPart::Expr(
+                            self.rewrite_expr(e, generics, locals, label)?,
+                        )),
+                        crate::ast::FStringPart::Placeholder(pspan) => {
+                            Ok(crate::ast::FStringPart::Placeholder(*pspan))
+                        }
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            },
             ExprKind::Var(v) => {
-                if !locals.contains(v) && self.namespaces.contains_key(v) {
-                    return Err(format!(
-                        "{label}:{}:{}: module namespace '{v}' cannot be used as a value",
-                        span.line, span.col
-                    ));
+                if !locals.contains(v) {
+                    if self.namespaces.contains_key(v) {
+                        return Err(format!(
+                            "{label}:{}:{}: module namespace '{v}' cannot be used as a value",
+                            span.line, span.col
+                        ));
+                    }
+                    if let Some(internal) = self.direct_consts.get(v) {
+                        return Ok(Expr {
+                            kind: ExprKind::Var(internal.clone()),
+                            span,
+                        });
+                    }
                 }
                 ExprKind::Var(v.clone())
             }
@@ -1229,6 +1336,51 @@ impl<'a> ModuleScope<'a> {
                 expr: Box::new(self.rewrite_expr(expr, generics, locals, label)?),
                 fallback: Box::new(self.rewrite_expr(fallback, generics, locals, label)?),
             },
+            ExprKind::IfExpr {
+                cond,
+                then_expr,
+                else_expr,
+            } => ExprKind::IfExpr {
+                cond: Box::new(self.rewrite_expr(cond, generics, locals, label)?),
+                then_expr: Box::new(self.rewrite_expr(then_expr, generics, locals, label)?),
+                else_expr: Box::new(self.rewrite_expr(else_expr, generics, locals, label)?),
+            },
+            ExprKind::MatchExpr {
+                expr: scrutinee,
+                arms,
+            } => {
+                let new_scrutinee = self.rewrite_expr(scrutinee, generics, locals, label)?;
+                let mut new_arms = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    let mut arm_locals = locals.clone();
+                    let new_pat = self.rewrite_pattern(&arm.pattern, generics, &mut arm_locals, label)?;
+                    let new_guard = arm
+                        .guard
+                        .as_ref()
+                        .map(|g| self.rewrite_expr(g, generics, &arm_locals, label))
+                        .transpose()?;
+                    let mut new_stmts = Vec::with_capacity(arm.stmts.len());
+                    for s in &arm.stmts {
+                        new_stmts.push(self.rewrite_stmt(s, generics, &mut arm_locals, label)?);
+                    }
+                    let new_value = arm
+                        .value
+                        .as_ref()
+                        .map(|v| self.rewrite_expr(v, generics, &arm_locals, label))
+                        .transpose()?;
+                    new_arms.push(crate::ast::MatchExprArm {
+                        pattern: new_pat,
+                        guard: new_guard,
+                        stmts: new_stmts,
+                        value: new_value,
+                        span: arm.span,
+                    });
+                }
+                ExprKind::MatchExpr {
+                    expr: Box::new(new_scrutinee),
+                    arms: new_arms,
+                }
+            }
             ExprKind::Try { expr: inner } => ExprKind::Try {
                 expr: Box::new(self.rewrite_expr(inner, generics, locals, label)?),
             },
@@ -1276,12 +1428,15 @@ impl<'a> ModuleScope<'a> {
             }
             ExprKind::FieldAccess { base, field } => {
                 // `mod.Type` -> `ExprKind::Var(internal_type_name)`
-                if let ExprKind::Var(ns) = &base.kind {
-                    if !locals.contains(ns) {
+                if let ExprKind::Var(ns) = &base.kind
+                    && !locals.contains(ns) {
                         if let Some(&dep_idx) = self.namespaces.get(ns) {
                             let dep = &self.exports[dep_idx];
-                            if let Some(internal) =
-                                dep.structs.get(field).or_else(|| dep.enums.get(field))
+                            if let Some(internal) = dep
+                                .structs
+                                .get(field)
+                                .or_else(|| dep.enums.get(field))
+                                .or_else(|| dep.consts.get(field))
                             {
                                 return Ok(Expr {
                                     kind: ExprKind::Var(internal.clone()),
@@ -1289,7 +1444,7 @@ impl<'a> ModuleScope<'a> {
                                 });
                             }
                             return Err(format!(
-                                "{label}:{}:{}: module '{ns}' has no type '{field}'",
+                                "{label}:{}:{}: module '{ns}' has no type or const '{field}'",
                                 span.line, span.col
                             ));
                         } else if let Some(internal) = self.direct_types.get(ns) {
@@ -1305,7 +1460,6 @@ impl<'a> ModuleScope<'a> {
                             });
                         }
                     }
-                }
                 ExprKind::FieldAccess {
                     base: Box::new(self.rewrite_expr(base, generics, locals, label)?),
                     field: field.clone(),
@@ -1328,8 +1482,8 @@ impl<'a> ModuleScope<'a> {
                     .collect::<Result<Vec<_>, String>>()?;
                 let new_args = self.rewrite_call_args(args, generics, locals, label)?;
 
-                if let ExprKind::Var(ns) = &receiver.kind {
-                    if !locals.contains(ns) {
+                if let ExprKind::Var(ns) = &receiver.kind
+                    && !locals.contains(ns) {
                         if let Some(&dep_idx) = self.namespaces.get(ns) {
                             if !new_recv_type_args.is_empty() {
                                 return Err(format!(
@@ -1370,7 +1524,6 @@ impl<'a> ModuleScope<'a> {
                             });
                         }
                     }
-                }
 
                 ExprKind::MethodCall {
                     receiver: Box::new(self.rewrite_expr(receiver, generics, locals, label)?),

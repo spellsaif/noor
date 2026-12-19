@@ -45,6 +45,21 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::StringTrySlice {
+                s,
+                span,
+                option_enum,
+            } => {
+                *is_owned_rvalue = true;
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_span = self.lower_expr(span, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringTrySlice {
+                    s: Box::new(ir_s),
+                    span: Box::new(ir_span),
+                    option_enum: *option_enum,
+                }
+            }
+
             TypedExprKind::StringContains { s, arg } => {
                 let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
                 let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
@@ -58,6 +73,15 @@ impl<'a> LowerCtx<'a> {
                 let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
                 let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
                 IrExprKind::StringStartsWith {
+                    s: Box::new(ir_s),
+                    arg: Box::new(ir_arg),
+                }
+            }
+
+            TypedExprKind::StringCompare { s, arg } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
+                IrExprKind::StringCompare {
                     s: Box::new(ir_s),
                     arg: Box::new(ir_arg),
                 }
@@ -189,6 +213,20 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::MapKeys {
+                map,
+                map_id,
+                list_id,
+            } => {
+                *is_owned_rvalue = true;
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                IrExprKind::MapKeys {
+                    map: Box::new(ir_map),
+                    map_id: *map_id,
+                    list_id: *list_id,
+                }
+            }
+
             TypedExprKind::MapContains { map, key } => {
                 let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
                 let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
@@ -290,14 +328,13 @@ impl<'a> LowerCtx<'a> {
                 val,
                 handle_id,
             } => {
-                if let Some((root, _)) = self.extract_root_for_assign(pool) {
-                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                if let Some((root, _)) = self.extract_root_for_assign(pool)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
                             "{}: cannot call `.insert()` on '{}' while it is borrowed by a `for` loop",
                             self.err_prefix(), self.locals[root.0].name
                         ));
                     }
-                }
                 let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
                 let ir_val =
                     self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
@@ -323,14 +360,13 @@ impl<'a> LowerCtx<'a> {
                 option_enum,
             } => {
                 *is_owned_rvalue = true;
-                if let Some((root, _)) = self.extract_root_for_assign(pool) {
-                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                if let Some((root, _)) = self.extract_root_for_assign(pool)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
                             "{}: cannot call `.remove()` on '{}' while it is borrowed by a `for` loop",
                             self.err_prefix(), self.locals[root.0].name
                         ));
                     }
-                }
                 let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
                 let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
                 IrExprKind::PoolRemove {
@@ -344,7 +380,7 @@ impl<'a> LowerCtx<'a> {
                 if consume_value && !ty.is_copy() {
                     return Err(format!(
                         "{}: cannot move out of Pool element (use `.remove()`, `.with()`, or `.clone()`)",
-                        self.func_name
+                        self.err_prefix()
                     ));
                 }
                 let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
@@ -352,6 +388,48 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::PoolGet {
                     pool: Box::new(ir_pool),
                     handle: Box::new(ir_h),
+                }
+            }
+
+            TypedExprKind::PoolTryGet {
+                pool,
+                handle,
+                option_enum,
+            } => {
+                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
+                let ir_handle = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
+                IrExprKind::PoolTryGet {
+                    pool: Box::new(ir_pool),
+                    handle: Box::new(ir_handle),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::ListTryGet {
+                list,
+                index,
+                option_enum,
+            } => {
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_index = self.lower_expr(index, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListTryGet {
+                    list: Box::new(ir_list),
+                    index: Box::new(ir_index),
+                    option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::MapTryGet {
+                map,
+                key,
+                option_enum,
+            } => {
+                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
+                let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
+                IrExprKind::MapTryGet {
+                    map: Box::new(ir_map),
+                    key: Box::new(ir_key),
+                    option_enum: *option_enum,
                 }
             }
 
@@ -375,14 +453,13 @@ impl<'a> LowerCtx<'a> {
                 handle,
                 callback,
             } => {
-                if let Some((root, _)) = self.extract_root_for_assign(pool) {
-                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                if let Some((root, _)) = self.extract_root_for_assign(pool)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
                             "{}: cannot call `.with_mut()` on '{}' while it is borrowed by a `for` loop",
                             self.err_prefix(), self.locals[root.0].name
                         ));
                     }
-                }
                 let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
                 let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
                 let ir_cb = self.lower_callback_arg(callback)?;
@@ -399,14 +476,13 @@ impl<'a> LowerCtx<'a> {
                 h2,
                 callback,
             } => {
-                if let Some((root, _)) = self.extract_root_for_assign(pool) {
-                    if self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                if let Some((root, _)) = self.extract_root_for_assign(pool)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
                         return Err(format!(
                             "{}: cannot call `.with_pair_mut()` on '{}' while it is borrowed by a `for` loop",
                             self.err_prefix(), self.locals[root.0].name
                         ));
                     }
-                }
                 let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
                 let ir_h1 = self.lower_expr(h1, false, pre, post_writes, temp_drops)?;
                 let ir_h2 = self.lower_expr(h2, false, pre, post_writes, temp_drops)?;
@@ -716,12 +792,14 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ChannelRecv {
                 channel,
                 option_enum,
+                non_blocking,
             } => {
                 let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
                 *is_owned_rvalue = true;
                 IrExprKind::ChannelRecv {
                     channel: Box::new(ir_ch),
                     option_enum: *option_enum,
+                    non_blocking: *non_blocking,
                 }
             }
 
@@ -751,12 +829,21 @@ impl<'a> LowerCtx<'a> {
             TypedExprKind::ReceiverRecv {
                 receiver,
                 option_enum,
+                non_blocking,
             } => {
                 let ir_rx = self.lower_expr(receiver, false, pre, post_writes, temp_drops)?;
                 *is_owned_rvalue = true;
                 IrExprKind::ReceiverRecv {
                     receiver: Box::new(ir_rx),
                     option_enum: *option_enum,
+                    non_blocking: *non_blocking,
+                }
+            }
+
+            TypedExprKind::Print { arg } => {
+                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
+                IrExprKind::Print {
+                    arg: Box::new(ir_arg),
                 }
             }
 
@@ -857,6 +944,38 @@ impl<'a> LowerCtx<'a> {
                 *is_owned_rvalue = true;
                 IrExprKind::IntToString {
                     expr: Box::new(ir_e),
+                }
+            }
+
+            TypedExprKind::UIntToString { expr } => {
+                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                *is_owned_rvalue = true;
+                IrExprKind::UIntToString {
+                    expr: Box::new(ir_e),
+                }
+            }
+
+            TypedExprKind::FloatToString { expr } => {
+                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                *is_owned_rvalue = true;
+                IrExprKind::FloatToString {
+                    expr: Box::new(ir_e),
+                }
+            }
+
+            TypedExprKind::BoolToString { expr } => {
+                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                *is_owned_rvalue = true;
+                IrExprKind::BoolToString {
+                    expr: Box::new(ir_e),
+                }
+            }
+
+            TypedExprKind::StringFromByte { byte } => {
+                let ir_b = self.lower_expr(byte, false, pre, post_writes, temp_drops)?;
+                *is_owned_rvalue = true;
+                IrExprKind::StringFromByte {
+                    byte: Box::new(ir_b),
                 }
             }
 

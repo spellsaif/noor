@@ -1,0 +1,445 @@
+// Command-line flag, option, and positional argument parser (`import "std/cli";`).
+
+struct ArgSpec {
+    long_name: String,
+    short_name: String,
+    takes_value: Bool,
+    required: Bool,
+    has_default: Bool,
+    default_val: String,
+    help: String,
+}
+
+struct KeyVal {
+    key: String,
+    val: String,
+}
+
+fun find_eq_index(in s: String) Int {
+    let n = s.len();
+    mut i = 0;
+    while i < n {
+        if s.byte_at(i) == 61 {
+            return i;
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fun parse_int_strict(in s: String) Result<Int, String> {
+    let n = s.len();
+    if n == 0 {
+        return Err("empty integer value");
+    }
+    mut i = 0;
+    mut neg = false;
+    if s.byte_at(0) == 45 {
+        neg = true;
+        i = 1;
+    } else if s.byte_at(0) == 43 {
+        i = 1;
+    }
+    if i >= n {
+        return Err("invalid integer '" + s.clone() + "'");
+    }
+    mut acc = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b < 48 || b > 57 {
+            return Err("invalid integer '" + s.clone() + "'");
+        }
+        acc = acc * 10 + (b - 48);
+        i += 1;
+    }
+    if neg {
+        return Ok(-acc);
+    }
+    return Ok(acc);
+}
+
+struct Matches {
+    program: String,
+    help_requested: Bool,
+    flags: List<String>,
+    options: List<KeyVal>,
+    positional: List<String>,
+}
+
+impl Matches {
+    fun has_flag(in self, in name: String) Bool {
+        let n = self.flags.len();
+        mut i = 0;
+        while i < n {
+            if self.flags[i] == name {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    fun get(in self, in name: String) Option<String> {
+        let n = self.options.len();
+        mut i = n - 1;
+        while i >= 0 {
+            if self.options[i].key == name {
+                return Some(self.options[i].val.clone());
+            }
+            i -= 1;
+        }
+        return None;
+    }
+
+    fun get_or(in self, in name: String, in fallback: String) String {
+        match self.get(name) {
+            case Some(v) { return v; }
+            case None { return fallback.clone(); }
+        }
+    }
+
+    fun get_all(in self, in name: String) List<String> {
+        mut out = List<String>.new();
+        let n = self.options.len();
+        mut i = 0;
+        while i < n {
+            if self.options[i].key == name {
+                out.push(self.options[i].val.clone());
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    fun get_int(in self, in name: String) Result<Option<Int>, String> {
+        match self.get(name) {
+            case None { return Ok(None); }
+            case Some(raw) {
+                let parsed = parse_int_strict(raw)?;
+                return Ok(Some(parsed));
+            }
+        }
+    }
+
+    fun positional_len(in self) Int {
+        return self.positional.len();
+    }
+
+    fun positional_at(in self, idx: Int) Option<String> {
+        if idx < 0 || idx >= self.positional.len() {
+            return None;
+        }
+        return Some(self.positional[idx].clone());
+    }
+}
+
+struct Parser {
+    name: String,
+    about: String,
+    specs: List<ArgSpec>,
+}
+
+impl Parser {
+    fun new(in name: String, in about: String) Parser {
+        return Parser {
+            name: name.clone(),
+            about: about.clone(),
+            specs: List<ArgSpec>.new(),
+        };
+    }
+
+    fun flag(move self, in long_name: String, in short_name: String, in help: String) Parser {
+        mut p = move self;
+        p.specs.push(ArgSpec {
+            long_name: long_name.clone(),
+            short_name: short_name.clone(),
+            takes_value: false,
+            required: false,
+            has_default: false,
+            default_val: "",
+            help: help.clone(),
+        });
+        return p;
+    }
+
+    fun option(
+        move self,
+        in long_name: String,
+        in short_name: String,
+        in default_val: String,
+        in help: String,
+    ) Parser {
+        mut p = move self;
+        p.specs.push(ArgSpec {
+            long_name: long_name.clone(),
+            short_name: short_name.clone(),
+            takes_value: true,
+            required: false,
+            has_default: true,
+            default_val: default_val.clone(),
+            help: help.clone(),
+        });
+        return p;
+    }
+
+    fun optional(move self, in long_name: String, in short_name: String, in help: String) Parser {
+        mut p = move self;
+        p.specs.push(ArgSpec {
+            long_name: long_name.clone(),
+            short_name: short_name.clone(),
+            takes_value: true,
+            required: false,
+            has_default: false,
+            default_val: "",
+            help: help.clone(),
+        });
+        return p;
+    }
+
+    fun required_option(move self, in long_name: String, in short_name: String, in help: String) Parser {
+        mut p = move self;
+        p.specs.push(ArgSpec {
+            long_name: long_name.clone(),
+            short_name: short_name.clone(),
+            takes_value: true,
+            required: true,
+            has_default: false,
+            default_val: "",
+            help: help.clone(),
+        });
+        return p;
+    }
+
+    fun find_long(in self, in name: String) Int {
+        let n = self.specs.len();
+        mut i = 0;
+        while i < n {
+            if self.specs[i].long_name == name {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fun find_short(in self, in ch: String) Int {
+        let n = self.specs.len();
+        mut i = 0;
+        while i < n {
+            if self.specs[i].short_name.len() > 0 && self.specs[i].short_name == ch {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fun help_text(in self) String {
+        mut out = self.name.clone();
+        if self.about.len() > 0 {
+            out = out + " - " + self.about.clone();
+        }
+        out = out + "\n\nUsage:\n  " + self.name.clone() + " [OPTIONS] [ARGS...]\n\nOptions:\n";
+        let n = self.specs.len();
+        mut i = 0;
+        while i < n {
+            mut line = "  ";
+            if self.specs[i].short_name.len() > 0 {
+                line = line + "-" + self.specs[i].short_name.clone() + ", ";
+            } else {
+                line = line + "    ";
+            }
+            line = line + "--" + self.specs[i].long_name.clone();
+            if self.specs[i].takes_value {
+                line = line + " <VALUE>";
+            }
+            if self.specs[i].help.len() > 0 {
+                line = line + "  " + self.specs[i].help.clone();
+            }
+            if self.specs[i].required {
+                line = line + " (required)";
+            } else if self.specs[i].has_default {
+                line = line + " [default: " + self.specs[i].default_val.clone() + "]";
+            }
+            out = out + line + "\n";
+            i += 1;
+        }
+        out = out + "  -h, --help  Show this help message\n";
+        return out;
+    }
+
+    fun parse(in self) Result<Matches, String> {
+        let argv = args();
+        return self.parse_argv(argv);
+    }
+
+    fun parse_argv(in self, in argv: List<String>) Result<Matches, String> {
+        mut prog = self.name.clone();
+        if argv.len() > 0 {
+            prog = argv[0].clone();
+        }
+        mut flags = List<String>.new();
+        mut options = List<KeyVal>.new();
+        mut positional = List<String>.new();
+        mut help_req = false;
+        mut after_dashdash = false;
+
+        let n = argv.len();
+        mut i = 1;
+        while i < n {
+            let tok = argv[i].clone();
+            if after_dashdash {
+                positional.push(move tok);
+                i += 1;
+                continue;
+            }
+            if tok == "--" {
+                after_dashdash = true;
+                i += 1;
+                continue;
+            }
+            if tok == "--help" || tok == "-h" {
+                help_req = true;
+                i += 1;
+                continue;
+            }
+            if tok.starts_with("--") && tok.len() > 2 {
+                let body = tok.slice(Span.new(2, tok.len() - 2));
+                let eq = find_eq_index(body);
+                mut name = body.clone();
+                mut has_inline_val = false;
+                mut inline_val = "";
+                if eq >= 0 {
+                    name = body.slice(Span.new(0, eq));
+                    inline_val = body.slice(Span.new(eq + 1, body.len() - (eq + 1)));
+                    has_inline_val = true;
+                }
+                let spec_idx = self.find_long(name);
+                if spec_idx < 0 {
+                    return Err("unknown option '--" + name + "'");
+                }
+                if self.specs[spec_idx].takes_value {
+                    if has_inline_val {
+                        options.push(KeyVal { key: name, val: inline_val });
+                    } else {
+                        if i + 1 >= n {
+                            return Err("option '--" + name + "' requires a value");
+                        }
+                        i += 1;
+                        options.push(KeyVal { key: name, val: argv[i].clone() });
+                    }
+                } else {
+                    if has_inline_val {
+                        return Err("flag '--" + name + "' does not take a value");
+                    }
+                    flags.push(move name);
+                }
+                i += 1;
+                continue;
+            }
+            if tok.starts_with("-") && tok.len() > 1 {
+                // Short flag(s) or short option: `-v`, `-vf`, `-p 8080`, `-p=8080`
+                let body = tok.slice(Span.new(1, tok.len() - 1));
+                let eq = find_eq_index(body);
+                if eq == 1 {
+                    let ch = body.slice(Span.new(0, 1));
+                    let val = body.slice(Span.new(2, body.len() - 2));
+                    let spec_idx = self.find_short(ch);
+                    if spec_idx < 0 {
+                        return Err("unknown option '-" + ch + "'");
+                    }
+                    if !self.specs[spec_idx].takes_value {
+                        return Err("flag '-" + ch + "' does not take a value");
+                    }
+                    options.push(KeyVal {
+                        key: self.specs[spec_idx].long_name.clone(),
+                        val: val,
+                    });
+                    i += 1;
+                    continue;
+                }
+                let blen = body.len();
+                mut j = 0;
+                while j < blen {
+                    let ch = String.from_byte(body.byte_at(j));
+                    if ch == "h" {
+                        help_req = true;
+                        j += 1;
+                        continue;
+                    }
+                    let spec_idx = self.find_short(ch);
+                    if spec_idx < 0 {
+                        return Err("unknown option '-" + ch + "'");
+                    }
+                    if self.specs[spec_idx].takes_value {
+                        if j + 1 < blen {
+                            // Attached value, e.g. `-p8080`
+                            let rest = body.slice(Span.new(j + 1, blen - (j + 1)));
+                            options.push(KeyVal {
+                                key: self.specs[spec_idx].long_name.clone(),
+                                val: rest,
+                            });
+                            break;
+                        }
+                        if i + 1 >= n {
+                            return Err("option '-" + ch + "' requires a value");
+                        }
+                        i += 1;
+                        options.push(KeyVal {
+                            key: self.specs[spec_idx].long_name.clone(),
+                            val: argv[i].clone(),
+                        });
+                        break;
+                    } else {
+                        flags.push(self.specs[spec_idx].long_name.clone());
+                    }
+                    j += 1;
+                }
+                i += 1;
+                continue;
+            }
+            positional.push(move tok);
+            i += 1;
+        }
+
+        // Apply defaults & check required options (unless --help was requested)
+        if !help_req {
+            let sn = self.specs.len();
+            mut s = 0;
+            while s < sn {
+                if self.specs[s].takes_value {
+                    let key = self.specs[s].long_name.clone();
+                    mut found = false;
+                    mut k = 0;
+                    while k < options.len() {
+                        if options[k].key == key {
+                            found = true;
+                            break;
+                        }
+                        k += 1;
+                    }
+                    if !found {
+                        if self.specs[s].required {
+                            return Err("missing required option '--" + key + "'");
+                        }
+                        if self.specs[s].has_default {
+                            options.push(KeyVal {
+                                key: key,
+                                val: self.specs[s].default_val.clone(),
+                            });
+                        }
+                    }
+                }
+                s += 1;
+            }
+        }
+
+        return Ok(Matches {
+            program: prog,
+            help_requested: help_req,
+            flags: flags,
+            options: options,
+            positional: positional,
+        });
+    }
+}

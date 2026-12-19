@@ -31,7 +31,8 @@ Noor checks aliasing at **place-path granularity** (`root.field_a[i].field_b`), 
 - Multiple `in` borrows of the same place are allowed.
 - Disjoint `mut` borrows on the same root struct (`level_up(mut u.profile.age, mut u.level)`) are allowed.
 - Overlapping `mut` borrows in the same call (`mut u.a, mut u.a`, or `mut u, mut u.a`, or `mut` + `in` on overlapping paths) are rejected at compile time.
-- Dynamic slice/container element pairs use runtime-checked helpers:
+- Dynamic slice/container element pairs and scoped projections:
+  - `with v = map[k] { ... }` / `with mut v = map[k] { ... }` and `with v = pool[h] { ... }` / `with mut v = pool[h] { ... }` borrow a container entry in-place as `const T *` / `T * restrict` without cloning, while prohibiting container mutation or overlapping borrows inside the block.
   - `list.with_pair_mut(i, j, fun(mut a, mut b) { ... })`
   - `pool.with_pair_mut(h1, h2, fun(mut a, mut b) { ... })`
   These panic safely if `i == j` / `h1 == h2` or on out-of-bounds / stale handles.
@@ -56,6 +57,7 @@ Every owned local has an initialization state tracked per control-flow path: `Ow
 - Callback types are allowed **only as function parameters** — they cannot be stored in variables, structs, enums, or containers, or returned from functions.
 - Callbacks may capture outer variables by `in` or `mut` borrow, and **cannot move** captured outer non-`Copy` variables.
 - Captured places participate in the same call-site aliasing check across sibling and nested callbacks.
+- **Storable Zero-Copy Views (`BytesView`, `StrView`):** When you need to store or return slices across functions or `task fun` boundaries without `'a` lifetimes, `std/bytes` provides `BytesView` (`Shared<ByteBuf>` + `{ start, len }`) and `StrView` (`Shared<String>` + `{ start, len }`) with bounds-checked `.subview(...)` and `.to_string()`.
 
 ---
 

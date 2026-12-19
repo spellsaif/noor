@@ -11,7 +11,7 @@ impl Parser {
         Ok(Block { statements })
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt, String> {
+    pub(super) fn parse_stmt(&mut self) -> Result<Stmt, String> {
         match self.peek().kind {
             TokenKind::Let => self.parse_binding_stmt(false),
             TokenKind::Mut => self.parse_binding_stmt(true),
@@ -57,8 +57,7 @@ impl Parser {
             _ => {
                 let span = self.span();
                 let expr = self.parse_expr()?;
-                if let Some(op) = self.current_assign_op() {
-                    self.advance();
+                if let Some(op) = self.consume_assign_op() {
                     let value = self.parse_expr()?;
                     self.expect(&TokenKind::Semicolon, "';'")?;
                     Ok(Stmt::Assign {
@@ -75,16 +74,27 @@ impl Parser {
         }
     }
 
-    fn current_assign_op(&self) -> Option<AssignOp> {
-        match self.peek().kind {
-            TokenKind::Equal => Some(AssignOp::Assign),
-            TokenKind::PlusEqual => Some(AssignOp::AddAssign),
-            TokenKind::MinusEqual => Some(AssignOp::SubAssign),
-            TokenKind::StarEqual => Some(AssignOp::MulAssign),
-            TokenKind::SlashEqual => Some(AssignOp::DivAssign),
-            TokenKind::PercentEqual => Some(AssignOp::ModAssign),
-            _ => None,
+    pub(super) fn consume_assign_op(&mut self) -> Option<AssignOp> {
+        if self.is_adjacent_shr_assign() {
+            self.advance();
+            self.advance();
+            return Some(AssignOp::ShrAssign);
         }
+        let op = match self.peek().kind {
+            TokenKind::Equal => AssignOp::Assign,
+            TokenKind::PlusEqual => AssignOp::AddAssign,
+            TokenKind::MinusEqual => AssignOp::SubAssign,
+            TokenKind::StarEqual => AssignOp::MulAssign,
+            TokenKind::SlashEqual => AssignOp::DivAssign,
+            TokenKind::PercentEqual => AssignOp::ModAssign,
+            TokenKind::AmpEqual => AssignOp::BitAndAssign,
+            TokenKind::PipeEqual => AssignOp::BitOrAssign,
+            TokenKind::CaretEqual => AssignOp::BitXorAssign,
+            TokenKind::LessLessEqual => AssignOp::ShlAssign,
+            _ => return None,
+        };
+        self.advance();
+        Some(op)
     }
 
     fn parse_binding_stmt(&mut self, mutable: bool) -> Result<Stmt, String> {
@@ -222,13 +232,12 @@ impl Parser {
     fn parse_with_stmt(&mut self) -> Result<Stmt, String> {
         let span = self.span();
         self.advance(); // consume `with`
-        if self.peek().kind == TokenKind::Mut {
-            let t = self.peek();
-            return Err(format!(
-                "line {}, col {}: `with` binding does not use `mut`; write `with <name> = ...`",
-                t.line, t.col
-            ));
-        }
+        let is_mut = if self.peek().kind == TokenKind::Mut {
+            self.advance();
+            true
+        } else {
+            false
+        };
         let (var_name, _) = self.expect_ident("binding name after 'with'")?;
         self.expect(&TokenKind::Equal, "'=' after `with` binding name")?;
         let init = self.parse_expr_with_struct(false)?;
@@ -236,6 +245,7 @@ impl Parser {
         Ok(Stmt::With {
             init,
             var_name,
+            is_mut,
             body,
             span,
         })
@@ -271,7 +281,7 @@ impl Parser {
         Ok(Stmt::Match { expr, arms, span })
     }
 
-    fn parse_pattern(&mut self) -> Result<Pattern, String> {
+    pub(super) fn parse_pattern(&mut self) -> Result<Pattern, String> {
         let first = self.parse_pattern_atom()?;
         if self.peek().kind != TokenKind::Pipe {
             return Ok(first);

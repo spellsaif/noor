@@ -537,12 +537,44 @@ fn pkg_cache_root() -> Result<PathBuf, String> {
     Ok(PathBuf::from(home).join(".noor").join("pkg"))
 }
 
+pub(crate) fn validate_dep_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(format!(
+            "invalid dependency name '{name}': must be non-empty ASCII [A-Za-z0-9_-] without path separators"
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_git_arg(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.starts_with('-') || value.contains(' ') {
+        return Err(format!(
+            "invalid git {label} '{value}': must be non-empty and must not start with '-'"
+        ));
+    }
+    Ok(())
+}
+
 fn fetch_or_use_git_dep(
     name: &str,
     url: &str,
     tag: Option<&str>,
     rev: Option<&str>,
 ) -> Result<(PathBuf, String), String> {
+    validate_dep_name(name)?;
+    validate_git_arg("url", url)?;
+    if let Some(t) = tag {
+        validate_git_arg("tag", t)?;
+    }
+    if let Some(r) = rev {
+        validate_git_arg("rev", r)?;
+    }
     let cache_root = pkg_cache_root()?;
     fs::create_dir_all(&cache_root)
         .map_err(|e| format!("failed to create '{}': {e}", cache_root.display()))?;
@@ -556,7 +588,7 @@ fn fetch_or_use_git_dep(
         if let Some(t) = tag {
             cmd.args(["--depth", "1", "--branch", t]);
         }
-        cmd.arg(url).arg(&dest);
+        cmd.arg("--").arg(url).arg(&dest);
         let status = cmd
             .status()
             .map_err(|e| format!("failed to run git clone for '{name}': {e}"))?;
@@ -739,7 +771,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in padded.chunks_exact(64) {
+    for chunk in padded.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -832,5 +864,22 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn rejects_manifest_git_flag_injection_and_path_traversal() {
+        assert!(validate_dep_name("good_dep-1").is_ok());
+        assert!(validate_dep_name("").is_err());
+        assert!(validate_dep_name(".").is_err());
+        assert!(validate_dep_name("..").is_err());
+        assert!(validate_dep_name("../evil").is_err());
+        assert!(validate_dep_name("a/b").is_err());
+        assert!(validate_dep_name("a\\b").is_err());
+
+        assert!(validate_git_arg("url", "https://example.com/repo.git").is_ok());
+        assert!(validate_git_arg("url", "--upload-pack=touch /tmp/pwn").is_err());
+        assert!(validate_git_arg("tag", "-v1.0").is_err());
+        assert!(validate_git_arg("rev", "--orphan").is_err());
+        assert!(validate_git_arg("rev", "").is_err());
     }
 }

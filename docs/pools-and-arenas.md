@@ -11,7 +11,7 @@ When building graphs, ASTs, compilers, or game entities without `'a` lifetimes o
 - `Handle<T>` is an 8-byte `Copy` handle with a generation tag. Stale handle access triggers a deterministic runtime panic rather than use-after-free.
 - Generation `0` is reserved, so `Option<Handle<T>>` (`Handle<T>?`) niche-packs into the exact same 8 bytes.
 - Linear iteration (`for mut node in pool`) walks the dense `values[]` array directly with zero generation checks.
-- **API:** `Pool<T>.new()`, `.len()`, `.insert(val)`, `.remove(h)`, `.get(h)` (`Option<T>` for `Copy` `T`), `pool[h]`, `.with(h, fun(v) { ... })`, `.with_mut(h, fun(mut v) { ... })`, `.with_pair_mut(h1, h2, fun(mut a, mut b) { ... })`.
+- **API:** `Pool<T>.new()`, `.len()`, `.is_empty()`, `.insert(val)`, `.remove(h)`, `.get(h)` / `.try_get(h)` (`Option<T>` for `Copy` `T`), `pool[h]`, `with [mut] v = pool[h] { ... }`, `.with(h, fun(v) { ... })`, `.with_mut(h, fun(mut v) { ... })`, `.with_pair_mut(h1, h2, fun(mut a, mut b) { ... })`.
 
 ```noor
 struct Node {
@@ -71,3 +71,5 @@ fun main() {
     println(source.slice(ident)); // "x"
 }
 ```
+
+For slices that need to be stored in structs or returned from `task fun`, use `BytesView` and `StrView` from `std/bytes` (backed by `Shared<ByteBuf>` / `Shared<String>` + `{ start, len }`).

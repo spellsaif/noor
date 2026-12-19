@@ -497,6 +497,14 @@ pub struct TypedMatchArm {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct TypedMatchExprArm {
+    pub pattern: TypedPattern,
+    pub guard: Option<TypedExpr>,
+    pub stmts: Vec<TypedStmt>,
+    pub value: Option<TypedExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum TypedPattern {
     Wildcard,
     Binding {
@@ -576,6 +584,11 @@ pub enum TypedExprKind {
         list: Box<TypedExpr>,
         option_enum: EnumId,
     },
+    ListTryGet {
+        list: Box<TypedExpr>,
+        index: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
     ListSwap {
         list: Box<TypedExpr>,
         i: Box<TypedExpr>,
@@ -617,6 +630,15 @@ pub enum TypedExprKind {
         expr: Box<TypedExpr>,
         fallback: Box<TypedExpr>,
         enum_id: EnumId,
+    },
+    IfExpr {
+        cond: Box<TypedExpr>,
+        then_expr: Box<TypedExpr>,
+        else_expr: Box<TypedExpr>,
+    },
+    MatchExpr {
+        expr: Box<TypedExpr>,
+        arms: Vec<TypedMatchExprArm>,
     },
     Call {
         c_callee: String,
@@ -663,11 +685,20 @@ pub enum TypedExprKind {
         s: Box<TypedExpr>,
         span: Box<TypedExpr>,
     },
+    StringTrySlice {
+        s: Box<TypedExpr>,
+        span: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
     StringContains {
         s: Box<TypedExpr>,
         arg: Box<TypedExpr>,
     },
     StringStartsWith {
+        s: Box<TypedExpr>,
+        arg: Box<TypedExpr>,
+    },
+    StringCompare {
         s: Box<TypedExpr>,
         arg: Box<TypedExpr>,
     },
@@ -724,6 +755,11 @@ pub enum TypedExprKind {
     MapLen {
         expr: Box<TypedExpr>,
     },
+    MapKeys {
+        map: Box<TypedExpr>,
+        map_id: MapId,
+        list_id: ListId,
+    },
     MapContains {
         map: Box<TypedExpr>,
         key: Box<TypedExpr>,
@@ -734,6 +770,11 @@ pub enum TypedExprKind {
         val: Box<TypedExpr>,
     },
     MapRemove {
+        map: Box<TypedExpr>,
+        key: Box<TypedExpr>,
+        option_enum: EnumId,
+    },
+    MapTryGet {
         map: Box<TypedExpr>,
         key: Box<TypedExpr>,
         option_enum: EnumId,
@@ -777,6 +818,11 @@ pub enum TypedExprKind {
     PoolGet {
         pool: Box<TypedExpr>,
         handle: Box<TypedExpr>,
+    },
+    PoolTryGet {
+        pool: Box<TypedExpr>,
+        handle: Box<TypedExpr>,
+        option_enum: EnumId,
     },
     PoolWith {
         pool: Box<TypedExpr>,
@@ -883,6 +929,7 @@ pub enum TypedExprKind {
     ChannelRecv {
         channel: Box<TypedExpr>,
         option_enum: EnumId,
+        non_blocking: bool,
     },
     ChannelClose {
         channel: Box<TypedExpr>,
@@ -897,6 +944,10 @@ pub enum TypedExprKind {
     ReceiverRecv {
         receiver: Box<TypedExpr>,
         option_enum: EnumId,
+        non_blocking: bool,
+    },
+    Print {
+        arg: Box<TypedExpr>,
     },
     Println {
         arg: Box<TypedExpr>,
@@ -944,6 +995,18 @@ pub enum TypedExprKind {
     },
     IntToString {
         expr: Box<TypedExpr>,
+    },
+    UIntToString {
+        expr: Box<TypedExpr>,
+    },
+    FloatToString {
+        expr: Box<TypedExpr>,
+    },
+    BoolToString {
+        expr: Box<TypedExpr>,
+    },
+    StringFromByte {
+        byte: Box<TypedExpr>,
     },
     ExternCall {
         name: String,

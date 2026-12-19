@@ -181,9 +181,26 @@ fn rejects_loop_moves_and_moving_borrowed_bindings() {
     );
 
     assert_compile_fails(
-        "move out of `match` on borrowed `in` param",
+        "move out of borrowed payload from `match` on `in` param",
         r#"
         fun inspect(in opt: Option<String>) {
+            match opt {
+                case Some(s) {
+                    let stolen = s;
+                    println(stolen);
+                }
+                case None {}
+            }
+        }
+        fun main() {}
+        "#,
+        "cannot move out of borrowed",
+    );
+
+    assert_compile_fails(
+        "move out of `match` on borrowed `mut` param",
+        r#"
+        fun inspect(mut opt: Option<String>) {
             match opt {
                 case Some(s) { println(s); }
                 case None {}
@@ -1674,3 +1691,836 @@ fn rejects_invalid_optional_sugar() {
 
 
 
+
+
+#[test]
+fn asan_async_cancellation_after_full_and_partial_move() {
+    let out = compile_and_run_with_sanitizer(
+        r#"
+            struct Pair {
+                a: String,
+                b: String,
+            }
+
+            fun sink(move s: String) Int {
+                return s.len();
+            }
+
+            task fun slow_after_moves() {
+                let s = "heap-string-moved-before-cancel-1234567890".clone();
+                let p = Pair {
+                    a: "pair-field-a-moved-before-cancel-1234567890".clone(),
+                    b: "pair-field-b-still-live-at-cancel-1234567890".clone(),
+                };
+                let n1 = sink(move s);
+                let n2 = sink(move p.a);
+                wait Task.sleep_ms(500);
+                println(n1 + n2 + p.b.len());
+            }
+
+            task fun fast() {
+                wait Task.yield_now();
+            }
+
+            task fun run_select() Int {
+                return wait Task.select(slow_after_moves(), fast());
+            }
+
+            fun main() {
+                let r = Task.run(run_select());
+                println(r);
+            }
+        "#,
+        "-fsanitize=address,undefined",
+    );
+    assert!(
+        out.status.success(),
+        "async_cancel_after_move failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "1\n");
+}
+
+#[test]
+fn asan_async_tail_task_spawn_not_leaked() {
+    let out = compile_and_run_with_sanitizer(
+        r#"
+            task fun child(move ch: Channel<Int>) {
+                let msg = "child-heap-string-must-run-and-drop-cleanly".clone();
+                wait Task.yield_now();
+                ch.send(msg.len());
+            }
+
+            task fun parent(move ch: Channel<Int>) {
+                Task.spawn(child(ch.clone()));
+            }
+
+            task fun driver() Int {
+                let ch: Channel<Int> = Channel.new();
+                Task.spawn(parent(ch.clone()));
+                wait Task.yield_now();
+                wait Task.yield_now();
+                wait Task.yield_now();
+                match ch.try_recv() {
+                    case Some(v) { return v; }
+                    case None { return -1; }
+                }
+            }
+
+            fun main() {
+                println(Task.run(driver()));
+            }
+        "#,
+        "-fsanitize=address,undefined",
+    );
+    assert!(
+        out.status.success(),
+        "async_tail_task_spawn failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "43\n");
+}
+
+#[test]
+fn asan_ubsan_wrapping_int_overflow_and_saturating_float_casts() {
+    let out = compile_and_run_with_sanitizer(
+        r#"
+            fun main() {
+                let max_i = 9223372036854775807;
+                let min_i = -9223372036854775807 - 1;
+                let wrap_add = max_i + 1;
+                let wrap_sub = min_i - 1;
+                let wrap_neg = -min_i;
+                mut acc = max_i;
+                acc += 1;
+
+                println(wrap_add == min_i);
+                println(wrap_sub == max_i);
+                println(wrap_neg == min_i);
+                println(acc == min_i);
+
+                let big = 1e30;
+                let neg_big = -1e30;
+                let nan = 0.0 / 0.0;
+                let tiny = 1.5e-3;
+                let sci = 2E+4;
+
+                println((big as Int) == max_i);
+                println((neg_big as Int) == min_i);
+                println((nan as Int) == 0);
+                println((big as Int32) == (2147483647 as Int32));
+                println((neg_big as Int32) == ((-2147483647 - 1) as Int32));
+                println((-5.0 as UInt64) == (0 as UInt64));
+                println((big as UInt8) == (255 as UInt8));
+                println(tiny > 0.001 && tiny < 0.002);
+                println((sci as Int) == 20000);
+            }
+        "#,
+        "-fsanitize=address,undefined",
+    );
+    assert!(
+        out.status.success(),
+        "ubsan_wrapping_and_saturating failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"
+    );
+}
+
+#[test]
+fn runtime_panics_safely_on_div_by_zero_and_int_min_div_neg1() {
+    for (name, body, expected_msg) in [
+        (
+            "div_by_zero",
+            "let a = 10; let b = 0; println(a / b);",
+            "integer division by zero",
+        ),
+        (
+            "mod_by_zero",
+            "let a = 10; let b = 0; println(a % b);",
+            "integer modulo by zero",
+        ),
+        (
+            "int_min_div_neg1",
+            "let a = -9223372036854775807 - 1; let b = -1; println(a / b);",
+            "integer division overflow",
+        ),
+        (
+            "int_min_mod_neg1",
+            "let a = -9223372036854775807 - 1; let b = -1; println(a % b);",
+            "integer modulo overflow",
+        ),
+    ] {
+        let src = format!("fun main() {{\n    {body}\n}}\n");
+        let out = compile_and_run_with_sanitizer(&src, "-fsanitize=address,undefined");
+        assert!(!out.status.success(), "{name} should have panicked");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains(expected_msg),
+            "{name} expected '{expected_msg}', got:\n{combined}"
+        );
+    }
+}
+
+#[test]
+fn asan_ubsan_hex_binary_literals_and_bitwise_ops() {
+    let src = r#"
+        fun main() {
+            // Hex, binary, octal, and underscore literals
+            println(0xFF);
+            println(0xDEAD_BEEF);
+            println(0b1010_0101);
+            println(0o755);
+
+            // Bitwise ops & precedence (binds tighter than == / !=)
+            let flags = 0b1101;
+            println(flags & 0b0100 != 0);
+            println(flags & 0b0010 == 0);
+            println((0x0F | 0xF0) == 0xFF);
+            println((0b1010 ^ 0b1100) == 0b0110);
+            println((~0) == -1);
+            println((1 << 10) == 1024);
+            println((1024 >> 3) == 128);
+
+            // UB-safe signed shifts (negative arithmetic right shift & shift into sign bit)
+            println((-16 >> 2) == -4);
+            println((-1 >> 5) == -1);
+            let sign_bit = 1 << 63;
+            println(sign_bit < 0);
+
+            // Sized unsigned/signed integers
+            let byte: UInt8 = 0b1010_0101;
+            println(((~byte) as Int) == 0b0101_1010);
+            println((((byte >> 4) & 0x0F) as Int) == 0b1010);
+            println((((byte << 4) >> 4) as Int) == 0b0101);
+
+            // Compound bitwise assignments
+            mut v = 0b0011;
+            v |= 0b1100;
+            v &= 0b1010;
+            v ^= 0b0011;
+            v <<= 2;
+            v >>= 1;
+            println(v == 0b10010);
+
+            // Nested generics (`>>`) still parse cleanly alongside `>>` shift!
+            let nested: Option<List<Int>> = Some([16, 32]);
+            match nested {
+                case Some(xs) {
+                    println((xs[1] >> 2) == 8);
+                }
+                case None {
+                    println(false);
+                }
+            }
+        }
+    "#;
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        concat!(
+            "255\n",
+            "3735928559\n",
+            "165\n",
+            "493\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+            "true\n",
+        )
+    );
+
+    // Out-of-range shift panics safely instead of C UB
+    let out_oob = compile_and_run_asan(
+        r#"
+            fun main() {
+                let s = 64;
+                println(1 << s);
+            }
+        "#,
+    );
+    assert!(!out_oob.status.success());
+    assert!(
+        String::from_utf8_lossy(&out_oob.stdout).contains("noor panic: shift amount out of range"),
+        "unexpected stdout: {}",
+        String::from_utf8_lossy(&out_oob.stdout)
+    );
+
+    // Bitwise operators reject non-integer types cleanly
+    assert_compile_fails(
+        "bitwise AND on Float rejected",
+        "fun main() { let _x = 1.5 & 2.5; }",
+        "bitwise operator requires integer type",
+    );
+    assert_compile_fails(
+        "bitwise NOT on Bool rejected",
+        "fun main() { let _x = ~true; }",
+        "unary '~' requires integer type",
+    );
+}
+
+#[test]
+fn asan_string_interpolation_format_and_print() {
+    let src = r#"
+        struct Point { x: Int, y: Int, }
+
+        fun greet(name: String) String {
+            return "hi {name}";
+        }
+
+        fun main() {
+            // 1. Plain string interpolation (no prefix needed)
+            let name = "Noor";
+            let version = 1;
+            let pi = 3.5;
+            let ready = true;
+            let done = false;
+            println("Hello {name} v{version} ({pi}, {ready}, {done})");
+
+            // 2. Heap string (>23 bytes) is borrowed, not moved — usable afterwards
+            let long_str = "this is definitely a heap-allocated string in Noor!";
+            let solo = "{long_str}";
+            let wrapped = "prefix: {long_str} | len={long_str.len()}";
+            println(solo);
+            println(wrapped);
+            println(long_str);
+
+            // 3. Sized signed/unsigned integers and Float32
+            let neg: Int = -42;
+            let i32v: Int32 = -7 as Int32;
+            let u8v: UInt8 = 255 as UInt8;
+            let u64_big: UInt64 = (1 as UInt64) << 63;
+            let f32v: Float32 = 2.5 as Float32;
+            println("{neg},{i32v},{u8v},{u64_big},{f32v}");
+
+            // 4. Arbitrary expressions + nested interpolated strings
+            let p = Point { x: 10, y: 20 };
+            println("sum={p.x + p.y * 2} call={greet(name)} nested={"[{name}:{p.x}]"}");
+
+            // 5. Escaped braces and standard escapes
+            println("{{json: {version}}}\t\"ok\"");
+
+            // 6. Positional format placeholders in println and print
+            println("name: {}, v: {}, ok: {}", name, version, ready);
+            println("mixed: user={name}, score={}, next={version + 1}", 99);
+
+            // 7. Backtick raw strings (JSON, backslashes, multi-line, empty)
+            let raw_json = `{"lang": "noor", "v": {version}}`;
+            let raw_path = `C:\Users\noor\file.txt`;
+            let raw_multi = `row1
+row2`;
+            let raw_empty = ``;
+            println(raw_json);
+            println(raw_path);
+            println(raw_multi);
+            println("raw_empty={}", raw_empty.len());
+
+            // 8. print() without newline + empty println()
+            print("A");
+            print("-");
+            print(123);
+            print(" {} {}", "B", true);
+            println();
+            println("done");
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        concat!(
+            "Hello Noor v1 (3.5, true, false)\n",
+            "this is definitely a heap-allocated string in Noor!\n",
+            "prefix: this is definitely a heap-allocated string in Noor! | len=51\n",
+            "this is definitely a heap-allocated string in Noor!\n",
+            "-42,-7,255,9223372036854775808,2.5\n",
+            "sum=50 call=hi Noor nested=[Noor:10]\n",
+            "{json: 1}\t\"ok\"\n",
+            "name: Noor, v: 1, ok: true\n",
+            "mixed: user=Noor, score=99, next=2\n",
+            "{\"lang\": \"noor\", \"v\": {version}}\n",
+            "C:\\Users\\noor\\file.txt\n",
+            "row1\nrow2\n",
+            "raw_empty=0\n",
+            "A-123 B true\n",
+            "done\n",
+        )
+    );
+
+    // Compile-time error cases
+    assert_compile_fails(
+        "standalone empty {} rejected outside print/println",
+        r#"fun main() { let _s = "bad {}"; }"#,
+        "only valid in `print` or `println`",
+    );
+    assert_compile_fails(
+        "print with 0 args rejected",
+        r#"fun main() { print(); }"#,
+        "at least 1 argument",
+    );
+    assert_compile_fails(
+        "placeholder count mismatch (too many args)",
+        r#"fun main() { println("{}", 1, 2); }"#,
+        "1 '{}' placeholder(s), but 2 argument(s)",
+    );
+    assert_compile_fails(
+        "placeholder count mismatch (too few args)",
+        r#"fun main() { println("{} {}", 1); }"#,
+        "2 '{}' placeholder(s), but 1 argument(s)",
+    );
+    assert_compile_fails(
+        "unclosed brace in string rejected",
+        r#"fun main() { let x = 1; let _s = "bad {x"; }"#,
+        "unclosed",
+    );
+    assert_compile_fails(
+        "unmatched closing brace in string rejected",
+        r#"fun main() { let _s = "bad }"; }"#,
+        "unmatched",
+    );
+    assert_compile_fails(
+        "unformattable struct in string interpolation rejected",
+        r#"struct S { a: Int, } fun main() { let v = S { a: 1 }; let _s = "{v}"; }"#,
+        "cannot interpolate type",
+    );
+    assert_compile_fails(
+        "unformattable struct in positional println rejected",
+        r#"struct S { a: Int, } fun main() { let v = S { a: 1 }; println("{}", v); }"#,
+        "cannot interpolate type",
+    );
+    assert_compile_fails(
+        "unterminated backtick raw string rejected",
+        r#"fun main() { let _s = `no closing tick; }"#,
+        "unterminated raw string",
+    );
+}
+
+#[test]
+fn asan_top_level_consts_and_if_expressions() {
+    let src = r#"
+        const MAX_RETRIES = 3;
+        const DOUBLE_MAX = MAX_RETRIES * 2 + 1;
+        const PORT: UInt16 = 8080;
+        const MASK: UInt32 = (1 as UInt32 << 8 as UInt32) - (1 as UInt32);
+        const BIG_U64: UInt64 = (1 as UInt64) << (63 as UInt64);
+        const RATE: Float = 2.5;
+        const DEBUG = true;
+        const APP_NAME = "noor" + "-lang";
+
+        struct Res { id: Int, text: String, }
+        impl Res {
+            fun drop(mut self) {
+                println("drop:{}", self.id);
+            }
+        }
+
+        fun classify(n: Int) String {
+            return if n < 0 { "neg" } else if n == 0 { "zero" } else { "pos" };
+        }
+
+        fun main() {
+            // 1. Top-level consts
+            println("{MAX_RETRIES},{DOUBLE_MAX},{PORT},{MASK},{BIG_U64},{RATE},{DEBUG},{APP_NAME}");
+
+            // Local variable can shadow a const cleanly
+            let MAX_RETRIES = 99;
+            println("shadow={MAX_RETRIES}");
+
+            // 2. if / else if / else as expressions
+            let s1 = classify(-5);
+            let s2 = classify(0);
+            let s3 = classify(7);
+            println("{s1},{s2},{s3}");
+
+            // 3. Heap String (>23 bytes) returned from if expression (both owned & temporary)
+            let ok = true;
+            let picked = if ok {
+                "a long heap-allocated string from the then branch!"
+            } else {
+                "a long heap-allocated string from the else branch!"
+            };
+            println(picked);
+
+            // Temporary if-expression passed directly to println must not leak
+            println(if !ok {
+                "unused branch long heap string over 23 bytes!!"
+            } else {
+                "temp else branch long heap string over 23 bytes!!"
+            });
+
+            // 4. Custom drop struct inside if expression (only winning branch constructed & dropped)
+            let r = if ok {
+                Res { id: 10, text: "heap-string-owned-by-resource-ten-over-23-bytes!" }
+            } else {
+                Res { id: 20, text: "heap-string-owned-by-resource-twenty-over-23-bytes!" }
+            };
+            println("res_id={}", r.id);
+
+            // 5. Nested if expression & inline inside string interpolation
+            let score = 85;
+            println("grade={if score >= 90 { "A" } else if score >= 80 { "B" } else { "C" }}");
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        concat!(
+            "3,7,8080,255,9223372036854775808,2.5,true,noor-lang\n",
+            "shadow=99\n",
+            "neg,zero,pos\n",
+            "a long heap-allocated string from the then branch!\n",
+            "temp else branch long heap string over 23 bytes!!\n",
+            "res_id=10\n",
+            "grade=B\n",
+            "drop:10\n",
+        )
+    );
+
+    // Compile-time error checks for const
+    assert_compile_fails(
+        "cyclic const rejected",
+        "const A = B + 1; const B = A + 1; fun main() {}",
+        "cyclic constant definition",
+    );
+    assert_compile_fails(
+        "non-const function call in const rejected",
+        "fun f() Int { return 1; } const X = f(); fun main() {}",
+        "compile-time constant",
+    );
+    assert_compile_fails(
+        "duplicate const rejected",
+        "const X = 1; const X = 2; fun main() {}",
+        "duplicate constant",
+    );
+    assert_compile_fails(
+        "out-of-range sized const rejected",
+        "const B: UInt8 = 300; fun main() {}",
+        "out of range",
+    );
+    assert_compile_fails(
+        "const division by zero rejected",
+        "const X = 10 / 0; fun main() {}",
+        "division by zero",
+    );
+
+    // Compile-time error checks for if expressions
+    assert_compile_fails(
+        "if expression non-Bool condition rejected",
+        "fun main() { let _x = if 1 { 2 } else { 3 }; }",
+        "condition must be Bool",
+    );
+    assert_compile_fails(
+        "if expression mismatched branch types rejected",
+        r#"fun main() { let _x = if true { 1 } else { "two" }; }"#,
+        "incompatible types",
+    );
+}
+
+#[test]
+fn asan_match_expressions_and_exhaustiveness() {
+    let src = r#"
+        enum Status {
+            Ok(String),
+            Redirect(Int),
+            Fail(Int, String),
+        }
+
+        struct Resource { id: Int, note: String, }
+        impl Resource {
+            fun drop(mut self) {
+                println("drop:{}", self.id);
+            }
+        }
+
+        fun http_label(code: Int) String {
+            return match code {
+                case 200 { "ok" }
+                case 404 | 410 { "missing" }
+                case n if n >= 500 { "server-err:{n}" }
+                case _ { "other:{code}" }
+            };
+        }
+
+        fun make_res_ok(flag: Bool) Result<String, String> {
+            return if flag {
+                Ok("a long heap-allocated success payload over 23 bytes!")
+            } else {
+                Err("a long heap-allocated failure payload over 23 bytes!")
+            };
+        }
+
+        fun main() {
+            // 1. Int match expression with OR patterns & guards
+            println("{},{},{},{}", http_label(200), http_label(404), http_label(410), http_label(503));
+            println(http_label(418));
+
+            // 2. Exhaustive Bool match expression (no wildcard required)
+            let b = true;
+            let b_str = match b {
+                case true { "yes" }
+                case false { "no" }
+            };
+            println("bool={b_str}");
+
+            // 3. String match expression (including heap string > 23 bytes)
+            let cmd = "a-very-long-command-name-that-exceeds-23-bytes";
+            let cmd_id = match cmd {
+                case "start" { 1 }
+                case "a-very-long-command-name-that-exceeds-23-bytes" { 2 }
+                case _ { 0 }
+            };
+            println("cmd={cmd_id}");
+
+            // 4. Moving heap String payload out of owned Result & temporary Option
+            let r1 = make_res_ok(true);
+            let msg1 = match r1 {
+                case Ok(s) { "OK:" + s }
+                case Err(e) { "ERR:" + e }
+            };
+            println(msg1);
+
+            // Temporary rvalue scrutinee + temporary match expression passed directly to println
+            println(match make_res_ok(false) {
+                case Ok(s) { "OK:" + s }
+                case Err(e) { "ERR:" + e }
+            });
+
+            let opt: Option<String> = Some("option-heap-string-that-is-well-over-23-bytes!!");
+            let unwrapped = match opt {
+                case Some(v) { v }
+                case None { "default-value" }
+            };
+            println(unwrapped);
+
+            // 5. Custom enum + custom drop() struct constructed only in winning arm
+            let st = Status.Fail(502, "upstream-gateway-timeout-heap-string-over-23-bytes");
+            let summary = match st {
+                case Status.Ok(body) { "ok:" + body }
+                case Status.Redirect(to) { "redir:{to}" }
+                case Status.Fail(code, reason) { "fail:{code}:{reason}" }
+            };
+            println(summary);
+
+            let res = match 2 {
+                case 1 { Resource { id: 101, note: "resource-one-heap-string-over-23-bytes!!" } }
+                case 2 { Resource { id: 202, note: "resource-two-heap-string-over-23-bytes!!" } }
+                case _ { Resource { id: 303, note: "resource-three-heap-string-over-23-bytes!!" } }
+            };
+            println("res_id={}", res.id);
+
+            // 6. Nested match expression inside string interpolation
+            let tier = 2;
+            println("tier={match tier { case 1 { "gold" } case 2 | 3 { "silver" } case _ { "bronze" } }}");
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        concat!(
+            "ok,missing,missing,server-err:503\n",
+            "other:418\n",
+            "bool=yes\n",
+            "cmd=2\n",
+            "OK:a long heap-allocated success payload over 23 bytes!\n",
+            "ERR:a long heap-allocated failure payload over 23 bytes!\n",
+            "option-heap-string-that-is-well-over-23-bytes!!\n",
+            "fail:502:upstream-gateway-timeout-heap-string-over-23-bytes\n",
+            "res_id=202\n",
+            "tier=silver\n",
+            "drop:202\n",
+        )
+    );
+
+    // Compile-time error checks for match expressions
+    assert_compile_fails(
+        "empty match expression rejected",
+        "fun main() { let x = 1; let _y = match x {}; }",
+        "at least one",
+    );
+    assert_compile_fails(
+        "non-exhaustive Int match expression rejected",
+        "fun main() { let x = 1; let _y = match x { case 1 { 10 } }; }",
+        "non-exhaustive",
+    );
+    assert_compile_fails(
+        "non-exhaustive Bool match expression rejected",
+        "fun main() { let b = true; let _y = match b { case true { 1 } }; }",
+        "non-exhaustive",
+    );
+    assert_compile_fails(
+        "non-exhaustive enum match expression rejected",
+        r#"
+            enum Color { Red, Green, Blue }
+            fun main() {
+                let c = Color.Red;
+                let _n = match c {
+                    case Color.Red { 1 }
+                    case Color.Green { 2 }
+                };
+            }
+        "#,
+        "non-exhaustive",
+    );
+    assert_compile_fails(
+        "unreachable arm in match expression rejected",
+        "fun main() { let x = 1; let _y = match x { case _ { 1 } case 2 { 2 } }; }",
+        "unreachable",
+    );
+    assert_compile_fails(
+        "non-Bool guard in match expression rejected",
+        "fun main() { let x = 1; let _y = match x { case n if n { 1 } case _ { 2 } }; }",
+        "Bool",
+    );
+    assert_compile_fails(
+        "mismatched arm types in match expression rejected",
+        r#"fun main() { let x = 1; let _y = match x { case 1 { 10 } case _ { "ten" } }; }"#,
+        "incompatible types",
+    );
+}
+
+#[test]
+fn asan_nested_enum_exhaustiveness_and_block_match_expr() {
+    let src = r#"
+        enum Pair {
+            Both(Bool, Option<Int>),
+            Empty,
+        }
+
+        struct Guard { id: Int, tag: String, }
+        impl Guard {
+            fun drop(mut self) {
+                println("drop:{}", self.id);
+            }
+        }
+
+        fun unwrap_port(move r: Result<Option<Int>, String>) Int {
+            let outer = Guard { id: 1, tag: "outer-heap-string-over-23-bytes!!" };
+            let port = match r {
+                case Ok(Some(p)) {
+                    let bonus = "temp-heap-string-inside-arm-over-23-bytes!!";
+                    p + bonus.len() - bonus.len()
+                }
+                case Ok(None) { 8080 }
+                case Err(e) {
+                    println("early-err:{e}");
+                    return -1;
+                }
+            };
+            println("kept-guard:{}", outer.id);
+            return port;
+        }
+
+        fun check_nested_bool(r: Result<Option<Bool>, Int>) String {
+            return match r {
+                case Ok(Some(true)) { "yes" }
+                case Ok(Some(false)) { "no" }
+                case Ok(None) { "none" }
+                case Err(code) { "err:{code}" }
+            };
+        }
+
+        fun check_pair(p: Pair) Int {
+            return match p {
+                case Pair.Both(true, Some(n)) { n }
+                case Pair.Both(true, None) { 0 }
+                case Pair.Both(false, _) { -1 }
+                case Pair.Empty { -2 }
+            };
+        }
+
+        fun main() {
+            println("p1={}", unwrap_port(Ok(Some(9000))));
+            println("p2={}", unwrap_port(Ok(None)));
+            println("p3={}", unwrap_port(Err("bad-port-heap-string-over-23-bytes!!")));
+
+            println(check_nested_bool(Ok(Some(true))));
+            println(check_nested_bool(Ok(Some(false))));
+            println(check_nested_bool(Ok(None)));
+            println(check_nested_bool(Err(42)));
+
+            println("pair={},{},{}", check_pair(Pair.Both(true, Some(7))), check_pair(Pair.Both(false, None)), check_pair(Pair.Empty));
+
+            // Diverging `continue` and `break` inside match expression arms in a loop
+            mut sum = 0;
+            for i in 0..5 {
+                let v = match i {
+                    case 1 { continue; }
+                    case 4 { break; }
+                    case n { n * 10 }
+                };
+                sum += v;
+            }
+            println("loop_sum={sum}");
+        }
+    "#;
+
+    let stdout = run_asan_ok(src);
+    assert_eq!(
+        stdout,
+        concat!(
+            "kept-guard:1\n",
+            "drop:1\n",
+            "p1=9000\n",
+            "kept-guard:1\n",
+            "drop:1\n",
+            "p2=8080\n",
+            "early-err:bad-port-heap-string-over-23-bytes!!\n",
+            "drop:1\n",
+            "p3=-1\n",
+            "yes\n",
+            "no\n",
+            "none\n",
+            "err:42\n",
+            "pair=7,-1,-2\n",
+            "loop_sum=50\n",
+        )
+    );
+
+    // Compile-time checks: incomplete nested enum must still be rejected
+    assert_compile_fails(
+        "incomplete nested enum match rejected",
+        r#"
+            fun f(r: Result<Option<Int>, String>) Int {
+                return match r {
+                    case Ok(Some(p)) { p }
+                    case Err(_) { -1 }
+                };
+            }
+            fun main() {}
+        "#,
+        "non-exhaustive",
+    );
+
+    assert_compile_fails(
+        "non-diverging match expression arm without value rejected",
+        r#"
+            fun main() {
+                let x = 1;
+                let _y = match x {
+                    case 1 { 10 }
+                    case _ { println("missing value"); }
+                };
+            }
+        "#,
+        "must end with a value expression or diverge",
+    );
+}

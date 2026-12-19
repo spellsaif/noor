@@ -83,6 +83,7 @@ mod imp {
         CString::new(s).map_err(|e| format!("invalid NUL byte in argument '{s}': {e}"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compile_c_to_exe(
         c_source: &str,
         out_bin: &Path,
@@ -159,6 +160,10 @@ mod imp {
                     let pth = cstr("pthread")?;
                     tcc_add_library(state, pth.as_ptr());
                 }
+                if c_source.contains("<math.h>") && !cfg!(target_os = "windows") {
+                    let mlib = cstr("m")?;
+                    tcc_add_library(state, mlib.as_ptr());
+                }
                 if use_winsock && cfg!(target_os = "windows") {
                     let ws = cstr("ws2_32")?;
                     tcc_add_library(state, ws.as_ptr());
@@ -212,6 +217,7 @@ pub fn is_available() -> bool {
     cfg!(noor_bundled_tcc)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn compile_c_to_exe(
     c_source: &str,
     out_bin: &Path,

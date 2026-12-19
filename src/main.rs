@@ -23,6 +23,8 @@ enum Allocator {
 
 enum Mode {
     Init,
+    Fmt { check: bool, paths: Vec<String> },
+    Lsp,
     Tokens,
     Ast,
     Test {
@@ -40,6 +42,7 @@ enum Mode {
         allocator: Allocator,
         cc: Option<String>,
         links: Vec<String>,
+        output_path: Option<String>,
     },
     Run {
         release: bool,
@@ -88,7 +91,7 @@ fn main() -> ExitCode {
 fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Option<String>), String> {
     let usage = || {
         format!(
-            "Usage:\n  {0} --version | -V\n  {0} init [dir]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]\n  {0} build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} test [--asan] [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
+            "Usage:\n  {0} --version | -V\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]\n  {0} build [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} test [--asan] [--release] [--no-restrict] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>",
             args[0]
         )
     };
@@ -99,7 +102,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
 
     let mut idx = 1;
     let mut subcmd = "build";
-    if matches!(args[idx].as_str(), "run" | "build" | "test" | "init") {
+    if matches!(args[idx].as_str(), "run" | "build" | "test" | "init" | "fmt" | "lsp") {
         subcmd = args[idx].as_str();
         idx += 1;
     }
@@ -116,6 +119,9 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
     let mut links: Vec<String> = Vec::new();
     let mut prog_args: Vec<String> = Vec::new();
     let mut input_path: Option<String> = None;
+    let mut fmt_check = false;
+    let mut fmt_paths: Vec<String> = Vec::new();
+    let mut output_path: Option<String> = None;
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -128,6 +134,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
             "--release" => release = true,
             "--debug" | "-g" => debug = true,
             "--asan" => asan = true,
+            "--check" if subcmd == "fmt" => fmt_check = true,
             "--no-restrict" => no_restrict = true,
             "--error-format" => {
                 idx += 1;
@@ -175,6 +182,13 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
                 }
                 stdlib_dir = Some(PathBuf::from(&args[idx]));
             }
+            "-o" | "--output" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected output path after '-o'/'--output'".to_string());
+                }
+                output_path = Some(args[idx].clone());
+            }
             "--link" => {
                 idx += 1;
                 if idx >= args.len() {
@@ -186,10 +200,14 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
                 return Err(format!("unknown flag '{flag}'\n{}", usage()));
             }
             path => {
-                if input_path.is_some() {
-                    return Err(usage());
+                if subcmd == "fmt" {
+                    fmt_paths.push(path.to_string());
+                } else {
+                    if input_path.is_some() {
+                        return Err(usage());
+                    }
+                    input_path = Some(path.to_string());
                 }
-                input_path = Some(path.to_string());
             }
         }
         idx += 1;
@@ -197,6 +215,20 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
 
     if subcmd == "init" {
         return Ok((Mode::Init, stdlib_dir, error_format, input_path));
+    }
+    if subcmd == "fmt" {
+        return Ok((
+            Mode::Fmt {
+                check: fmt_check,
+                paths: fmt_paths,
+            },
+            stdlib_dir,
+            error_format,
+            None,
+        ));
+    }
+    if subcmd == "lsp" {
+        return Ok((Mode::Lsp, stdlib_dir, error_format, None));
     }
     if inspect_mode.is_some() && input_path.is_none() {
         return Err(usage());
@@ -228,6 +260,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
             allocator,
             cc,
             links,
+            output_path,
         },
     };
 
@@ -277,6 +310,82 @@ fn cmd_init(target_dir: Option<&str>) -> Result<u8, Diagnostic> {
     Ok(0)
 }
 
+
+fn collect_noor_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), Diagnostic> {
+    if path.is_file() {
+        out.push(path.to_path_buf());
+        return Ok(());
+    }
+    if !path.is_dir() {
+        return Err(Diagnostic::error(format!(
+            "path not found: '{}'",
+            path.display()
+        )));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(path)
+        .map_err(|e| Diagnostic::error(format!("failed to read '{}': {e}", path.display())))?
+        .filter_map(|e| e.ok().map(|de| de.path()))
+        .collect();
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() {
+            let skip = entry
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, "target" | "build" | ".git"));
+            if !skip {
+                collect_noor_files(&entry, out)?;
+            }
+        } else if entry.extension().and_then(|e| e.to_str()) == Some("noor") {
+            out.push(entry);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_fmt(check: bool, paths: &[String]) -> Result<u8, Diagnostic> {
+    let mut files = Vec::new();
+    if paths.is_empty() {
+        collect_noor_files(Path::new("."), &mut files)?;
+    } else {
+        for p in paths {
+            collect_noor_files(Path::new(p), &mut files)?;
+        }
+    }
+    let mut changed = 0usize;
+    for file in &files {
+        let src = fs::read_to_string(file).map_err(|e| {
+            Diagnostic::error(format!("Could not read '{}': {e}", file.display()))
+        })?;
+        let formatted = noor::fmt::format_source(&src).map_err(|e| {
+            Diagnostic::from_compiler_message(&e, Some(&file.display().to_string()))
+        })?;
+        if formatted != src {
+            changed += 1;
+            if check {
+                eprintln!("needs formatting: {}", file.display());
+            } else {
+                fs::write(file, &formatted).map_err(|e| {
+                    Diagnostic::error(format!("Could not write '{}': {e}", file.display()))
+                })?;
+                println!("formatted {}", file.display());
+            }
+        }
+    }
+    if check {
+        if changed > 0 {
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    if changed == 0 {
+        println!("All {} Noor file(s) already formatted.", files.len());
+    } else {
+        println!("Formatted {} of {} Noor file(s).", changed, files.len());
+    }
+    Ok(0)
+}
+
 fn load_project_context(input_path: Option<&str>) -> Result<Option<ResolvedProject>, String> {
     let start_dir = if let Some(p) = input_path {
         let pb = PathBuf::from(p);
@@ -304,6 +413,13 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
 
     if matches!(mode, Mode::Init) {
         return cmd_init(input_opt.as_deref());
+    }
+    if let Mode::Fmt { check, paths } = mode {
+        return cmd_fmt(check, &paths);
+    }
+    if matches!(mode, Mode::Lsp) {
+        noor::lsp::run_stdio_server(stdlib_dir).map_err(Diagnostic::error)?;
+        return Ok(0);
     }
 
     let project = load_project_context(input_opt.as_deref()).map_err(Diagnostic::error)?;
@@ -488,8 +604,17 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     let mut ir = ir::lower_and_check(&typed).map_err(wrap_err)?;
     ir.source_file = Some(input_path.clone());
 
-    let (release, debug, no_restrict, allocator, cc_override, links, prog_args, should_run) =
-        match mode {
+    let (
+        release,
+        debug,
+        no_restrict,
+        allocator,
+        cc_override,
+        links,
+        prog_args,
+        should_run,
+        output_path,
+    ) = match mode {
             Mode::Build {
                 release,
                 debug,
@@ -497,6 +622,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 allocator,
                 cc,
                 links,
+                output_path,
             } => (
                 release,
                 debug,
@@ -506,6 +632,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 links,
                 Vec::new(),
                 false,
+                output_path,
             ),
             Mode::Run {
                 release,
@@ -524,6 +651,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 links,
                 prog_args,
                 true,
+                None,
             ),
             _ => unreachable!(),
         };
@@ -546,7 +674,21 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         .map_err(|e| Diagnostic::error(format!("Could not write '{c_path}': {e}")))?;
 
     // Stage 5: C Compiler (C -> native executable)
-    let bin_path = format!("build/out{}", env::consts::EXE_SUFFIX);
+    let bin_path = if let Some(custom) = output_path {
+        if let Some(parent) = Path::new(&custom).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| {
+                Diagnostic::error(format!(
+                    "Could not create output directory '{}': {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+        custom
+    } else {
+        format!("build/out{}", env::consts::EXE_SUFFIX)
+    };
 
     let mut all_links = manifest_links;
     all_links.extend(links);
@@ -632,6 +774,7 @@ fn allocator_link_args(allocator: Allocator) -> Vec<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_c(
     c_source: &str,
     c_path: &str,
@@ -682,10 +825,13 @@ fn compile_c(
         }
         cmd.args(["-o", bin_path]);
         if asan && compiler != "tcc" {
-            cmd.args(["-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-g"]);
+            cmd.args(["-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", "-fno-omit-frame-pointer", "-g"]);
         }
         if use_pthread && !cfg!(target_os = "windows") {
             cmd.arg("-lpthread");
+        }
+        if c_source.contains("<math.h>") && !cfg!(target_os = "windows") {
+            cmd.arg("-lm");
         }
         if use_winsock && cfg!(target_os = "windows") {
             cmd.arg("-lws2_32");

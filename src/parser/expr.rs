@@ -106,12 +106,15 @@ impl Parser {
     }
 
     fn parse_comparison(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
-        let mut left = self.parse_term(allow_struct_lit)?;
+        let mut left = self.parse_bitor(allow_struct_lit)?;
 
         while matches!(
             self.peek().kind,
             TokenKind::Less | TokenKind::LessEqual | TokenKind::Greater | TokenKind::GreaterEqual
         ) {
+            if self.is_adjacent_shr() || self.is_adjacent_shr_assign() {
+                break;
+            }
             let span = left.span;
             let op = match self.advance().kind {
                 TokenKind::Less => BinaryOp::Lt,
@@ -120,6 +123,117 @@ impl Parser {
                 TokenKind::GreaterEqual => BinaryOp::Gte,
                 _ => unreachable!(),
             };
+            let right = self.parse_bitor(allow_struct_lit)?;
+            left = Expr {
+                kind: ExprKind::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+
+        Ok(left)
+    }
+
+    pub(super) fn is_adjacent_shr(&self) -> bool {
+        if let (Some(t0), Some(t1)) = (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)) {
+            t0.kind == TokenKind::Greater
+                && t1.kind == TokenKind::Greater
+                && t0.line == t1.line
+                && t1.col == t0.col + 1
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn is_adjacent_shr_assign(&self) -> bool {
+        if let (Some(t0), Some(t1)) = (self.tokens.get(self.pos), self.tokens.get(self.pos + 1)) {
+            t0.kind == TokenKind::Greater
+                && t1.kind == TokenKind::GreaterEqual
+                && t0.line == t1.line
+                && t1.col == t0.col + 1
+        } else {
+            false
+        }
+    }
+
+    fn parse_bitor(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_bitxor(allow_struct_lit)?;
+
+        while self.peek().kind == TokenKind::Pipe {
+            let span = left.span;
+            self.advance();
+            let right = self.parse_bitxor(allow_struct_lit)?;
+            left = Expr {
+                kind: ExprKind::Binary {
+                    left: Box::new(left),
+                    op: BinaryOp::BitOr,
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+
+        Ok(left)
+    }
+
+    fn parse_bitxor(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_bitand(allow_struct_lit)?;
+
+        while self.peek().kind == TokenKind::Caret {
+            let span = left.span;
+            self.advance();
+            let right = self.parse_bitand(allow_struct_lit)?;
+            left = Expr {
+                kind: ExprKind::Binary {
+                    left: Box::new(left),
+                    op: BinaryOp::BitXor,
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+
+        Ok(left)
+    }
+
+    fn parse_bitand(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_shift(allow_struct_lit)?;
+
+        while self.peek().kind == TokenKind::Amp {
+            let span = left.span;
+            self.advance();
+            let right = self.parse_shift(allow_struct_lit)?;
+            left = Expr {
+                kind: ExprKind::Binary {
+                    left: Box::new(left),
+                    op: BinaryOp::BitAnd,
+                    right: Box::new(right),
+                },
+                span,
+            };
+        }
+
+        Ok(left)
+    }
+
+    fn parse_shift(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
+        let mut left = self.parse_term(allow_struct_lit)?;
+
+        loop {
+            let op = if self.peek().kind == TokenKind::LessLess {
+                self.advance();
+                BinaryOp::Shl
+            } else if self.is_adjacent_shr() {
+                self.advance();
+                self.advance();
+                BinaryOp::Shr
+            } else {
+                break;
+            };
+            let span = left.span;
             let right = self.parse_term(allow_struct_lit)?;
             left = Expr {
                 kind: ExprKind::Binary {
@@ -215,11 +329,15 @@ impl Parser {
                 span,
             });
         }
-        if matches!(self.peek().kind, TokenKind::Minus | TokenKind::Bang) {
+        if matches!(
+            self.peek().kind,
+            TokenKind::Minus | TokenKind::Bang | TokenKind::Tilde
+        ) {
             let span = self.span();
             let op = match self.advance().kind {
                 TokenKind::Minus => UnaryOp::Neg,
                 TokenKind::Bang => UnaryOp::Not,
+                TokenKind::Tilde => UnaryOp::BitNot,
                 _ => unreachable!(),
             };
             let expr = self.parse_unary(allow_struct_lit)?;
@@ -380,6 +498,113 @@ impl Parser {
         Ok(expr)
     }
 
+    fn parse_if_expr(&mut self) -> Result<Expr, String> {
+        let span = self.span();
+        self.advance(); // consume `if`
+        let cond = self.parse_expr_with_struct(false)?;
+        self.expect(&TokenKind::LBrace, "'{' after `if` condition")?;
+        let then_expr = self.parse_expr()?;
+        self.expect(&TokenKind::RBrace, "'}' after `if` expression branch")?;
+        self.expect(&TokenKind::Else, "'else' in `if` expression")?;
+        let else_expr = if self.peek().kind == TokenKind::If {
+            self.parse_if_expr()?
+        } else {
+            self.expect(&TokenKind::LBrace, "'{' after `else` in `if` expression")?;
+            let e = self.parse_expr()?;
+            self.expect(&TokenKind::RBrace, "'}' after `else` expression branch")?;
+            e
+        };
+        Ok(Expr {
+            kind: ExprKind::IfExpr {
+                cond: Box::new(cond),
+                then_expr: Box::new(then_expr),
+                else_expr: Box::new(else_expr),
+            },
+            span,
+        })
+    }
+
+    fn parse_match_expr(&mut self) -> Result<Expr, String> {
+        let span = self.span();
+        self.advance(); // consume `match`
+        let expr = self.parse_expr_with_struct(false)?;
+        self.expect(&TokenKind::LBrace, "'{'")?;
+
+        let mut arms = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+            self.expect(&TokenKind::Case, "'case' in match expression arm")?;
+            let arm_span = self.span();
+            let pattern = self.parse_pattern()?;
+            let guard = if self.peek().kind == TokenKind::If {
+                self.advance();
+                Some(self.parse_expr_with_struct(false)?)
+            } else {
+                None
+            };
+            self.expect(&TokenKind::LBrace, "'{' after match expression pattern")?;
+            let mut stmts = Vec::new();
+            let mut value = None;
+            while !matches!(self.peek().kind, TokenKind::RBrace | TokenKind::Eof) {
+                if matches!(
+                    self.peek().kind,
+                    TokenKind::Let
+                        | TokenKind::Mut
+                        | TokenKind::Return
+                        | TokenKind::Break
+                        | TokenKind::Continue
+                        | TokenKind::While
+                        | TokenKind::For
+                        | TokenKind::With
+                        | TokenKind::Scope
+                        | TokenKind::Spawn
+                        | TokenKind::Unsafe
+                ) {
+                    stmts.push(self.parse_stmt()?);
+                    continue;
+                }
+                let expr_span = self.span();
+                let arm_expr = self.parse_expr()?;
+                if self.peek().kind == TokenKind::RBrace {
+                    value = Some(arm_expr);
+                    break;
+                }
+                if let Some(op) = self.consume_assign_op() {
+                    let rhs = self.parse_expr()?;
+                    self.expect(&TokenKind::Semicolon, "';'")?;
+                    stmts.push(Stmt::Assign {
+                        target: arm_expr,
+                        op,
+                        value: rhs,
+                        span: expr_span,
+                    });
+                } else {
+                    self.expect(&TokenKind::Semicolon, "';' or '}' in match expression arm")?;
+                    stmts.push(Stmt::Expr {
+                        expr: arm_expr,
+                        span: expr_span,
+                    });
+                }
+            }
+            self.expect(&TokenKind::RBrace, "'}' after match expression arm")?;
+            arms.push(crate::ast::MatchExprArm {
+                pattern,
+                guard,
+                stmts,
+                value,
+                span: arm_span,
+            });
+        }
+
+        self.expect(&TokenKind::RBrace, "'}'")?;
+        Ok(Expr {
+            kind: ExprKind::MatchExpr {
+                expr: Box::new(expr),
+                arms,
+            },
+            span,
+        })
+    }
+
     fn parse_primary(&mut self, allow_struct_lit: bool) -> Result<(Expr, Vec<TypeRef>), String> {
         let tok = self.peek().clone();
         let span = Span {
@@ -407,6 +632,14 @@ impl Parser {
                     Vec::new(),
                 ))
             }
+            TokenKind::If => {
+                let expr = self.parse_if_expr()?;
+                Ok((expr, Vec::new()))
+            }
+            TokenKind::Match => {
+                let expr = self.parse_match_expr()?;
+                Ok((expr, Vec::new()))
+            }
             TokenKind::True => {
                 self.advance();
                 Ok((
@@ -432,6 +665,48 @@ impl Parser {
                 Ok((
                     Expr {
                         kind: ExprKind::String(s),
+                        span,
+                    },
+                    Vec::new(),
+                ))
+            }
+            TokenKind::FString(raw_parts) => {
+                self.advance();
+                let mut parts = Vec::with_capacity(raw_parts.len());
+                for part in raw_parts {
+                    match part {
+                        crate::lexer::FStringTokenPart::Literal(s) => {
+                            parts.push(crate::ast::FStringPart::Literal(s));
+                        }
+                        crate::lexer::FStringTokenPart::Placeholder { line, col } => {
+                            parts.push(crate::ast::FStringPart::Placeholder(Span { line, col }));
+                        }
+                        crate::lexer::FStringTokenPart::Expr { source, line, col } => {
+                            let mut sub_tokens = crate::lexer::tokenize(&source).map_err(|e| {
+                                format!("line {line}, col {col}: invalid string interpolation expression: {e}")
+                            })?;
+                            for tok in &mut sub_tokens {
+                                if tok.line == 1 {
+                                    tok.col = col + tok.col.saturating_sub(1);
+                                }
+                                tok.line = line + tok.line.saturating_sub(1);
+                            }
+                            let mut sub_parser = Parser::new(sub_tokens);
+                            let expr = sub_parser.parse_expr()?;
+                            if sub_parser.peek().kind != TokenKind::Eof {
+                                let t = sub_parser.peek();
+                                return Err(format!(
+                                    "line {}, col {}: unexpected token '{:?}' in string interpolation",
+                                    t.line, t.col, t.kind
+                                ));
+                            }
+                            parts.push(crate::ast::FStringPart::Expr(expr));
+                        }
+                    }
+                }
+                Ok((
+                    Expr {
+                        kind: ExprKind::FString { parts },
                         span,
                     },
                     Vec::new(),

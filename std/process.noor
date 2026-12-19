@@ -1,0 +1,227 @@
+// Child process execution and process control (`import "std/process";`).
+
+extern fun noor_proc_pid() Int;
+extern fun noor_proc_exit(code: CInt) Void;
+extern fun noor_proc_cmd_new(program: CStr) Ptr;
+extern fun noor_proc_cmd_arg(cmd: Ptr, arg: CStr) CInt;
+extern fun noor_proc_cmd_cwd(cmd: Ptr, dir: CStr) CInt;
+extern fun noor_proc_cmd_env(cmd: Ptr, key: CStr, val: CStr) CInt;
+extern fun noor_proc_cmd_free(cmd: Ptr) Void;
+extern fun noor_proc_cmd_run_capture(cmd: Ptr) Ptr;
+extern fun noor_proc_cmd_run_status(cmd: Ptr) CInt;
+extern fun noor_proc_res_ok(res: Ptr) CInt;
+extern fun noor_proc_res_status(res: Ptr) CInt;
+extern fun noor_proc_res_stdout_ptr(res: Ptr) Ptr;
+extern fun noor_proc_res_stdout_len(res: Ptr) Int;
+extern fun noor_proc_res_stderr_ptr(res: Ptr) Ptr;
+extern fun noor_proc_res_stderr_len(res: Ptr) Int;
+extern fun noor_proc_res_error_ptr(res: Ptr) Ptr;
+extern fun noor_proc_res_free(res: Ptr) Void;
+
+struct Output {
+    status: Int,
+    stdout: String,
+    stderr: String,
+}
+
+impl Output {
+    fun success(in self) Bool {
+        return self.status == 0;
+    }
+}
+
+struct EnvPair {
+    key: String,
+    val: String,
+}
+
+struct Command {
+    program: String,
+    args: List<String>,
+    cwd: Option<String>,
+    envs: List<EnvPair>,
+}
+
+fun build_native_cmd(in cmd: Command) Result<Ptr, String> {
+    if cmd.program.len() == 0 {
+        return Err("process program name must not be empty");
+    }
+    mut handle: Ptr = Ptr.null();
+    cmd.program.with_cstr(fun(prog) {
+        unsafe {
+            handle = noor_proc_cmd_new(prog);
+        }
+    });
+    if handle.is_null() {
+        return Err("failed to allocate process command");
+    }
+
+    mut failed = false;
+    mut i = 0;
+    let n_args = cmd.args.len();
+    while i < n_args && !failed {
+        cmd.args[i].with_cstr(fun(a) {
+            unsafe {
+                if noor_proc_cmd_arg(handle, a) != 0 {
+                    failed = true;
+                }
+            }
+        });
+        i += 1;
+    }
+
+    if !failed {
+        match cmd.cwd.clone() {
+            case Some(dir) {
+                dir.with_cstr(fun(d) {
+                    unsafe {
+                        if noor_proc_cmd_cwd(handle, d) != 0 {
+                            failed = true;
+                        }
+                    }
+                });
+            }
+            case None {}
+        }
+    }
+
+    mut j = 0;
+    let n_env = cmd.envs.len();
+    while j < n_env && !failed {
+        cmd.envs[j].key.with_cstr(fun(k) {
+            cmd.envs[j].val.with_cstr(fun(v) {
+                unsafe {
+                    if noor_proc_cmd_env(handle, k, v) != 0 {
+                        failed = true;
+                    }
+                }
+            });
+        });
+        j += 1;
+    }
+
+    if failed {
+        unsafe {
+            noor_proc_cmd_free(handle);
+        }
+        return Err("failed to configure process command");
+    }
+    return Ok(handle);
+}
+
+impl Command {
+    fun new(in program: String) Command {
+        return Command {
+            program: program.clone(),
+            args: List.new(),
+            cwd: None,
+            envs: List.new(),
+        };
+    }
+
+    fun arg(move self, in a: String) Command {
+        mut out = self;
+        out.args.push(a.clone());
+        return out;
+    }
+
+    fun args(move self, in extra: List<String>) Command {
+        mut out = self;
+        mut i = 0;
+        let n = extra.len();
+        while i < n {
+            out.args.push(extra[i].clone());
+            i += 1;
+        }
+        return out;
+    }
+
+    fun current_dir(move self, in dir: String) Command {
+        mut out = self;
+        out.cwd = Some(dir.clone());
+        return out;
+    }
+
+    fun env(move self, in key: String, in val: String) Command {
+        mut out = self;
+        out.envs.push(EnvPair { key: key.clone(), val: val.clone() });
+        return out;
+    }
+
+    fun output(in self) Result<Output, String> {
+        let handle = build_native_cmd(self)?;
+        mut res: Ptr = Ptr.null();
+        unsafe {
+            res = noor_proc_cmd_run_capture(handle);
+            noor_proc_cmd_free(handle);
+        }
+        if res.is_null() {
+            return Err("failed to spawn process '" + self.program.clone() + "'");
+        }
+
+        mut ok = 0;
+        mut status = -1;
+        mut out_str = "";
+        mut err_str = "";
+        mut err_msg = "";
+        unsafe {
+            ok = noor_proc_res_ok(res);
+            if ok != 0 {
+                status = noor_proc_res_status(res) as Int;
+                let op = noor_proc_res_stdout_ptr(res);
+                let ol = noor_proc_res_stdout_len(res);
+                if ol > 0 && !op.is_null() {
+                    out_str = op.to_string_len(ol);
+                }
+                let ep = noor_proc_res_stderr_ptr(res);
+                let el = noor_proc_res_stderr_len(res);
+                if el > 0 && !ep.is_null() {
+                    err_str = ep.to_string_len(el);
+                }
+            } else {
+                let mp = noor_proc_res_error_ptr(res);
+                if !mp.is_null() {
+                    err_msg = mp.to_string();
+                } else {
+                    err_msg = "process execution failed";
+                }
+            }
+            noor_proc_res_free(res);
+        }
+        if ok == 0 {
+            return Err(err_msg);
+        }
+        return Ok(Output {
+            status: status,
+            stdout: out_str,
+            stderr: err_str,
+        });
+    }
+
+    fun status(in self) Result<Int, String> {
+        let handle = build_native_cmd(self)?;
+        mut rc = -1;
+        unsafe {
+            rc = noor_proc_cmd_run_status(handle) as Int;
+            noor_proc_cmd_free(handle);
+        }
+        if rc < 0 {
+            return Err("failed to spawn process '" + self.program.clone() + "'");
+        }
+        return Ok(rc);
+    }
+}
+
+fun pid() Int {
+    mut p = 0;
+    unsafe {
+        p = noor_proc_pid();
+    }
+    return p;
+}
+
+fun exit(code: Int) {
+    unsafe {
+        noor_proc_exit(code);
+    }
+}

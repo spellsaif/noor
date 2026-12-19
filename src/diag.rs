@@ -84,9 +84,9 @@ impl Diagnostic {
             format!("{sev}[{loc}]: {}", self.message)
         };
 
-        if let (Some(sp), Some(src)) = (self.span, source) {
-            if sp.line > 0 {
-                if let Some(src_line) = src.lines().nth(sp.line - 1) {
+        if let (Some(sp), Some(src)) = (self.span, source)
+            && sp.line > 0
+                && let Some(src_line) = src.lines().nth(sp.line - 1) {
                     let line_str = sp.line.to_string();
                     let pad = " ".repeat(line_str.len());
                     let caret_pad = " ".repeat(sp.col.saturating_sub(1));
@@ -94,8 +94,6 @@ impl Diagnostic {
                         "\n {pad} |\n {line_str} | {src_line}\n {pad} | {caret_pad}^"
                     ));
                 }
-            }
-        }
 
         if let Some(note) = &self.note {
             out.push_str(&format!("\n  note: {note}"));

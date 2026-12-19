@@ -13,7 +13,7 @@ test "path helpers and sized numerics" {
 }
 
 test "json parse roundtrip" {
-    match json.parse("{\"count\": 7, \"ok\": true}") {
+    match json.parse("{{\"count\": 7, \"ok\": true}}") {
         case Ok(doc) {
             mut count = 0;
             doc.with_field("count", fun(v) {

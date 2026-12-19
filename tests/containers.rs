@@ -791,3 +791,165 @@ fn asan_list_with_split_mut_edge_cases_shrink_grow_nested_and_async() {
 
 
 
+
+#[test]
+fn asan_map_keys_is_empty_and_primitive_to_string() {
+    let src = r#"
+        fun main() {
+            let empty_s = "";
+            let nonempty_s = "hi";
+            println("str_empty={},{}", empty_s.is_empty(), nonempty_s.is_empty());
+
+            mut nums: List<Int> = List<Int>.new();
+            println("list_empty1={}", nums.is_empty());
+            nums.push(10);
+            println("list_empty2={}", nums.is_empty());
+
+            mut m: Map<String, Int> = Map<String, Int>.new();
+            println("map_empty1={}", m.is_empty());
+            m.insert("alpha-heap-key-longer-than-23-bytes!!", 10);
+            m.insert("beta-heap-key-longer-than-23-bytes!!", 20);
+            println("map_empty2={}", m.is_empty());
+
+            let ks = m.keys();
+            mut total = 0;
+            for k in ks {
+                m.with(k, fun(in v) {
+                    total += v;
+                });
+            }
+            println("keys_len={} sum={}", ks.len(), total);
+
+            mut p: Pool<Int> = Pool<Int>.new();
+            println("pool_empty1={}", p.is_empty());
+            let _h = p.insert(99);
+            println("pool_empty2={}", p.is_empty());
+
+            let u16v: UInt16 = 8080 as UInt16;
+            let i8v: Int8 = -12 as Int8;
+            let f32v: Float32 = 2.5 as Float32;
+            let b: Bool = true;
+            println("{},{},{},{}", u16v.to_string(), i8v.to_string(), f32v.to_string(), b.to_string());
+        }
+    "#;
+    let out = run_asan_ok(src);
+    assert_eq!(
+        out,
+        concat!(
+            "str_empty=true,false\n",
+            "list_empty1=true\n",
+            "list_empty2=false\n",
+            "map_empty1=true\n",
+            "map_empty2=false\n",
+            "keys_len=2 sum=30\n",
+            "pool_empty1=true\n",
+            "pool_empty2=false\n",
+            "8080,-12,2.5,true\n",
+        )
+    );
+}
+
+#[test]
+fn asan_try_get_try_slice_and_scoped_with_projections() {
+    let src = r#"
+        struct Counter {
+            name: String,
+            hits: Int,
+        }
+
+        fun main() {
+            // 1. String.try_slice (valid + out-of-bounds)
+            let text = "hello_noor_world_long_string_buffer";
+            match text.try_slice(Span.new(6, 4)) {
+                case Some(sub) { println(sub); }
+                case None { println("bad"); }
+            }
+            match text.try_slice(Span.new(50, 4)) {
+                case Some(_) { println("bad"); }
+                case None { println("oob-none"); }
+            }
+
+            // 2. List.try_get, Map.try_get, Pool.try_get (Copy values)
+            let xs = [10, 20, 30];
+            println(xs.try_get(1) ?? -1);
+            println(xs.try_get(9) ?? -1);
+            println(xs.try_get(-1) ?? -1);
+
+            mut scores = Map<String, Int>.new();
+            scores.insert("ada", 99);
+            println(scores.try_get("ada") ?? -1);
+            println(scores.try_get("missing") ?? -1);
+
+            mut nums = Pool<Int>.new();
+            let h1 = nums.insert(77);
+            let h2 = nums.insert(88);
+            let _ = nums.remove(h2);
+            println(nums.try_get(h1) ?? -1);
+            println(nums.try_get(h2) ?? -1);
+
+            // 3. Scoped `with` borrow projections (zero-clone read & mut on Map and Pool)
+            mut counters = Map<String, Counter>.new();
+            counters.insert("req", Counter { name: "requests_total_heap_name", hits: 1 });
+
+            with mut c = counters["req"] {
+                c.hits += 41;
+            }
+            with c = counters["req"] {
+                println(c.name + ":" + c.hits.to_string());
+            }
+            // Missing key safely skips block without panicking
+            mut touched = false;
+            with c = counters["nope"] {
+                let _ = c.hits;
+                touched = true;
+            }
+            println(touched);
+
+            mut nodes = Pool<Counter>.new();
+            let nh = nodes.insert(Counter { name: "pool_node_heap_name_long", hits: 5 });
+            with mut n = nodes[nh] {
+                n.hits *= 2;
+            }
+            with n = nodes[nh] {
+                println(n.name + ":" + n.hits.to_string());
+            }
+            let _ = nodes.remove(nh);
+            println(nodes.contains(nh));
+        }
+    "#;
+    let out = run_asan_ok(src);
+    assert_eq!(
+        out,
+        "noor\noob-none\n20\n-1\n-1\n99\n-1\n77\n-1\nrequests_total_heap_name:42\nfalse\npool_node_heap_name_long:10\nfalse\n"
+    );
+}
+
+#[test]
+fn rejects_non_copy_try_get_and_aliased_with_projection() {
+    assert_compile_fails(
+        "non_copy_map_try_get",
+        r#"
+        fun main() {
+            mut m = Map<String, String>.new();
+            m.insert("k", "val");
+            let _ = m.try_get("k");
+        }
+        "#,
+        "Copy",
+    );
+
+    assert_compile_fails(
+        "aliased_with_projection",
+        r#"
+        fun main() {
+            mut m = Map<String, String>.new();
+            m.insert("k", "val");
+            with mut v = m["k"] {
+                m.insert("other", "boom");
+                let _ = v.len();
+            }
+        }
+        "#,
+        "aliasing violation",
+    );
+}

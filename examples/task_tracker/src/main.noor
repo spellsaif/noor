@@ -76,7 +76,7 @@ fun main() {
         let _ = fs.create_dir(tmp_dir);
     }
     let state_path = path.join(tmp_dir, "state.json");
-    let _ = write_file(state_path, "{\"ok\": true, \"count\": 42}");
+    let _ = write_file(state_path, "{{\"ok\": true, \"count\": 42}}");
 
     mut parsed_count = 0;
     match read_file(state_path) {

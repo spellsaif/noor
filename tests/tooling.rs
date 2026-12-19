@@ -286,3 +286,108 @@ fn git_dependency_and_lockfile_tamper_rejection() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_build_custom_output_path() {
+    let root = temp_dir("build_custom_out");
+    let src_path = root.join("hello.noor");
+    let out_bin = root.join("dist").join("nested").join(format!("my_app{}", std::env::consts::EXE_SUFFIX));
+    fs::write(&src_path, "fun main() {\n    println(\"custom-out-ok\");\n}\n").expect("write hello.noor");
+
+    let build = Command::new(noor_bin())
+        .args(["build", src_path.to_str().unwrap(), "-o", out_bin.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor build -o");
+    assert!(
+        build.status.success(),
+        "noor build -o failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    assert!(out_bin.exists(), "expected custom output binary at {}", out_bin.display());
+
+    let run = Command::new(&out_bin).output().expect("run custom binary");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "custom-out-ok");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_fmt_and_check() {
+    let root = temp_dir("cli_fmt");
+    let file = root.join("messy.noor");
+    fs::write(
+        &file,
+        "// header\nfun main(){\nlet x=1+2;\nprintln(\"{x}\");\n}\n",
+    )
+    .expect("write messy.noor");
+
+    let check1 = Command::new(noor_bin())
+        .args(["fmt", "--check", file.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor fmt --check");
+    assert!(!check1.status.success(), "expected --check to fail on messy file");
+
+    let fmt_run = Command::new(noor_bin())
+        .args(["fmt", file.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor fmt");
+    assert!(fmt_run.status.success(), "noor fmt failed: {}", String::from_utf8_lossy(&fmt_run.stderr));
+
+    let check2 = Command::new(noor_bin())
+        .args(["fmt", "--check", file.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor fmt --check after format");
+    assert!(check2.status.success(), "expected --check to pass after formatting");
+
+    let formatted = fs::read_to_string(&file).expect("read formatted");
+    assert_eq!(
+        formatted,
+        "// header\nfun main() {\n    let x = 1 + 2;\n    println(\"{x}\");\n}\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+
+#[test]
+fn cli_lsp_stdio_roundtrip() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_noor"))
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn noor lsp");
+
+    let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{}", body.len(), body);
+    let src = "import \"std/json\";\nstruct User { name: String }\nfun main() { let u = User { name: \"Noor\".clone() }; println(json.encode(u)); }\n";
+    let escaped_src = src.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+
+    let mut payload = String::new();
+    payload.push_str(&frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#));
+    payload.push_str(&frame(&format!(
+        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"file:///tmp/noor_lsp_e2e.noor","languageId":"noor","version":1,"text":"{escaped_src}"}}}}}}"#
+    )));
+    payload.push_str(&frame(r#"{"jsonrpc":"2.0","id":2,"method":"shutdown","params":null}"#));
+    payload.push_str(&frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#));
+
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"noor-lsp\""), "stdout: {stdout}");
+    assert!(stdout.contains("\"diagnostics\":[]"), "expected clean diagnostics for std/json file, got: {stdout}");
+}
