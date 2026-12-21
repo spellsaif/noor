@@ -1,0 +1,36 @@
+import "std/json";
+
+struct Event {
+    id: Int,
+    kind: String,
+    active: Bool,
+    score: Int,
+}
+
+fun main() {
+    let n = 5000;
+    mut checksum = 0;
+    mut i = 0;
+    while i < n {
+        let ev = Event {
+            id: i,
+            kind: "metric_event_payload",
+            active: (i % 2) == 0,
+            score: (i * 37) % 1000,
+        };
+        let encoded = json.encode(ev);
+        match json.decode<Event>(encoded) {
+            case Ok(dec) {
+                checksum += dec.id + dec.score + dec.kind.len();
+                if dec.active {
+                    checksum += 1;
+                }
+            }
+            case Err(_) {
+                checksum -= 1;
+            }
+        }
+        i += 1;
+    }
+    println(checksum);
+}

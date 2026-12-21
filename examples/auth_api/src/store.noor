@@ -1,0 +1,46 @@
+struct Note {
+    id: Int,
+    owner: String,
+    title: String,
+}
+
+struct NoteStore {
+    next_id: Int,
+    notes: Pool<Note>,
+    order: List<Handle<Note>>,
+}
+
+impl NoteStore {
+    fun new() NoteStore {
+        return NoteStore {
+            next_id: 1,
+            notes: Pool.new(),
+            order: List.new(),
+        };
+    }
+
+    fun add_note(mut self, in owner: String, in title: String) Note {
+        let id = self.next_id;
+        self.next_id += 1;
+        let note = Note {
+            id: id,
+            owner: owner.clone(),
+            title: title.clone(),
+        };
+        let h = self.notes.insert(note.clone());
+        self.order.push(h);
+        return note;
+    }
+
+    fun list_for_owner(in self, in owner: String) List<Note> {
+        mut out: List<Note> = List.new();
+        for h in self.order {
+            self.notes.with(h, fun(n) {
+                if n.owner == owner {
+                    out.push(n.clone());
+                }
+            });
+        }
+        return out;
+    }
+}

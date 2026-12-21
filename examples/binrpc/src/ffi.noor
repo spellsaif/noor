@@ -1,0 +1,168 @@
+// Safe RAII wrappers around the C99 PackBits RLE codec and heap-allocated stats handle.
+import "std/bytes" { ByteBuf };
+
+extern fun rle_stats_new() Ptr;
+extern fun rle_stats_record(st: Ptr, bytes_in: Int, bytes_out: Int, compressed: CInt) Void;
+extern fun rle_stats_frames(st: Ptr) Int;
+extern fun rle_stats_compressed_frames(st: Ptr) Int;
+extern fun rle_stats_bytes_in(st: Ptr) Int;
+extern fun rle_stats_bytes_out(st: Ptr) Int;
+extern fun rle_stats_free(st: Ptr) Void;
+
+extern fun rle_compress_buf(src: CStr, src_len: CUsize) Ptr;
+extern fun rle_decompress_buf(src: CStr, src_len: CUsize, max_out: Int) Ptr;
+extern fun rle_buf_data(b: Ptr) Ptr;
+extern fun rle_buf_len(b: Ptr) Int;
+extern fun rle_buf_free(b: Ptr) Void;
+
+struct NativeBuf {
+    raw: Ptr,
+}
+
+impl NativeBuf {
+    fun to_byte_buf(in self) ByteBuf {
+        if self.raw.is_null() {
+            return ByteBuf.new();
+        }
+        mut n = 0;
+        mut data = Ptr.null();
+        unsafe {
+            n = rle_buf_len(self.raw);
+            data = rle_buf_data(self.raw);
+        }
+        if n <= 0 || data.is_null() {
+            return ByteBuf.new();
+        }
+        mut s = "";
+        unsafe {
+            s = data.to_string_len(n);
+        }
+        return ByteBuf.from_string(s);
+    }
+
+    fun drop(mut self) {
+        if !self.raw.is_null() {
+            let p = self.raw;
+            self.raw = Ptr.null();
+            unsafe {
+                rle_buf_free(p);
+            }
+        }
+    }
+}
+
+struct CodecStats {
+    handle: Ptr,
+}
+
+impl CodecStats {
+    fun new() Result<CodecStats, String> {
+        mut h = Ptr.null();
+        unsafe {
+            h = rle_stats_new();
+        }
+        if h.is_null() {
+            return Err("failed to allocate native RleStats");
+        }
+        return Ok(CodecStats { handle: h });
+    }
+
+    fun record(mut self, bytes_in: Int, bytes_out: Int, compressed: Bool) {
+        if self.handle.is_null() {
+            return;
+        }
+        mut flag = 0;
+        if compressed {
+            flag = 1;
+        }
+        unsafe {
+            rle_stats_record(self.handle, bytes_in, bytes_out, flag);
+        }
+    }
+
+    fun frames(in self) Int {
+        if self.handle.is_null() {
+            return 0;
+        }
+        mut n = 0;
+        unsafe {
+            n = rle_stats_frames(self.handle);
+        }
+        return n;
+    }
+
+    fun compressed_frames(in self) Int {
+        if self.handle.is_null() {
+            return 0;
+        }
+        mut n = 0;
+        unsafe {
+            n = rle_stats_compressed_frames(self.handle);
+        }
+        return n;
+    }
+
+    fun bytes_in(in self) Int {
+        if self.handle.is_null() {
+            return 0;
+        }
+        mut n = 0;
+        unsafe {
+            n = rle_stats_bytes_in(self.handle);
+        }
+        return n;
+    }
+
+    fun bytes_out(in self) Int {
+        if self.handle.is_null() {
+            return 0;
+        }
+        mut n = 0;
+        unsafe {
+            n = rle_stats_bytes_out(self.handle);
+        }
+        return n;
+    }
+
+    fun drop(mut self) {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = Ptr.null();
+            unsafe {
+                rle_stats_free(h);
+            }
+        }
+    }
+}
+
+fun compress(in data: ByteBuf) Result<ByteBuf, String> {
+    let raw_str = data.to_string();
+    let n = raw_str.len();
+    mut ptr = Ptr.null();
+    raw_str.with_cstr(fun(c_ptr) {
+        unsafe {
+            ptr = rle_compress_buf(c_ptr, n);
+        }
+    });
+    if ptr.is_null() {
+        return Err("rle_compress_buf failed");
+    }
+    let guard = NativeBuf { raw: ptr };
+    return Ok(guard.to_byte_buf());
+}
+
+fun decompress(in data: ByteBuf, max_out: Int) Result<ByteBuf, String> {
+    let raw_str = data.to_string();
+    let n = raw_str.len();
+    mut ptr = Ptr.null();
+    raw_str.with_cstr(fun(c_ptr) {
+        unsafe {
+            ptr = rle_decompress_buf(c_ptr, n, max_out);
+        }
+    });
+    if ptr.is_null() {
+        return Err("rle_decompress_buf rejected corrupt or oversized stream");
+    }
+    let guard = NativeBuf { raw: ptr };
+    return Ok(guard.to_byte_buf());
+}

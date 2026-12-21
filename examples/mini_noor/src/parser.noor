@@ -1,0 +1,368 @@
+import "std/string" as str;
+import "./lexer.noor" { TokKind, Token };
+import "./ast.noor" { BinOp, Expr, Stmt, FuncDef, Program };
+
+struct Parser {
+    tokens: List<Token>,
+    pos: Int,
+    exprs: Pool<Expr>,
+    stmts: Pool<Stmt>,
+}
+
+impl Parser {
+    fun new(move tokens: List<Token>) Parser {
+        return Parser {
+            tokens: move tokens,
+            pos: 0,
+            exprs: Pool.new(),
+            stmts: Pool.new(),
+        };
+    }
+
+    fun is_eof(in self) Bool {
+        if self.pos >= self.tokens.len() {
+            return true;
+        }
+        return match self.tokens[self.pos].kind {
+            case TokKind.Eof { true }
+            case _ { false }
+        };
+    }
+
+    fun peek_kind(in self) TokKind {
+        if self.pos >= self.tokens.len() {
+            return TokKind.Eof;
+        }
+        return self.tokens[self.pos].kind.clone();
+    }
+
+    fun peek_text(in self) String {
+        if self.pos >= self.tokens.len() {
+            return "".clone();
+        }
+        return self.tokens[self.pos].text.clone();
+    }
+
+    fun peek_line(in self) Int {
+        if self.pos >= self.tokens.len() {
+            return 0;
+        }
+        return self.tokens[self.pos].line;
+    }
+
+    fun advance(mut self) {
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+    }
+
+    fun expect(mut self, expected: TokKind, in label: String) Result<Int, String> {
+        let cur = self.peek_kind();
+        let ok = match cur {
+            case TokKind.KwFun { match expected { case TokKind.KwFun { true } case _ { false } } }
+            case TokKind.KwLet { match expected { case TokKind.KwLet { true } case _ { false } } }
+            case TokKind.KwMut { match expected { case TokKind.KwMut { true } case _ { false } } }
+            case TokKind.KwIf { match expected { case TokKind.KwIf { true } case _ { false } } }
+            case TokKind.KwElse { match expected { case TokKind.KwElse { true } case _ { false } } }
+            case TokKind.KwWhile { match expected { case TokKind.KwWhile { true } case _ { false } } }
+            case TokKind.KwReturn { match expected { case TokKind.KwReturn { true } case _ { false } } }
+            case TokKind.KwPrint { match expected { case TokKind.KwPrint { true } case _ { false } } }
+            case TokKind.Ident { match expected { case TokKind.Ident { true } case _ { false } } }
+            case TokKind.IntLit { match expected { case TokKind.IntLit { true } case _ { false } } }
+            case TokKind.LParen { match expected { case TokKind.LParen { true } case _ { false } } }
+            case TokKind.RParen { match expected { case TokKind.RParen { true } case _ { false } } }
+            case TokKind.LBrace { match expected { case TokKind.LBrace { true } case _ { false } } }
+            case TokKind.RBrace { match expected { case TokKind.RBrace { true } case _ { false } } }
+            case TokKind.Comma { match expected { case TokKind.Comma { true } case _ { false } } }
+            case TokKind.Semi { match expected { case TokKind.Semi { true } case _ { false } } }
+            case TokKind.Assign { match expected { case TokKind.Assign { true } case _ { false } } }
+            case _ { false }
+        };
+        if !ok {
+            let line = self.peek_line();
+            let got = self.peek_text();
+            return Err("line {line}: expected {label}, found '{got}'");
+        }
+        self.advance();
+        return Ok(0);
+    }
+
+    fun parse_ident(mut self) Result<String, String> {
+        match self.peek_kind() {
+            case TokKind.Ident {
+                let name = self.peek_text();
+                self.advance();
+                return Ok(move name);
+            }
+            case _ {
+                let line = self.peek_line();
+                let got = self.peek_text();
+                return Err("line {line}: expected identifier, found '{got}'");
+            }
+        }
+    }
+
+    fun parse_program(mut self) Result<List<FuncDef>, String> {
+        mut funcs: List<FuncDef> = List.new();
+        while !self.is_eof() {
+            let f = self.parse_func()?;
+            funcs.push(move f);
+        }
+        return Ok(move funcs);
+    }
+
+    fun parse_func(mut self) Result<FuncDef, String> {
+        self.expect(TokKind.KwFun, "'fun'")?;
+        let name = self.parse_ident()?;
+        self.expect(TokKind.LParen, "'('")?;
+        mut params: List<String> = List.new();
+        let has_rparen = match self.peek_kind() {
+            case TokKind.RParen { true }
+            case _ { false }
+        };
+        if !has_rparen {
+            while true {
+                let p = self.parse_ident()?;
+                params.push(move p);
+                let is_comma = match self.peek_kind() {
+                    case TokKind.Comma { true }
+                    case _ { false }
+                };
+                if is_comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokKind.RParen, "')'")?;
+        let body = self.parse_block()?;
+        return Ok(FuncDef {
+            name: move name,
+            params: move params,
+            body: move body,
+        });
+    }
+
+    fun parse_block(mut self) Result<List<Handle<Stmt>>, String> {
+        self.expect(TokKind.LBrace, "'{{'")?;
+        mut stmts: List<Handle<Stmt>> = List.new();
+        while !self.is_eof() {
+            let is_end = match self.peek_kind() {
+                case TokKind.RBrace { true }
+                case _ { false }
+            };
+            if is_end {
+                break;
+            }
+            let st = self.parse_stmt()?;
+            stmts.push(st);
+        }
+        self.expect(TokKind.RBrace, "'}}'")?;
+        return Ok(move stmts);
+    }
+
+    fun parse_stmt(mut self) Result<Handle<Stmt>, String> {
+        match self.peek_kind() {
+            case TokKind.KwLet | TokKind.KwMut {
+                self.advance();
+                let name = self.parse_ident()?;
+                self.expect(TokKind.Assign, "'='")?;
+                let val = self.parse_expr()?;
+                self.expect(TokKind.Semi, "';'")?;
+                return Ok(self.stmts.insert(Stmt.Let(move name, val)));
+            }
+            case TokKind.KwPrint {
+                self.advance();
+                self.expect(TokKind.LParen, "'('")?;
+                let val = self.parse_expr()?;
+                self.expect(TokKind.RParen, "')'")?;
+                self.expect(TokKind.Semi, "';'")?;
+                return Ok(self.stmts.insert(Stmt.Print(val)));
+            }
+            case TokKind.KwReturn {
+                self.advance();
+                let val = self.parse_expr()?;
+                self.expect(TokKind.Semi, "';'")?;
+                return Ok(self.stmts.insert(Stmt.Return(val)));
+            }
+            case TokKind.KwIf {
+                self.advance();
+                let cond = self.parse_expr()?;
+                let then_b = self.parse_block()?;
+                mut else_b: List<Handle<Stmt>> = List.new();
+                let has_else = match self.peek_kind() {
+                    case TokKind.KwElse { true }
+                    case _ { false }
+                };
+                if has_else {
+                    self.advance();
+                    else_b = self.parse_block()?;
+                }
+                return Ok(self.stmts.insert(Stmt.If(cond, move then_b, move else_b)));
+            }
+            case TokKind.KwWhile {
+                self.advance();
+                let cond = self.parse_expr()?;
+                let body = self.parse_block()?;
+                return Ok(self.stmts.insert(Stmt.While(cond, move body)));
+            }
+            case TokKind.Ident {
+                let name = self.parse_ident()?;
+                self.expect(TokKind.Assign, "'='")?;
+                let val = self.parse_expr()?;
+                self.expect(TokKind.Semi, "';'")?;
+                return Ok(self.stmts.insert(Stmt.Assign(move name, val)));
+            }
+            case _ {
+                let line = self.peek_line();
+                let got = self.peek_text();
+                return Err("line {line}: unexpected statement token '{got}'");
+            }
+        }
+    }
+
+    fun parse_expr(mut self) Result<Handle<Expr>, String> {
+        return self.parse_comparison();
+    }
+
+    fun parse_comparison(mut self) Result<Handle<Expr>, String> {
+        mut left = self.parse_additive()?;
+        while true {
+            let op_opt: Option<BinOp> = match self.peek_kind() {
+                case TokKind.EqEq { Some(BinOp.Eq) }
+                case TokKind.BangEq { Some(BinOp.Ne) }
+                case TokKind.Lt { Some(BinOp.Lt) }
+                case TokKind.Le { Some(BinOp.Le) }
+                case TokKind.Gt { Some(BinOp.Gt) }
+                case TokKind.Ge { Some(BinOp.Ge) }
+                case _ { None }
+            };
+            if let Some(op) = op_opt {
+                self.advance();
+                let right = self.parse_additive()?;
+                left = self.exprs.insert(Expr.Binary(op, left, right));
+            } else {
+                break;
+            }
+        }
+        return Ok(left);
+    }
+
+    fun parse_additive(mut self) Result<Handle<Expr>, String> {
+        mut left = self.parse_multiplicative()?;
+        while true {
+            let op_opt: Option<BinOp> = match self.peek_kind() {
+                case TokKind.Plus { Some(BinOp.Add) }
+                case TokKind.Minus { Some(BinOp.Sub) }
+                case _ { None }
+            };
+            if let Some(op) = op_opt {
+                self.advance();
+                let right = self.parse_multiplicative()?;
+                left = self.exprs.insert(Expr.Binary(op, left, right));
+            } else {
+                break;
+            }
+        }
+        return Ok(left);
+    }
+
+    fun parse_multiplicative(mut self) Result<Handle<Expr>, String> {
+        mut left = self.parse_unary()?;
+        while true {
+            let op_opt: Option<BinOp> = match self.peek_kind() {
+                case TokKind.Star { Some(BinOp.Mul) }
+                case TokKind.Slash { Some(BinOp.Div) }
+                case _ { None }
+            };
+            if let Some(op) = op_opt {
+                self.advance();
+                let right = self.parse_unary()?;
+                left = self.exprs.insert(Expr.Binary(op, left, right));
+            } else {
+                break;
+            }
+        }
+        return Ok(left);
+    }
+
+    fun parse_unary(mut self) Result<Handle<Expr>, String> {
+        let is_minus = match self.peek_kind() {
+            case TokKind.Minus { true }
+            case _ { false }
+        };
+        if is_minus {
+            self.advance();
+            let inner = self.parse_unary()?;
+            return Ok(self.exprs.insert(Expr.Neg(inner)));
+        }
+        return self.parse_primary();
+    }
+
+    fun parse_primary(mut self) Result<Handle<Expr>, String> {
+        match self.peek_kind() {
+            case TokKind.IntLit {
+                let raw = self.peek_text();
+                self.advance();
+                let v = str.parse_int(raw)?;
+                return Ok(self.exprs.insert(Expr.IntLit(v)));
+            }
+            case TokKind.Ident {
+                let name = self.peek_text();
+                self.advance();
+                let is_call = match self.peek_kind() {
+                    case TokKind.LParen { true }
+                    case _ { false }
+                };
+                if is_call {
+                    self.advance();
+                    mut args: List<Handle<Expr>> = List.new();
+                    let empty_call = match self.peek_kind() {
+                        case TokKind.RParen { true }
+                        case _ { false }
+                    };
+                    if !empty_call {
+                        while true {
+                            let arg = self.parse_expr()?;
+                            args.push(arg);
+                            let is_comma = match self.peek_kind() {
+                                case TokKind.Comma { true }
+                                case _ { false }
+                            };
+                            if is_comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(TokKind.RParen, "')'")?;
+                    return Ok(self.exprs.insert(Expr.Call(move name, move args)));
+                }
+                return Ok(self.exprs.insert(Expr.Var(move name)));
+            }
+            case TokKind.LParen {
+                self.advance();
+                let inner = self.parse_expr()?;
+                self.expect(TokKind.RParen, "')'")?;
+                return Ok(inner);
+            }
+            case _ {
+                let line = self.peek_line();
+                let got = self.peek_text();
+                return Err("line {line}: expected expression, found '{got}'");
+            }
+        }
+    }
+}
+
+fun parse(move tokens: List<Token>) Result<Program, String> {
+    mut p = Parser.new(move tokens);
+    let funcs = p.parse_program()?;
+    return Ok(Program {
+        exprs: move p.exprs,
+        stmts: move p.stmts,
+        funcs: move funcs,
+    });
+}

@@ -1,0 +1,7 @@
+[package]
+name = "c_kv_httpd"
+version = "0.1.0"
+
+[c_deps]
+sources = ["c/fastcodec.c"]
+includes = ["c"]

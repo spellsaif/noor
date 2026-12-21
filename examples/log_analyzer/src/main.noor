@@ -1,0 +1,120 @@
+import "std/cli";
+import "std/fs";
+import "std/io";
+import "std/json";
+import "std/log";
+import "std/log" { Level, Logger };
+import "./stats.noor";
+
+fun sample_csv() String {
+    return "method,endpoint,status,latency_ms\nGET,/api/users,200,14\nPOST,/api/orders,201,85\nGET,/api/users,500,240\nGET,/api/health,200,3\nPOST,/api/orders,502,310\n";
+}
+
+fun main() Int {
+    mut parser = cli.Parser.new("log_analyzer", "Analyze HTTP access logs in CSV format");
+    parser = parser.optional("file", "f", "Path to input CSV file (uses built-in sample if omitted)");
+    parser = parser.option("format", "o", "text", "Output format: text | json | csv");
+    parser = parser.option("method", "m", "", "Filter by HTTP method (e.g. GET, POST)");
+    parser = parser.option("slow-ms", "s", "100", "Slow request threshold in milliseconds");
+    parser = parser.flag("verbose", "v", "Emit structured logs to stderr");
+
+    let matches = match parser.parse() {
+        case Ok(m) { move m }
+        case Err(e) {
+            io.eprintln("argument error: {e}");
+            io.eprintln(parser.help_text());
+            return 2;
+        }
+    };
+
+    let logger = if matches.has_flag("verbose") {
+        Logger.with_level("log_analyzer", Level.Debug)
+    } else {
+        Logger.with_level("log_analyzer", Level.Warn)
+    };
+
+    let slow_ms = match matches.get_int("slow-ms") {
+        case Ok(Some(v)) { v }
+        case Ok(None) { 100 }
+        case Err(e) {
+            io.eprintln("invalid --slow-ms: {e}");
+            return 2;
+        }
+    };
+
+    let format = matches.get_or("format", "text");
+    let method_filter = matches.get_or("method", "");
+
+    mut csv_text = "".clone();
+    if let Some(path) = matches.get("file") {
+        if !fs.is_file(path) {
+            logger.error("input file not found");
+            io.eprintln("error: file not found: {path}");
+            return 1;
+        }
+        match read_file(path) {
+            case Ok(s) { csv_text = move s; }
+            case Err(e) {
+                io.eprintln("error reading file: {e}");
+                return 1;
+            }
+        }
+    } else {
+        logger.debug("no --file specified; using built-in sample dataset");
+        csv_text = sample_csv();
+    }
+
+    let report = match stats.analyze_csv(csv_text, slow_ms, method_filter) {
+        case Ok(r) { move r }
+        case Err(e) {
+            io.eprintln("analysis failed: {e}");
+            return 1;
+        }
+    };
+
+    if format == "json" {
+        println(json.encode(report));
+    } else if format == "csv" {
+        io.print(stats.format_summary_csv(report));
+    } else {
+        io.print(stats.format_text_report(report));
+    }
+    return 0;
+}
+
+test "analyzes CSV records, filters by method, and encodes JSON and CSV summaries" {
+    let data = sample_csv();
+    let rep = stats.analyze_csv(data, 100, "") ?? stats.AnalysisReport {
+        total_requests: 0,
+        error_count: 0,
+        slow_count: 0,
+        min_ms: 0,
+        max_ms: 0,
+        avg_ms: 0,
+        endpoints: List.new(),
+    };
+    assert_eq(rep.total_requests, 5);
+    assert_eq(rep.error_count, 2);
+    assert_eq(rep.slow_count, 2);
+    assert_eq(rep.min_ms, 3);
+    assert_eq(rep.max_ms, 310);
+    assert_eq(rep.endpoints.len(), 3);
+
+    let encoded = json.encode(rep);
+    assert(encoded.len() > 20);
+    let summary_csv = stats.format_summary_csv(rep);
+    assert(summary_csv.len() > 20);
+
+    let only_post = stats.analyze_csv(data, 100, "post") ?? stats.AnalysisReport {
+        total_requests: 0,
+        error_count: 0,
+        slow_count: 0,
+        min_ms: 0,
+        max_ms: 0,
+        avg_ms: 0,
+        endpoints: List.new(),
+    };
+    assert_eq(only_post.total_requests, 2);
+    assert_eq(only_post.error_count, 1);
+    assert_eq(only_post.slow_count, 1);
+}
