@@ -63,6 +63,17 @@ int noor_net_tcp_local_port(int fd) {
     return (int)ntohs(sa.sin_port);
 }
 int noor_net_tcp_accept(int fd) {
+    /* Winsock2 SO_RCVTIMEO does not apply to accept(); poll first when set. */
+    DWORD tv = 0;
+    int tvlen = (int)sizeof(tv);
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (char *)&tv, &tvlen) == 0 && tv > 0) {
+        WSAPOLLFD pfd;
+        pfd.fd = (SOCKET)fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int rc = WSAPoll(&pfd, 1, (int)tv);
+        if (rc <= 0) return -1;
+    }
     SOCKET c = accept((SOCKET)fd, 0, 0);
     return (c == INVALID_SOCKET) ? -1 : (int)c;
 }
