@@ -4,13 +4,20 @@ Noor ships with a built-in, zero-dependency Language Server (`noor lsp`) support
 - Live syntax, type, ownership, and async diagnostics (`textDocument/publishDiagnostics`)
 - Document formatting (`textDocument/formatting`, powered by `noor fmt`)
 - Document outline symbols (`textDocument/documentSymbol`)
-- Hover docs & signatures (`textDocument/hover`)
-- Go to definition (`textDocument/definition`)
+- Cross-module & local Hover (`textDocument/hover`)
+- Cross-module & local Go-to-Definition (`textDocument/definition`)
+- Autocomplete (`textDocument/completion`)
+- Signature Help (`textDocument/signatureHelp`)
+- Find All References (`textDocument/references`)
+- Symbol Rename (`textDocument/rename`)
 
 ## VS Code
 
-1. Copy or symlink `editors/vscode` into `~/.vscode/extensions/noor-lang` for syntax highlighting and bracket/comment configuration.
-2. Connect `noor lsp` with any generic LSP client extension (or configure your editor to launch `noor lsp` for `.noor` files).
+Use the full zero-dependency extension in [`vscode/`](../../vscode/README.md), which launches `noor lsp` automatically and wires up all language features alongside syntax highlighting, icons, and snippets:
+
+```bash
+code --extensionDevelopmentPath="$(pwd)/vscode" .
+```
 
 ## Neovim (`nvim-lspconfig` / built-in `vim.lsp.start`)
 
