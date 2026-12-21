@@ -2555,7 +2555,7 @@ fn asan_arrow_callback_shorthand() {
         "#,
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n15\n3\n21\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "42\n15\n3\n21\n");
 }
 
 #[test]
@@ -2638,7 +2638,7 @@ fn asan_dyn_trait_stack_and_boxed_heterogeneous_list() {
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         concat!(
             "woof:Rex-the-very-good-dog-over-23-bytes:1\n",
             "woof:Rex-the-very-good-dog-over-23-bytes:4\n",
@@ -2684,7 +2684,7 @@ fn asan_owned_escaping_closures_and_captures() {
     );
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         concat!(
             "12\n",
             "30\n",
