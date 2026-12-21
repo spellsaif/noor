@@ -1,0 +1,252 @@
+// Structured leveled logger writing to stderr with UTC ISO-8601 timestamps.
+// Supports both human-readable text and JSON-lines output.
+
+import "std/io" as io;
+import "std/string" as str;
+import "std/time" as time;
+
+enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Off,
+}
+
+fun level_rank(level: Level) Int {
+    match level {
+        case Level.Debug { return 10; }
+        case Level.Info { return 20; }
+        case Level.Warn { return 30; }
+        case Level.Error { return 40; }
+        case Level.Off { return 100; }
+    }
+}
+
+fun level_name(level: Level) String {
+    match level {
+        case Level.Debug { return "DEBUG"; }
+        case Level.Info { return "INFO"; }
+        case Level.Warn { return "WARN"; }
+        case Level.Error { return "ERROR"; }
+        case Level.Off { return "OFF"; }
+    }
+}
+
+fun parse_level(in s: String) Result<Level, String> {
+    let lower = str.to_lower(s.trim());
+    if lower == "debug" {
+        return Ok(Level.Debug);
+    }
+    if lower == "info" {
+        return Ok(Level.Info);
+    }
+    if lower == "warn" || lower == "warning" {
+        return Ok(Level.Warn);
+    }
+    if lower == "error" || lower == "err" {
+        return Ok(Level.Error);
+    }
+    if lower == "off" || lower == "none" {
+        return Ok(Level.Off);
+    }
+    return Err("unknown log level: " + s);
+}
+
+fun push_json_escaped(mut sb: str.StringBuilder, in s: String) {
+    sb.push_byte(34);
+    mut i = 0;
+    let n = s.len();
+    while i < n {
+        let b = s.byte_at(i);
+        if b == 34 {
+            sb.push_str("\\\"");
+        } else if b == 92 {
+            sb.push_str("\\\\");
+        } else if b == 10 {
+            sb.push_str("\\n");
+        } else if b == 13 {
+            sb.push_str("\\r");
+        } else if b == 9 {
+            sb.push_str("\\t");
+        } else if b < 32 {
+            sb.push_str("\\u00");
+            let hex = "0123456789abcdef";
+            sb.push_byte(hex.byte_at((b / 16) % 16));
+            sb.push_byte(hex.byte_at(b % 16));
+        } else {
+            sb.push_byte(b);
+        }
+        i += 1;
+    }
+    sb.push_byte(34);
+}
+
+fun text_field_needs_quotes(in s: String) Bool {
+    if s.len() == 0 {
+        return true;
+    }
+    mut i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b <= 32 || b == 34 || b == 61 {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+struct Logger {
+    min_level: Level,
+    target: String,
+    json: Bool,
+}
+
+impl Logger {
+    fun new(in target: String) Logger {
+        return Logger {
+            min_level: Level.Info,
+            target: target.clone(),
+            json: false,
+        };
+    }
+
+    fun with_level(in target: String, level: Level) Logger {
+        return Logger {
+            min_level: level.clone(),
+            target: target.clone(),
+            json: false,
+        };
+    }
+
+    fun json(in target: String, level: Level) Logger {
+        return Logger {
+            min_level: level.clone(),
+            target: target.clone(),
+            json: true,
+        };
+    }
+
+    fun set_level(mut self, level: Level) {
+        self.min_level = level.clone();
+    }
+
+    fun enabled(in self, level: Level) Bool {
+        return level_rank(level) >= level_rank(self.min_level) && level_rank(level) < 100;
+    }
+
+    fun format_line_at(in self, in ts: String, level: Level, in msg: String, in fields: Map<String, String>) String {
+        mut sb = str.StringBuilder.new();
+        let lname = level_name(level);
+        let keys = fields.keys();
+        if self.json {
+            sb.push_byte(123);
+            sb.push_str("\"ts\":");
+            push_json_escaped(mut sb, ts);
+            sb.push_str(",\"level\":");
+            push_json_escaped(mut sb, lname);
+            if self.target.len() > 0 {
+                sb.push_str(",\"target\":");
+                push_json_escaped(mut sb, self.target);
+            }
+            sb.push_str(",\"msg\":");
+            push_json_escaped(mut sb, msg);
+            mut i = 0;
+            while i < keys.len() {
+                fields.with(keys[i], fun(in v) {
+                    sb.push_byte(44);
+                    push_json_escaped(mut sb, keys[i]);
+                    sb.push_byte(58);
+                    push_json_escaped(mut sb, v);
+                });
+                i += 1;
+            }
+            sb.push_byte(125);
+            return sb.to_string();
+        }
+
+        sb.push_str(ts);
+        sb.push_byte(32);
+        sb.push_str(lname);
+        if lname.len() == 4 {
+            sb.push_byte(32);
+        }
+        if self.target.len() > 0 {
+            sb.push_str(" [");
+            sb.push_str(self.target);
+            sb.push_byte(93);
+        }
+        sb.push_byte(32);
+        sb.push_str(msg);
+        mut i = 0;
+        while i < keys.len() {
+            fields.with(keys[i], fun(in v) {
+                sb.push_byte(32);
+                sb.push_str(keys[i]);
+                sb.push_byte(61);
+                if text_field_needs_quotes(v) {
+                    push_json_escaped(mut sb, v);
+                } else {
+                    sb.push_str(v);
+                }
+            });
+            i += 1;
+        }
+        return sb.to_string();
+    }
+
+    fun format_line(in self, level: Level, in msg: String, in fields: Map<String, String>) String {
+        let ts = time.DateTime.now_utc().to_iso8601_ms();
+        return self.format_line_at(ts, level, msg, fields);
+    }
+
+    fun log_fields(in self, level: Level, in msg: String, in fields: Map<String, String>) {
+        if !self.enabled(level) {
+            return;
+        }
+        let line = self.format_line(level, msg, fields);
+        io.eprintln(line);
+    }
+
+    fun log(in self, level: Level, in msg: String) {
+        if !self.enabled(level) {
+            return;
+        }
+        let empty = Map<String, String>.new();
+        let line = self.format_line(level, msg, empty);
+        io.eprintln(line);
+    }
+
+    fun debug(in self, in msg: String) {
+        self.log(Level.Debug, msg);
+    }
+
+    fun info(in self, in msg: String) {
+        self.log(Level.Info, msg);
+    }
+
+    fun warn(in self, in msg: String) {
+        self.log(Level.Warn, msg);
+    }
+
+    fun error(in self, in msg: String) {
+        self.log(Level.Error, msg);
+    }
+
+    fun debug_fields(in self, in msg: String, in fields: Map<String, String>) {
+        self.log_fields(Level.Debug, msg, fields);
+    }
+
+    fun info_fields(in self, in msg: String, in fields: Map<String, String>) {
+        self.log_fields(Level.Info, msg, fields);
+    }
+
+    fun warn_fields(in self, in msg: String, in fields: Map<String, String>) {
+        self.log_fields(Level.Warn, msg, fields);
+    }
+
+    fun error_fields(in self, in msg: String, in fields: Map<String, String>) {
+        self.log_fields(Level.Error, msg, fields);
+    }
+}

@@ -1,0 +1,184 @@
+// Cross-platform TLS 1.2 / 1.3 client streams over dynamically loaded OpenSSL (libssl).
+// Works out of the box with GCC, Clang, and TinyCC without extra --link flags.
+
+extern fun malloc(size: CUsize) Ptr;
+extern fun free(ptr: Ptr) Void;
+extern fun noor_tls_available() CInt;
+extern fun noor_tls_connect(host: CStr, port: CInt, ca_file: CStr, verify: CInt) Ptr;
+extern fun noor_tls_read(handle: Ptr, buf: Ptr, len: CUsize) Int;
+extern fun noor_tls_write(handle: Ptr, buf: Ptr, len: CUsize) Int;
+extern fun noor_tls_set_read_timeout(handle: Ptr, ms: Int) CInt;
+extern fun noor_tls_set_write_timeout(handle: Ptr, ms: Int) CInt;
+extern fun noor_tls_set_nodelay(handle: Ptr, enabled: CInt) CInt;
+extern fun noor_tls_close(handle: Ptr) Void;
+
+fun is_available() Bool {
+    mut ok = 0;
+    unsafe {
+        ok = noor_tls_available();
+    }
+    return ok != 0;
+}
+
+struct TlsStream {
+    handle: Ptr,
+}
+
+fun connect_internal(in host: String, port: Int, in ca_file: String, verify: Int) Result<TlsStream, String> {
+    if port < 0 || port > 65535 {
+        return Err("port out of range (expected 0..=65535)");
+    }
+    if !is_available() {
+        return Err("TLS unavailable: failed to load system OpenSSL (libssl)");
+    }
+    mut h = Ptr.null();
+    host.with_cstr(fun(c_host) {
+        ca_file.with_cstr(fun(c_ca) {
+            unsafe {
+                h = noor_tls_connect(c_host, port, c_ca, verify);
+            }
+        });
+    });
+    if h.is_null() {
+        return Err("TLS connect, handshake, or certificate verification failed");
+    }
+    return Ok(TlsStream { handle: h });
+}
+
+impl TlsStream {
+    fun connect(in host: String, port: Int) Result<TlsStream, String> {
+        return connect_internal(host, port, "", 1);
+    }
+
+    fun connect_with_ca(in host: String, port: Int, in ca_file: String) Result<TlsStream, String> {
+        return connect_internal(host, port, ca_file, 1);
+    }
+
+    fun connect_insecure(in host: String, port: Int) Result<TlsStream, String> {
+        return connect_internal(host, port, "", 0);
+    }
+
+    fun read_bytes(in self, max_bytes: Int) Result<String, String> {
+        if self.handle.is_null() {
+            return Err("TlsStream is closed");
+        }
+        mut cap = 1;
+        if max_bytes > 0 {
+            cap = max_bytes;
+        }
+        unsafe {
+            let buf = malloc(cap);
+            if buf.is_null() {
+                return Err("out of memory allocating TLS recv buffer");
+            }
+            let n = noor_tls_read(self.handle, buf, cap);
+            if n == -2 {
+                free(buf);
+                return Err("TLS read() timed out");
+            }
+            if n < 0 {
+                free(buf);
+                return Err("TLS read() failed");
+            }
+            let out = buf.to_string_len(n);
+            free(buf);
+            return Ok(out);
+        }
+    }
+
+    fun write_all(in self, in data: String) Result<Int, String> {
+        if self.handle.is_null() {
+            return Err("TlsStream is closed");
+        }
+        let total = data.len();
+        if total == 0 {
+            return Ok(0);
+        }
+        mut sent = 0;
+        mut failed = false;
+        let h = self.handle;
+        data.with_cstr(fun(ptr) {
+            while sent < total && !failed {
+                mut n = 0;
+                unsafe {
+                    n = noor_tls_write(h, ptr.offset(sent), total - sent);
+                }
+                if n <= 0 {
+                    failed = true;
+                } else {
+                    sent += n;
+                }
+            }
+        });
+        if failed {
+            return Err("TLS write() failed");
+        }
+        return Ok(sent);
+    }
+
+    fun set_read_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.handle.is_null() {
+            return Err("TlsStream is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_tls_set_read_timeout(self.handle, ms);
+        }
+        if rc != 0 {
+            return Err("set_read_timeout_ms() failed");
+        }
+        return Ok(true);
+    }
+
+    fun set_write_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.handle.is_null() {
+            return Err("TlsStream is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_tls_set_write_timeout(self.handle, ms);
+        }
+        if rc != 0 {
+            return Err("set_write_timeout_ms() failed");
+        }
+        return Ok(true);
+    }
+
+    fun set_nodelay(in self, enabled: Bool) Result<Bool, String> {
+        if self.handle.is_null() {
+            return Err("TlsStream is closed");
+        }
+        mut flag = 0;
+        if enabled {
+            flag = 1;
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_tls_set_nodelay(self.handle, flag);
+        }
+        if rc != 0 {
+            return Err("set_nodelay() failed");
+        }
+        return Ok(true);
+    }
+
+    fun close(mut self) {
+        if !self.handle.is_null() {
+            let h = self.handle;
+            self.handle = Ptr.null();
+            unsafe {
+                noor_tls_close(h);
+            }
+        }
+    }
+
+    fun drop(mut self) {
+        self.close();
+    }
+}

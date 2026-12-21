@@ -1,6 +1,55 @@
+// Time, monotonic clocks, Duration, and UTC DateTime / ISO-8601 (`import "std/time";`).
+
+import "std/string" { StringBuilder };
+
 extern fun noor_time_now_ms() Int;
 extern fun noor_time_monotonic_ms() Int;
 extern fun noor_time_sleep_ms(ms: Int) Void;
+
+struct Duration {
+    ms: Int,
+}
+
+impl Duration {
+    fun from_ms(ms: Int) Duration {
+        return Duration { ms: ms };
+    }
+
+    fun from_secs(secs: Int) Duration {
+        return Duration { ms: secs * 1000 };
+    }
+
+    fun from_mins(mins: Int) Duration {
+        return Duration { ms: mins * 60000 };
+    }
+
+    fun from_hours(hours: Int) Duration {
+        return Duration { ms: hours * 3600000 };
+    }
+
+    fun from_days(days: Int) Duration {
+        return Duration { ms: days * 86400000 };
+    }
+
+    fun as_ms(in self) Int {
+        return self.ms;
+    }
+
+    fun as_secs(in self) Int {
+        return self.ms / 1000;
+    }
+
+    fun add(in self, in other: Duration) Duration {
+        return Duration { ms: self.ms + other.ms };
+    }
+
+    fun sub(in self, in other: Duration) Duration {
+        if self.ms <= other.ms {
+            return Duration { ms: 0 };
+        }
+        return Duration { ms: self.ms - other.ms };
+    }
+}
 
 struct Instant {
     start_ms: Int,
@@ -25,6 +74,10 @@ impl Instant {
         }
         return now - self.start_ms;
     }
+
+    fun elapsed(in self) Duration {
+        return Duration { ms: self.elapsed_ms() };
+    }
 }
 
 fun now_ms() Int {
@@ -47,4 +100,325 @@ fun sleep_ms(ms: Int) {
     unsafe {
         noor_time_sleep_ms(ms);
     }
+}
+
+fun sleep(in d: Duration) {
+    if d.ms > 0 {
+        sleep_ms(d.ms);
+    }
+}
+
+fun floor_div(a: Int, b: Int) Int {
+    let q = a / b;
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) {
+        return q - 1;
+    }
+    return q;
+}
+
+fun floor_mod(a: Int, b: Int) Int {
+    let r = a % b;
+    if r < 0 {
+        return r + b;
+    }
+    return r;
+}
+
+fun is_leap_year(year: Int) Bool {
+    return (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+}
+
+fun days_in_month(year: Int, month: Int) Int {
+    if month == 1 || month == 3 || month == 5 || month == 7 || month == 8 || month == 10 || month == 12 {
+        return 31;
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30;
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29;
+        }
+        return 28;
+    }
+    return 0;
+}
+
+fun push_padded(mut sb: StringBuilder, val: Int, width: Int) {
+    let s = val.to_string();
+    mut pad = width - s.len();
+    while pad > 0 {
+        sb.push_byte(48);
+        pad -= 1;
+    }
+    sb.push_str(s);
+}
+
+fun parse_fixed_uint(in s: String, start: Int, len: Int) Option<Int> {
+    if start < 0 || start + len > s.len() || len <= 0 {
+        return None;
+    }
+    mut acc = 0;
+    mut i = 0;
+    while i < len {
+        let b = s.byte_at(start + i);
+        if b < 48 || b > 57 {
+            return None;
+        }
+        acc = acc * 10 + (b - 48);
+        i += 1;
+    }
+    return Some(acc);
+}
+
+struct DateTime {
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    millis: Int,
+}
+
+impl DateTime {
+    fun from_unix_ms(unix_ms: Int) DateTime {
+        let total_secs = floor_div(unix_ms, 1000);
+        let millis = floor_mod(unix_ms, 1000);
+        let days = floor_div(total_secs, 86400);
+        let sec_of_day = floor_mod(total_secs, 86400);
+
+        let hour = sec_of_day / 3600;
+        let minute = (sec_of_day % 3600) / 60;
+        let second = sec_of_day % 60;
+
+        // Howard Hinnant's civil_from_days (proleptic Gregorian calendar).
+        let z = days + 719468;
+        let era = floor_div(z, 146097);
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if month <= 2 { y + 1 } else { y };
+
+        return DateTime {
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            millis: millis,
+        };
+    }
+
+    fun now_utc() DateTime {
+        return DateTime.from_unix_ms(now_ms());
+    }
+
+    fun to_unix_days(in self) Int {
+        // Howard Hinnant's days_from_civil.
+        let y = if self.month <= 2 { self.year - 1 } else { self.year };
+        let era = floor_div(y, 400);
+        let yoe = y - era * 400;
+        let m_adj = if self.month > 2 { self.month - 3 } else { self.month + 9 };
+        let doy = (153 * m_adj + 2) / 5 + self.day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    fun to_unix_ms(in self) Int {
+        let days = self.to_unix_days();
+        let secs = days * 86400 + self.hour * 3600 + self.minute * 60 + self.second;
+        return secs * 1000 + self.millis;
+    }
+
+    // ISO-8601 weekday: 1 = Monday .. 7 = Sunday.
+    fun weekday(in self) Int {
+        return floor_mod(self.to_unix_days() + 3, 7) + 1;
+    }
+
+    fun to_iso8601_ms(in self) String {
+        mut sb = StringBuilder.new();
+        if self.year < 0 {
+            sb.push_byte(45);
+            push_padded(mut sb, -self.year, 4);
+        } else {
+            push_padded(mut sb, self.year, 4);
+        }
+        sb.push_byte(45);
+        push_padded(mut sb, self.month, 2);
+        sb.push_byte(45);
+        push_padded(mut sb, self.day, 2);
+        sb.push_byte(84);
+        push_padded(mut sb, self.hour, 2);
+        sb.push_byte(58);
+        push_padded(mut sb, self.minute, 2);
+        sb.push_byte(58);
+        push_padded(mut sb, self.second, 2);
+        sb.push_byte(46);
+        push_padded(mut sb, self.millis, 3);
+        sb.push_byte(90);
+        return sb.finish();
+    }
+
+    fun to_iso8601(in self) String {
+        if self.millis > 0 {
+            return self.to_iso8601_ms();
+        }
+        mut sb = StringBuilder.new();
+        if self.year < 0 {
+            sb.push_byte(45);
+            push_padded(mut sb, -self.year, 4);
+        } else {
+            push_padded(mut sb, self.year, 4);
+        }
+        sb.push_byte(45);
+        push_padded(mut sb, self.month, 2);
+        sb.push_byte(45);
+        push_padded(mut sb, self.day, 2);
+        sb.push_byte(84);
+        push_padded(mut sb, self.hour, 2);
+        sb.push_byte(58);
+        push_padded(mut sb, self.minute, 2);
+        sb.push_byte(58);
+        push_padded(mut sb, self.second, 2);
+        sb.push_byte(90);
+        return sb.finish();
+    }
+
+    fun parse_iso8601(in raw: String) Result<DateTime, String> {
+        let s = raw.trim();
+        let n = s.len();
+        // Minimum format: YYYY-MM-DDTHH:MM:SSZ (20 bytes)
+        if n < 20 {
+            return Err("ISO-8601 timestamp too short: '" + raw.clone() + "'");
+        }
+        if s.byte_at(4) != 45 || s.byte_at(7) != 45 || (s.byte_at(10) != 84 && s.byte_at(10) != 116 && s.byte_at(10) != 32) || s.byte_at(13) != 58 || s.byte_at(16) != 58 {
+            return Err("invalid ISO-8601 separators in '" + raw.clone() + "'");
+        }
+        mut year = 0;
+        match parse_fixed_uint(s, 0, 4) {
+            case Some(v) { year = v; }
+            case None { return Err("invalid ISO-8601 year"); }
+        }
+        mut month = 0;
+        match parse_fixed_uint(s, 5, 2) {
+            case Some(v) { month = v; }
+            case None { return Err("invalid ISO-8601 month"); }
+        }
+        mut day = 0;
+        match parse_fixed_uint(s, 8, 2) {
+            case Some(v) { day = v; }
+            case None { return Err("invalid ISO-8601 day"); }
+        }
+        mut hour = 0;
+        match parse_fixed_uint(s, 11, 2) {
+            case Some(v) { hour = v; }
+            case None { return Err("invalid ISO-8601 hour"); }
+        }
+        mut minute = 0;
+        match parse_fixed_uint(s, 14, 2) {
+            case Some(v) { minute = v; }
+            case None { return Err("invalid ISO-8601 minute"); }
+        }
+        mut second = 0;
+        match parse_fixed_uint(s, 17, 2) {
+            case Some(v) { second = v; }
+            case None { return Err("invalid ISO-8601 second"); }
+        }
+        if month < 1 || month > 12 {
+            return Err("ISO-8601 month out of range 1..12");
+        }
+        let max_day = days_in_month(year, month);
+        if day < 1 || day > max_day {
+            return Err("ISO-8601 day out of range for month");
+        }
+        if hour > 23 || minute > 59 || second > 59 {
+            return Err("ISO-8601 time component out of range");
+        }
+
+        mut pos = 19;
+        mut millis = 0;
+        if pos < n && s.byte_at(pos) == 46 {
+            pos += 1;
+            let frac_start = pos;
+            mut mult = 100;
+            while pos < n {
+                let b = s.byte_at(pos);
+                if b < 48 || b > 57 {
+                    break;
+                }
+                if mult > 0 {
+                    millis += (b - 48) * mult;
+                    mult /= 10;
+                }
+                pos += 1;
+            }
+            if pos == frac_start {
+                return Err("ISO-8601 fractional seconds missing digits");
+            }
+        }
+
+        if pos >= n {
+            return Err("ISO-8601 timestamp missing timezone ('Z' or '+/-HH:MM')");
+        }
+        let tz = s.byte_at(pos);
+        mut offset_ms = 0;
+        if tz == 90 || tz == 122 {
+            if pos + 1 != n {
+                return Err("trailing characters after ISO-8601 'Z'");
+            }
+        } else if tz == 43 || tz == 45 {
+            if pos + 6 != n || s.byte_at(pos + 3) != 58 {
+                return Err("invalid ISO-8601 timezone offset (expected +/-HH:MM)");
+            }
+            mut off_h = 0;
+            match parse_fixed_uint(s, pos + 1, 2) {
+                case Some(v) { off_h = v; }
+                case None { return Err("invalid ISO-8601 timezone hour"); }
+            }
+            mut off_m = 0;
+            match parse_fixed_uint(s, pos + 4, 2) {
+                case Some(v) { off_m = v; }
+                case None { return Err("invalid ISO-8601 timezone minute"); }
+            }
+            if off_h > 23 || off_m > 59 {
+                return Err("ISO-8601 timezone offset out of range");
+            }
+            offset_ms = (off_h * 3600 + off_m * 60) * 1000;
+            if tz == 45 {
+                offset_ms = -offset_ms;
+            }
+        } else {
+            return Err("invalid ISO-8601 timezone indicator");
+        }
+
+        let dt = DateTime {
+            year: year,
+            month: month,
+            day: day,
+            hour: hour,
+            minute: minute,
+            second: second,
+            millis: millis,
+        };
+        if offset_ms == 0 {
+            return Ok(dt);
+        }
+        return Ok(DateTime.from_unix_ms(dt.to_unix_ms() - offset_ms));
+    }
+}
+
+fun format_iso8601(unix_ms: Int) String {
+    return DateTime.from_unix_ms(unix_ms).to_iso8601();
+}
+
+fun parse_iso8601(in raw: String) Result<Int, String> {
+    let dt = DateTime.parse_iso8601(raw)?;
+    return Ok(dt.to_unix_ms());
 }

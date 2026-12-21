@@ -1,6 +1,8 @@
-// HTTP/1.1 server standard library built on `std/net`.
+// HTTP/1.1 server & client standard library built on `std/net`.
 
 import "std/net";
+import "std/tls";
+import "std/string" { StringBuilder };
 
 struct Header {
     name: String,
@@ -26,6 +28,14 @@ struct Response {
 
 struct Server {
     listener: net.TcpListener,
+}
+
+struct Url {
+    scheme: String,
+    host: String,
+    port: Int,
+    path: String,
+    query: String,
 }
 
 fun ascii_lower_byte(b: Int) Int {
@@ -151,10 +161,11 @@ impl Request {
     }
 
     fun has_header(in self, in name: String) Bool {
-        match self.header(name) {
-            case Some(_) { return true; }
-            case None { return false; }
-        }
+        return has_response_header(self.headers, name);
+    }
+
+    fun query_params(in self) Map<String, String> {
+        return parse_query(self.query);
     }
 }
 
@@ -196,6 +207,22 @@ impl Response {
             value: value.clone(),
         });
         return out;
+    }
+
+    fun header(in self, in name: String) Option<String> {
+        mut i = 0;
+        let n = self.headers.len();
+        while i < n {
+            if eq_ignore_ascii_case(self.headers[i].name, name) {
+                return Some(self.headers[i].value.clone());
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    fun has_header(in self, in name: String) Bool {
+        return has_response_header(self.headers, name);
     }
 }
 
@@ -346,27 +373,39 @@ fun has_response_header(in headers: List<Header>, in name: String) Bool {
 }
 
 fun format_http_response(in resp: Response) String {
-    mut out = "HTTP/1.1 " + resp.status.to_string() + " " + reason_phrase(resp.status) + "\r\n";
+    mut sb = StringBuilder.new();
+    sb.push_str("HTTP/1.1 ");
+    sb.push_str(resp.status.to_string());
+    sb.push_byte(32);
+    sb.push_str(reason_phrase(resp.status));
+    sb.push_str("\r\n");
     if !has_response_header(resp.headers, "Content-Type") {
-        out = out + "Content-Type: " + sanitize_header_text(resp.content_type) + "\r\n";
+        sb.push_str("Content-Type: ");
+        sb.push_str(sanitize_header_text(resp.content_type));
+        sb.push_str("\r\n");
     }
     if !has_response_header(resp.headers, "Content-Length") {
-        out = out + "Content-Length: " + resp.body.len().to_string() + "\r\n";
+        sb.push_str("Content-Length: ");
+        sb.push_str(resp.body.len().to_string());
+        sb.push_str("\r\n");
     }
     if !has_response_header(resp.headers, "Connection") {
-        out = out + "Connection: close\r\n";
+        sb.push_str("Connection: close\r\n");
     }
     mut i = 0;
     let n = resp.headers.len();
     while i < n {
         let hname = sanitize_header_text(resp.headers[i].name);
         let hval = sanitize_header_text(resp.headers[i].value);
-        out = out + hname + ": " + hval + "\r\n";
+        sb.push_str(hname);
+        sb.push_str(": ");
+        sb.push_str(hval);
+        sb.push_str("\r\n");
         i += 1;
     }
-    out = out + "\r\n";
-    out = out + resp.body;
-    return out;
+    sb.push_str("\r\n");
+    sb.push_str(resp.body);
+    return sb.to_string();
 }
 
 impl Server {
@@ -427,4 +466,817 @@ fun listen(in host: String, port: Int, handler: fun(in Request) Response) Result
     let res = srv.serve(handler);
     srv.close();
     return res;
+}
+
+// --- URL, Query String & Percent-Encoding Helpers ---
+
+fun hex_digit_val(b: Int) Int {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 97 && b <= 102 {
+        return 10 + (b - 97);
+    }
+    if b >= 65 && b <= 70 {
+        return 10 + (b - 65);
+    }
+    return -1;
+}
+
+fun parse_hex_nonneg(in s: String) Option<Int> {
+    let trimmed = trim_ascii(s);
+    if trimmed.len() == 0 {
+        return None;
+    }
+    mut acc = 0;
+    mut i = 0;
+    let n = trimmed.len();
+    while i < n {
+        let d = hex_digit_val(trimmed.byte_at(i));
+        if d < 0 {
+            return None;
+        }
+        if acc > (9223372036854775807 - d) / 16 {
+            return None;
+        }
+        acc = acc * 16 + d;
+        i += 1;
+    }
+    return Some(acc);
+}
+
+fun is_url_unreserved(b: Int) Bool {
+    if b >= 65 && b <= 90 {
+        return true;
+    }
+    if b >= 97 && b <= 122 {
+        return true;
+    }
+    if b >= 48 && b <= 57 {
+        return true;
+    }
+    return b == 45 || b == 95 || b == 46 || b == 126;
+}
+
+fun url_encode(in s: String) String {
+    let hex = "0123456789ABCDEF";
+    mut sb = StringBuilder.new();
+    let n = s.len();
+    mut i = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if is_url_unreserved(b) {
+            sb.push_byte(b);
+        } else {
+            sb.push_byte(37);
+            sb.push_byte(hex.byte_at(b / 16));
+            sb.push_byte(hex.byte_at(b % 16));
+        }
+        i += 1;
+    }
+    return sb.finish();
+}
+
+fun url_decode(in s: String) Result<String, String> {
+    mut sb = StringBuilder.new();
+    let n = s.len();
+    mut i = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b == 43 {
+            sb.push_byte(32);
+            i += 1;
+        } else if b == 37 {
+            if i + 2 >= n {
+                return Err("incomplete percent-encoding in URL");
+            }
+            let hi = hex_digit_val(s.byte_at(i + 1));
+            let lo = hex_digit_val(s.byte_at(i + 2));
+            if hi < 0 || lo < 0 {
+                return Err("invalid hex digit in percent-encoding");
+            }
+            sb.push_byte(hi * 16 + lo);
+            i += 3;
+        } else {
+            sb.push_byte(b);
+            i += 1;
+        }
+    }
+    return Ok(sb.finish());
+}
+
+fun parse_query(in raw_query: String) Map<String, String> {
+    mut out = Map<String, String>.new();
+    mut q = raw_query.clone();
+    if q.len() > 0 && q.byte_at(0) == 63 {
+        q = q.slice(Span.new(1, q.len() - 1));
+    }
+    if q.len() == 0 {
+        return out;
+    }
+    let parts = q.split("&");
+    mut i = 0;
+    let n = parts.len();
+    while i < n {
+        let part = parts[i].clone();
+        if part.len() > 0 {
+            let eq = find_byte(part, 61, 0);
+            mut raw_k = part.clone();
+            mut raw_v = "";
+            if eq >= 0 {
+                raw_k = part.slice(Span.new(0, eq));
+                raw_v = part.slice(Span.new(eq + 1, part.len() - eq - 1));
+            }
+            mut k = raw_k.clone();
+            match url_decode(raw_k) {
+                case Ok(dk) { k = dk; }
+                case Err(_) {}
+            }
+            mut v = raw_v.clone();
+            match url_decode(raw_v) {
+                case Ok(dv) { v = dv; }
+                case Err(_) {}
+            }
+            out.insert(move k, move v);
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fun parse_url(in raw: String) Result<Url, String> {
+    let trimmed = trim_ascii(raw);
+    let n = trimmed.len();
+    mut scheme_end = -1;
+    mut i = 0;
+    while i + 2 < n {
+        if trimmed.byte_at(i) == 58 && trimmed.byte_at(i + 1) == 47 && trimmed.byte_at(i + 2) == 47 {
+            scheme_end = i;
+            break;
+        }
+        i += 1;
+    }
+    if scheme_end <= 0 {
+        return Err("URL must include a scheme such as 'http://'");
+    }
+    let scheme_raw = trimmed.slice(Span.new(0, scheme_end));
+    mut scheme_sb = StringBuilder.new();
+    mut si = 0;
+    while si < scheme_raw.len() {
+        scheme_sb.push_byte(ascii_lower_byte(scheme_raw.byte_at(si)));
+        si += 1;
+    }
+    let scheme = scheme_sb.finish();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+
+    let rest = trimmed.slice(Span.new(scheme_end + 3, n - scheme_end - 3));
+    let rlen = rest.len();
+    if rlen == 0 {
+        return Err("URL is missing a host");
+    }
+
+    // Split authority from path/query
+    mut auth_end = rlen;
+    let slash_pos = find_byte(rest, 47, 0);
+    let q_pos = find_byte(rest, 63, 0);
+    if slash_pos >= 0 && slash_pos < auth_end {
+        auth_end = slash_pos;
+    }
+    if q_pos >= 0 && q_pos < auth_end {
+        auth_end = q_pos;
+    }
+    let authority = rest.slice(Span.new(0, auth_end));
+    let tail = rest.slice(Span.new(auth_end, rlen - auth_end));
+
+    // Parse host[:port] (supporting bracketed IPv6 like [::1]:8080)
+    mut host = "";
+    mut port = default_port;
+    if authority.len() == 0 {
+        return Err("URL is missing a host");
+    }
+    if authority.byte_at(0) == 91 {
+        let close_br = find_byte(authority, 93, 1);
+        if close_br < 0 {
+            return Err("unclosed IPv6 bracket in URL host");
+        }
+        host = authority.slice(Span.new(1, close_br - 1));
+        if close_br + 1 < authority.len() {
+            if authority.byte_at(close_br + 1) != 58 {
+                return Err("expected ':' after IPv6 host bracket");
+            }
+            let port_str = authority.slice(Span.new(close_br + 2, authority.len() - close_br - 2));
+            match parse_nonneg_int(port_str) {
+                case Some(p) {
+                    if p <= 0 || p > 65535 {
+                        return Err("URL port out of range 1..65535");
+                    }
+                    port = p;
+                }
+                case None { return Err("invalid port in URL"); }
+            }
+        }
+    } else {
+        let colon = find_byte(authority, 58, 0);
+        if colon >= 0 {
+            host = authority.slice(Span.new(0, colon));
+            let port_str = authority.slice(Span.new(colon + 1, authority.len() - colon - 1));
+            match parse_nonneg_int(port_str) {
+                case Some(p) {
+                    if p <= 0 || p > 65535 {
+                        return Err("URL port out of range 1..65535");
+                    }
+                    port = p;
+                }
+                case None { return Err("invalid port in URL"); }
+            }
+        } else {
+            host = authority.clone();
+        }
+    }
+    if host.len() == 0 {
+        return Err("URL host cannot be empty");
+    }
+
+    // Split path & query (strip #fragment if present)
+    mut clean_tail = tail.clone();
+    let hash_pos = find_byte(clean_tail, 35, 0);
+    if hash_pos >= 0 {
+        clean_tail = clean_tail.slice(Span.new(0, hash_pos));
+    }
+    mut path = "/";
+    mut query = "";
+    if clean_tail.len() > 0 {
+        let tq = find_byte(clean_tail, 63, 0);
+        if tq >= 0 {
+            let p_part = clean_tail.slice(Span.new(0, tq));
+            if p_part.len() > 0 {
+                path = p_part;
+            }
+            query = clean_tail.slice(Span.new(tq + 1, clean_tail.len() - tq - 1));
+        } else {
+            path = clean_tail;
+        }
+    }
+
+    return Ok(Url {
+        scheme: scheme,
+        host: host,
+        port: port,
+        path: path,
+        query: query,
+    });
+}
+
+// --- HTTP/1.1 Client ---
+
+fun format_http_request(in method: String, in url: Url, in headers: List<Header>, in body: String) String {
+    mut sb = StringBuilder.new();
+    sb.push_str(sanitize_header_text(method));
+    sb.push_byte(32);
+    sb.push_str(url.path);
+    if url.query.len() > 0 {
+        sb.push_byte(63);
+        sb.push_str(url.query);
+    }
+    sb.push_str(" HTTP/1.1\r\n");
+
+    if !has_response_header(headers, "Host") {
+        sb.push_str("Host: ");
+        sb.push_str(sanitize_header_text(url.host));
+        if (url.scheme == "http" && url.port != 80) || (url.scheme == "https" && url.port != 443) {
+            sb.push_byte(58);
+            sb.push_int(url.port);
+        }
+        sb.push_str("\r\n");
+    }
+    if !has_response_header(headers, "Connection") {
+        sb.push_str("Connection: close\r\n");
+    }
+    if !has_response_header(headers, "User-Agent") {
+        sb.push_str("User-Agent: noor-http/0.2\r\n");
+    }
+    if !has_response_header(headers, "Content-Length") {
+        if body.len() > 0 || method == "POST" || method == "PUT" || method == "PATCH" {
+            sb.push_str("Content-Length: ");
+            sb.push_int(body.len());
+            sb.push_str("\r\n");
+        }
+    }
+    mut i = 0;
+    let n = headers.len();
+    while i < n {
+        sb.push_str(sanitize_header_text(headers[i].name));
+        sb.push_str(": ");
+        sb.push_str(sanitize_header_text(headers[i].value));
+        sb.push_str("\r\n");
+        i += 1;
+    }
+    sb.push_str("\r\n");
+    sb.push_str(body);
+    return sb.finish();
+}
+
+fun decode_chunked_body(in raw: String) Result<String, String> {
+    mut sb = StringBuilder.new();
+    mut pos = 0;
+    let n = raw.len();
+    while pos < n {
+        let cr = find_byte(raw, 13, pos);
+        if cr < 0 || cr + 1 >= n || raw.byte_at(cr + 1) != 10 {
+            return Err("malformed chunked response: missing CRLF after chunk size");
+        }
+        mut size_line = raw.slice(Span.new(pos, cr - pos));
+        let semi = find_byte(size_line, 59, 0);
+        if semi >= 0 {
+            size_line = size_line.slice(Span.new(0, semi));
+        }
+        mut chunk_len = 0;
+        match parse_hex_nonneg(size_line) {
+            case Some(sz) { chunk_len = sz; }
+            case None { return Err("malformed chunked response: invalid chunk size"); }
+        }
+        pos = cr + 2;
+        if chunk_len == 0 {
+            return Ok(sb.finish());
+        }
+        if pos + chunk_len > n {
+            return Err("truncated chunked response body");
+        }
+        sb.push_str(raw.slice(Span.new(pos, chunk_len)));
+        pos += chunk_len;
+        if pos + 1 < n && raw.byte_at(pos) == 13 && raw.byte_at(pos + 1) == 10 {
+            pos += 2;
+        }
+    }
+    return Ok(sb.finish());
+}
+
+struct ParsedResponseHead {
+    status: Int,
+    content_type: String,
+    headers: List<Header>,
+    content_len: Int,
+    is_chunked: Bool,
+}
+
+fun parse_http_response_head(in head: String) Result<ParsedResponseHead, String> {
+    let hlen = head.len();
+    mut line_end = find_byte(head, 10, 0);
+    if line_end < 0 {
+        line_end = hlen;
+    }
+    let status_line = trim_ascii(head.slice(Span.new(0, line_end)));
+    let sp1 = find_byte(status_line, 32, 0);
+    if sp1 <= 0 {
+        return Err("malformed HTTP status line");
+    }
+    let after_ver = trim_ascii(status_line.slice(Span.new(sp1 + 1, status_line.len() - sp1 - 1)));
+    let sp2 = find_byte(after_ver, 32, 0);
+    let code_str = if sp2 >= 0 { after_ver.slice(Span.new(0, sp2)) } else { after_ver };
+    mut status = 0;
+    match parse_nonneg_int(code_str) {
+        case Some(code) { status = code; }
+        case None { return Err("invalid HTTP status code"); }
+    }
+
+    mut headers = List<Header>.new();
+    mut content_type = "application/octet-stream";
+    mut content_len = -1;
+    mut is_chunked = false;
+    mut pos = line_end + 1;
+    while pos < hlen {
+        mut next_nl = find_byte(head, 10, pos);
+        if next_nl < 0 {
+            next_nl = hlen;
+        }
+        let line = trim_ascii(head.slice(Span.new(pos, next_nl - pos)));
+        if line.len() > 0 {
+            let colon = find_byte(line, 58, 0);
+            if colon > 0 {
+                let hname = trim_ascii(line.slice(Span.new(0, colon)));
+                let hval = trim_ascii(line.slice(Span.new(colon + 1, line.len() - colon - 1)));
+                if eq_ignore_ascii_case(hname, "Content-Type") {
+                    content_type = hval.clone();
+                }
+                if eq_ignore_ascii_case(hname, "Content-Length") {
+                    match parse_nonneg_int(hval) {
+                        case Some(cl) { content_len = cl; }
+                        case None { return Err("invalid Content-Length in HTTP response"); }
+                    }
+                }
+                if eq_ignore_ascii_case(hname, "Transfer-Encoding") {
+                    if hval.contains("chunked") || hval.contains("Chunked") {
+                        is_chunked = true;
+                    }
+                }
+                headers.push(Header { name: hname, value: hval });
+            }
+        }
+        pos = next_nl + 1;
+    }
+
+    return Ok(ParsedResponseHead {
+        status: status,
+        content_type: content_type,
+        headers: headers,
+        content_len: content_len,
+        is_chunked: is_chunked,
+    });
+}
+
+fun read_http_response(in stream: net.TcpStream) Result<Response, String> {
+    mut raw = StringBuilder.new();
+    mut head_end = -1;
+    while head_end < 0 {
+        let chunk = stream.read_bytes(4096)?;
+        if chunk.len() == 0 {
+            return Err("connection closed before response headers completed");
+        }
+        raw.push_str(chunk);
+        if raw.len() > 65536 {
+            return Err("HTTP response headers exceed 64 KiB limit");
+        }
+        head_end = find_crlfcrlf(raw.to_string());
+    }
+
+    let full_so_far = raw.finish();
+    let head = full_so_far.slice(Span.new(0, head_end));
+    let body_start = head_end + 4;
+    mut body_sb = StringBuilder.new();
+    if full_so_far.len() > body_start {
+        body_sb.push_str(full_so_far.slice(Span.new(body_start, full_so_far.len() - body_start)));
+    }
+
+    let parsed = parse_http_response_head(head)?;
+    if parsed.content_len >= 0 {
+        while body_sb.len() < parsed.content_len {
+            let need = parsed.content_len - body_sb.len();
+            let ask = if need < 4096 { need } else { 4096 };
+            let chunk = stream.read_bytes(ask)?;
+            if chunk.len() == 0 {
+                break;
+            }
+            body_sb.push_str(chunk);
+        }
+        let raw_body = body_sb.finish();
+        let final_body = if raw_body.len() > parsed.content_len {
+            raw_body.slice(Span.new(0, parsed.content_len))
+        } else {
+            raw_body
+        };
+        return Ok(Response {
+            status: parsed.status,
+            content_type: parsed.content_type,
+            headers: parsed.headers,
+            body: final_body,
+        });
+    }
+
+    while true {
+        let chunk = stream.read_bytes(4096)?;
+        if chunk.len() == 0 {
+            break;
+        }
+        body_sb.push_str(chunk);
+    }
+    let raw_body = body_sb.finish();
+    let final_body = if parsed.is_chunked { decode_chunked_body(raw_body)? } else { raw_body };
+    return Ok(Response {
+        status: parsed.status,
+        content_type: parsed.content_type,
+        headers: parsed.headers,
+        body: final_body,
+    });
+}
+
+fun read_http_response_tls(in stream: tls.TlsStream) Result<Response, String> {
+    mut raw = StringBuilder.new();
+    mut head_end = -1;
+    while head_end < 0 {
+        let chunk = stream.read_bytes(4096)?;
+        if chunk.len() == 0 {
+            return Err("TLS connection closed before response headers completed");
+        }
+        raw.push_str(chunk);
+        if raw.len() > 65536 {
+            return Err("HTTP response headers exceed 64 KiB limit");
+        }
+        head_end = find_crlfcrlf(raw.to_string());
+    }
+
+    let full_so_far = raw.finish();
+    let head = full_so_far.slice(Span.new(0, head_end));
+    let body_start = head_end + 4;
+    mut body_sb = StringBuilder.new();
+    if full_so_far.len() > body_start {
+        body_sb.push_str(full_so_far.slice(Span.new(body_start, full_so_far.len() - body_start)));
+    }
+
+    let parsed = parse_http_response_head(head)?;
+    if parsed.content_len >= 0 {
+        while body_sb.len() < parsed.content_len {
+            let need = parsed.content_len - body_sb.len();
+            let ask = if need < 4096 { need } else { 4096 };
+            let chunk = stream.read_bytes(ask)?;
+            if chunk.len() == 0 {
+                break;
+            }
+            body_sb.push_str(chunk);
+        }
+        let raw_body = body_sb.finish();
+        let final_body = if raw_body.len() > parsed.content_len {
+            raw_body.slice(Span.new(0, parsed.content_len))
+        } else {
+            raw_body
+        };
+        return Ok(Response {
+            status: parsed.status,
+            content_type: parsed.content_type,
+            headers: parsed.headers,
+            body: final_body,
+        });
+    }
+
+    while true {
+        let chunk = stream.read_bytes(4096)?;
+        if chunk.len() == 0 {
+            break;
+        }
+        body_sb.push_str(chunk);
+    }
+    let raw_body = body_sb.finish();
+    let final_body = if parsed.is_chunked { decode_chunked_body(raw_body)? } else { raw_body };
+    return Ok(Response {
+        status: parsed.status,
+        content_type: parsed.content_type,
+        headers: parsed.headers,
+        body: final_body,
+    });
+}
+
+fun request_with_ca(in method: String, in url_str: String, in headers: List<Header>, in body: String, in ca_file: String) Result<Response, String> {
+    let url = parse_url(url_str)?;
+    let wire = format_http_request(method, url, headers, body);
+    if url.scheme == "http" {
+        mut stream = net.TcpStream.connect(url.host, url.port)?;
+        match stream.write_all(wire) {
+            case Ok(_) {}
+            case Err(e) {
+                stream.close();
+                return Err(e);
+            }
+        }
+        let resp = read_http_response(stream);
+        stream.close();
+        return resp;
+    }
+    if url.scheme == "https" {
+        mut stream = if ca_file.len() > 0 {
+            tls.TlsStream.connect_with_ca(url.host, url.port, ca_file)?
+        } else {
+            tls.TlsStream.connect(url.host, url.port)?
+        };
+        match stream.write_all(wire) {
+            case Ok(_) {}
+            case Err(e) {
+                stream.close();
+                return Err(e);
+            }
+        }
+        let resp = read_http_response_tls(stream);
+        stream.close();
+        return resp;
+    }
+    return Err("unsupported URL scheme '" + url.scheme + "' (expected 'http' or 'https')");
+}
+
+fun request(in method: String, in url_str: String, in headers: List<Header>, in body: String) Result<Response, String> {
+    return request_with_ca(method, url_str, headers, body, "");
+}
+
+fun get(in url_str: String) Result<Response, String> {
+    let headers = List<Header>.new();
+    return request("GET", url_str, headers, "");
+}
+
+fun post(in url_str: String, in content_type: String, in body: String) Result<Response, String> {
+    mut headers = List<Header>.new();
+    headers.push(Header { name: "Content-Type", value: content_type.clone() });
+    return request("POST", url_str, headers, body);
+}
+
+fun put(in url_str: String, in content_type: String, in body: String) Result<Response, String> {
+    mut headers = List<Header>.new();
+    headers.push(Header { name: "Content-Type", value: content_type.clone() });
+    return request("PUT", url_str, headers, body);
+}
+
+fun delete(in url_str: String) Result<Response, String> {
+    let headers = List<Header>.new();
+    return request("DELETE", url_str, headers, "");
+}
+
+// =========================================================================
+// Async HTTP/1.1 Server & Client (built on `std/net` AsyncTcpListener / AsyncTcpStream)
+// =========================================================================
+
+struct AsyncServer {
+    listener: net.AsyncTcpListener,
+}
+
+impl AsyncServer {
+    fun bind(in host: String, port: Int) Result<AsyncServer, String> {
+        let listener = net.AsyncTcpListener.bind(host, port)?;
+        return Ok(AsyncServer { listener: listener });
+    }
+
+    fun local_port(in self) Result<Int, String> {
+        return self.listener.local_port();
+    }
+
+    fun fd(in self) Int {
+        return self.listener.fd;
+    }
+
+    fun close(mut self) {
+        self.listener.close();
+    }
+}
+
+task fun async_read_request(fd: Int) Result<Request, String> {
+    mut raw = StringBuilder.new();
+    mut hdr_end = -1;
+    while hdr_end < 0 {
+        let chunk = wait net.async_read(fd, 4096)?;
+        if chunk.len() == 0 {
+            return Err("connection closed before headers completed");
+        }
+        raw.push_str(chunk);
+        if raw.len() > 1048576 {
+            return Err("HTTP headers exceeded 1 MiB limit");
+        }
+        hdr_end = find_crlfcrlf(raw.to_string());
+    }
+
+    let full = raw.finish();
+    let head = full.slice(Span.new(0, hdr_end));
+    mut body_sb = StringBuilder.new();
+    let body_start = hdr_end + 4;
+    if full.len() > body_start {
+        body_sb.push_str(full.slice(Span.new(body_start, full.len() - body_start)));
+    }
+    mut req = parse_request_headers(head, "")?;
+
+    let max_body_bytes = 16777216;
+    mut content_len = 0;
+    match req.header("Content-Length") {
+        case Some(v) {
+            match parse_nonneg_int(v) {
+                case Some(n) {
+                    if n > max_body_bytes {
+                        return Err("HTTP request body exceeded 16 MiB limit");
+                    }
+                    content_len = n;
+                }
+                case None { return Err("invalid Content-Length header"); }
+            }
+        }
+        case None {}
+    }
+
+    while body_sb.len() < content_len {
+        let need = content_len - body_sb.len();
+        let ask = if need < 4096 { need } else { 4096 };
+        let chunk = wait net.async_read(fd, ask)?;
+        if chunk.len() == 0 {
+            return Err("unexpected EOF while reading HTTP request body");
+        }
+        body_sb.push_str(chunk);
+        if body_sb.len() > max_body_bytes {
+            return Err("HTTP request body exceeded 16 MiB limit");
+        }
+    }
+    let body_raw = body_sb.finish();
+    if body_raw.len() > content_len {
+        req.body = body_raw.slice(Span.new(0, content_len));
+    } else {
+        req.body = body_raw;
+    }
+    return Ok(req);
+}
+
+task fun async_write_response(fd: Int, move resp: Response) Result<Int, String> {
+    let wire = format_http_response(resp);
+    return wait net.async_write(fd, move wire);
+}
+
+task fun async_write_bad_request(fd: Int, move msg: String) Result<Int, String> {
+    let err_resp = Response.text(400, "Bad Request: " + msg);
+    return wait async_write_response(fd, move err_resp);
+}
+
+task fun async_read_response(fd: Int) Result<Response, String> {
+    mut raw = StringBuilder.new();
+    mut head_end = -1;
+    while head_end < 0 {
+        let chunk = wait net.async_read(fd, 4096)?;
+        if chunk.len() == 0 {
+            return Err("connection closed before response headers completed");
+        }
+        raw.push_str(chunk);
+        if raw.len() > 65536 {
+            return Err("HTTP response headers exceed 64 KiB limit");
+        }
+        head_end = find_crlfcrlf(raw.to_string());
+    }
+
+    let full_so_far = raw.finish();
+    let head = full_so_far.slice(Span.new(0, head_end));
+    let body_start = head_end + 4;
+    mut body_sb = StringBuilder.new();
+    if full_so_far.len() > body_start {
+        body_sb.push_str(full_so_far.slice(Span.new(body_start, full_so_far.len() - body_start)));
+    }
+
+    let parsed = parse_http_response_head(head)?;
+    if parsed.content_len >= 0 {
+        while body_sb.len() < parsed.content_len {
+            let need = parsed.content_len - body_sb.len();
+            let ask = if need < 4096 { need } else { 4096 };
+            let chunk = wait net.async_read(fd, ask)?;
+            if chunk.len() == 0 {
+                break;
+            }
+            body_sb.push_str(chunk);
+        }
+        let raw_body = body_sb.finish();
+        let final_body = if raw_body.len() > parsed.content_len {
+            raw_body.slice(Span.new(0, parsed.content_len))
+        } else {
+            raw_body
+        };
+        return Ok(Response {
+            status: parsed.status,
+            content_type: parsed.content_type,
+            headers: parsed.headers,
+            body: final_body,
+        });
+    }
+
+    while true {
+        let chunk = wait net.async_read(fd, 4096)?;
+        if chunk.len() == 0 {
+            break;
+        }
+        body_sb.push_str(chunk);
+    }
+    let raw_body = body_sb.finish();
+    let final_body = if parsed.is_chunked { decode_chunked_body(raw_body)? } else { raw_body };
+    return Ok(Response {
+        status: parsed.status,
+        content_type: parsed.content_type,
+        headers: parsed.headers,
+        body: final_body,
+    });
+}
+
+task fun async_request(move method: String, move url_str: String, move headers: List<Header>, move body: String) Result<Response, String> {
+    let url = parse_url(url_str)?;
+    if url.scheme != "http" {
+        return Err("async_request currently supports 'http://' (use http.request for 'https://')");
+    }
+    let wire = format_http_request(method, url, headers, body);
+    mut stream = net.AsyncTcpStream.connect(url.host, url.port)?;
+    match wait net.async_write(stream.fd, move wire) {
+        case Ok(_) {}
+        case Err(e) {
+            stream.close();
+            return Err(e);
+        }
+    }
+    let resp = wait async_read_response(stream.fd);
+    stream.close();
+    return resp;
+}
+
+task fun async_get(move url_str: String) Result<Response, String> {
+    let headers = List<Header>.new();
+    return wait async_request("GET", move url_str, move headers, "");
+}
+
+task fun async_post(move url_str: String, move content_type: String, move body: String) Result<Response, String> {
+    mut headers = List<Header>.new();
+    headers.push(Header { name: "Content-Type", value: move content_type });
+    return wait async_request("POST", move url_str, move headers, move body);
+}
+
+task fun async_put(move url_str: String, move content_type: String, move body: String) Result<Response, String> {
+    mut headers = List<Header>.new();
+    headers.push(Header { name: "Content-Type", value: move content_type });
+    return wait async_request("PUT", move url_str, move headers, move body);
+}
+
+task fun async_delete(move url_str: String) Result<Response, String> {
+    let headers = List<Header>.new();
+    return wait async_request("DELETE", move url_str, move headers, "");
 }

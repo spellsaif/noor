@@ -1,5 +1,7 @@
 // JSON parser & serializer for Noor (`import "std/json";`).
 
+import "std/string" { StringBuilder };
+
 struct JsonField {
     key: String,
     value: JsonValue,
@@ -470,83 +472,91 @@ fun parse(in input: String) Result<JsonValue, String> {
     return Ok(val);
 }
 
-fun escape_json_str(in s: String) String {
-    mut out = "\"";
+fun write_escaped_json_str(mut sb: StringBuilder, in s: String) {
+    sb.push_byte(34);
     mut i = 0;
     let n = s.len();
-    mut chunk_start = 0;
     while i < n {
         let b = s.byte_at(i);
         if b == 34 || b == 92 || b < 32 {
-            if i > chunk_start {
-                out = out + s.slice(Span.new(chunk_start, i - chunk_start));
-            }
             match b {
-                case 34 { out = out + "\\\""; }
-                case 92 { out = out + "\\\\"; }
-                case 8 { out = out + "\\b"; }
-                case 12 { out = out + "\\f"; }
-                case 10 { out = out + "\\n"; }
-                case 13 { out = out + "\\r"; }
-                case 9 { out = out + "\\t"; }
+                case 34 { sb.push_str("\\\""); }
+                case 92 { sb.push_str("\\\\"); }
+                case 8 { sb.push_str("\\b"); }
+                case 12 { sb.push_str("\\f"); }
+                case 10 { sb.push_str("\\n"); }
+                case 13 { sb.push_str("\\r"); }
+                case 9 { sb.push_str("\\t"); }
                 case _ {
-                    out = out + "\\u00" + hex_nibble_char(b / 16) + hex_nibble_char(b % 16);
+                    sb.push_str("\\u00");
+                    sb.push_str(hex_nibble_char(b / 16));
+                    sb.push_str(hex_nibble_char(b % 16));
                 }
             }
-            chunk_start = i + 1;
+        } else {
+            sb.push_byte(b);
         }
         i += 1;
     }
-    if n > chunk_start {
-        out = out + s.slice(Span.new(chunk_start, n - chunk_start));
-    }
-    return out + "\"";
+    sb.push_byte(34);
 }
 
-fun stringify(in val: JsonValue) String {
+fun escape_json_str(in s: String) String {
+    mut sb = StringBuilder.new();
+    write_escaped_json_str(mut sb, s);
+    return sb.finish();
+}
+
+fun write_json_value(mut sb: StringBuilder, in val: JsonValue) {
     match val.clone() {
-        case JsonValue.Null { return "null"; }
-        case JsonValue.Bool(b) {
-            if b { return "true"; }
-            return "false";
-        }
-        case JsonValue.Int(n) { return n.to_string(); }
+        case JsonValue.Null { sb.push_str("null"); }
+        case JsonValue.Bool(b) { sb.push_bool(b); }
+        case JsonValue.Int(n) { sb.push_int(n); }
         case JsonValue.Float(f) {
             if f != f || f > 1.7976931348623157e308 || f < -1.7976931348623157e308 {
-                return "null";
+                sb.push_str("null");
+            } else {
+                let s = f.to_string();
+                sb.push_str(s);
+                if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+                    sb.push_str(".0");
+                }
             }
-            let s = f.to_string();
-            if !s.contains(".") && !s.contains("e") && !s.contains("E") {
-                return s + ".0";
-            }
-            return s;
         }
-        case JsonValue.Str(s) { return escape_json_str(s); }
+        case JsonValue.Str(s) { write_escaped_json_str(mut sb, s); }
         case JsonValue.Array(items) {
-            mut out = "[";
+            sb.push_byte(91);
             mut first = true;
             for item in items {
                 if !first {
-                    out = out + ",";
+                    sb.push_byte(44);
                 }
                 first = false;
-                out = out + stringify(item);
+                write_json_value(mut sb, item);
             }
-            return out + "]";
+            sb.push_byte(93);
         }
         case JsonValue.Object(obj) {
-            mut out = "{{";
+            sb.push_byte(123);
             mut first = true;
             for entry in obj {
                 if !first {
-                    out = out + ",";
+                    sb.push_byte(44);
                 }
                 first = false;
-                out = out + escape_json_str(entry.key) + ":" + stringify(entry.value);
+                write_escaped_json_str(mut sb, entry.key);
+                sb.push_byte(58);
+                write_json_value(mut sb, entry.value);
             }
-            return out + "}}";
+            sb.push_byte(125);
         }
     }
+}
+
+fun stringify(in val: JsonValue) String {
+    mut sb = StringBuilder.new();
+    write_json_value(mut sb, val);
+    return sb.finish();
 }
 
 impl JsonValue {

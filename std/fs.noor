@@ -1,9 +1,18 @@
+// Filesystem operations (`import "std/fs";`).
+
 extern fun noor_fs_exists(path: CStr) CInt;
 extern fun noor_fs_is_file(path: CStr) CInt;
 extern fun noor_fs_is_dir(path: CStr) CInt;
 extern fun noor_fs_mkdir(path: CStr) CInt;
 extern fun noor_fs_remove_file(path: CStr) CInt;
 extern fun noor_fs_remove_dir(path: CStr) CInt;
+extern fun noor_fs_rename(src: CStr, dst: CStr) CInt;
+extern fun noor_fs_copy_file(src: CStr, dst: CStr) CInt;
+extern fun noor_fs_file_size(path: CStr) Int;
+extern fun noor_fs_modified_ms(path: CStr) Int;
+extern fun noor_fs_dir_open(path: CStr) Ptr;
+extern fun noor_fs_dir_next(handle: Ptr) Ptr;
+extern fun noor_fs_dir_close(handle: Ptr) Void;
 
 fun exists(in path: String) Bool {
     mut ok = 0;
@@ -48,6 +57,61 @@ fun create_dir(in path: String) Result<Bool, String> {
     return Ok(true);
 }
 
+fun is_path_sep(b: Int) Bool {
+    return b == 47 || b == 92;
+}
+
+fun create_dir_all(in path: String) Result<Bool, String> {
+    let n = path.len();
+    if n == 0 {
+        return Err("create_dir_all failed: empty path");
+    }
+    if is_dir(path) {
+        return Ok(true);
+    }
+    if exists(path) {
+        return Err("create_dir_all failed: '" + path.clone() + "' exists and is not a directory");
+    }
+    mut i = 0;
+    // Skip leading root slash(es) or Windows drive prefix like "C:/" / "C:\".
+    if n >= 2 && path.byte_at(1) == 58 {
+        i = 2;
+        while i < n && is_path_sep(path.byte_at(i)) {
+            i += 1;
+        }
+    } else {
+        while i < n && is_path_sep(path.byte_at(i)) {
+            i += 1;
+        }
+    }
+    while i < n {
+        while i < n && !is_path_sep(path.byte_at(i)) {
+            i += 1;
+        }
+        let prefix = path.slice(Span.new(0, i));
+        if prefix.len() > 0 && !is_dir(prefix) {
+            if exists(prefix) {
+                return Err("create_dir_all failed: '" + prefix + "' exists and is not a directory");
+            }
+            match create_dir(prefix) {
+                case Ok(_) {}
+                case Err(e) {
+                    if !is_dir(prefix) {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        while i < n && is_path_sep(path.byte_at(i)) {
+            i += 1;
+        }
+    }
+    if !is_dir(path) {
+        return Err("create_dir_all failed for '" + path.clone() + "'");
+    }
+    return Ok(true);
+}
+
 fun remove_file(in path: String) Result<Bool, String> {
     mut rc = -1;
     path.with_cstr(fun(p) {
@@ -72,4 +136,112 @@ fun remove_dir(in path: String) Result<Bool, String> {
         return Err("remove_dir failed for '" + path.clone() + "'");
     }
     return Ok(true);
+}
+
+fun rename(in src: String, in dst: String) Result<Bool, String> {
+    mut rc = -1;
+    src.with_cstr(fun(s) {
+        dst.with_cstr(fun(d) {
+            unsafe {
+                rc = noor_fs_rename(s, d);
+            }
+        });
+    });
+    if rc != 0 {
+        return Err("rename failed from '" + src.clone() + "' to '" + dst.clone() + "'");
+    }
+    return Ok(true);
+}
+
+fun copy_file(in src: String, in dst: String) Result<Bool, String> {
+    mut rc = -1;
+    src.with_cstr(fun(s) {
+        dst.with_cstr(fun(d) {
+            unsafe {
+                rc = noor_fs_copy_file(s, d);
+            }
+        });
+    });
+    if rc != 0 {
+        return Err("copy_file failed from '" + src.clone() + "' to '" + dst.clone() + "'");
+    }
+    return Ok(true);
+}
+
+fun file_size(in path: String) Result<Int, String> {
+    mut sz = -1;
+    path.with_cstr(fun(p) {
+        unsafe {
+            sz = noor_fs_file_size(p);
+        }
+    });
+    if sz < 0 {
+        return Err("file_size failed for '" + path.clone() + "'");
+    }
+    return Ok(sz);
+}
+
+fun modified_ms(in path: String) Result<Int, String> {
+    mut ms = -1;
+    path.with_cstr(fun(p) {
+        unsafe {
+            ms = noor_fs_modified_ms(p);
+        }
+    });
+    if ms < 0 {
+        return Err("modified_ms failed for '" + path.clone() + "'");
+    }
+    return Ok(ms);
+}
+
+fun read_dir(in path: String) Result<List<String>, String> {
+    mut entries = List<String>.new();
+    mut opened = false;
+    path.with_cstr(fun(p) {
+        unsafe {
+            let h = noor_fs_dir_open(p);
+            if !h.is_null() {
+                opened = true;
+                while true {
+                    let ent = noor_fs_dir_next(h);
+                    if ent.is_null() {
+                        break;
+                    }
+                    entries.push(ent.to_string());
+                }
+                noor_fs_dir_close(h);
+            }
+        }
+    });
+    if !opened {
+        return Err("read_dir failed for '" + path.clone() + "'");
+    }
+    return Ok(entries);
+}
+
+fun remove_dir_all(in path: String) Result<Bool, String> {
+    if !exists(path) {
+        return Err("remove_dir_all failed: '" + path.clone() + "' does not exist");
+    }
+    if !is_dir(path) {
+        return remove_file(path);
+    }
+    let entries = read_dir(path)?;
+    let needs_sep = path.len() > 0 && !is_path_sep(path.byte_at(path.len() - 1));
+    mut i = 0;
+    let n = entries.len();
+    while i < n {
+        let child = if needs_sep {
+            path.clone() + "/" + entries[i].clone()
+        } else {
+            path.clone() + entries[i].clone()
+        };
+        if is_dir(child) {
+            remove_dir_all(child)?;
+        } else {
+            remove_file(child)?;
+        }
+        i += 1;
+    }
+    return remove_dir(path);
 }
