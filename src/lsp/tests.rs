@@ -222,3 +222,18 @@ fn lsp_module_alias_dot_completion_for_std_io() {
     assert!(!items.contains("\"label\":\"push\""), "should not include common methods on module alias: {items}");
     assert!(!items.contains("\"label\":\"main\""), "should not include local functions on module alias: {items}");
 }
+
+#[test]
+fn lsp_named_import_braces_completion_for_std_io() {
+    let src = "import \"std/io\" { read_";
+    let items = compute_completions("file:///tmp/demo.noor", src, 0, src.len(), None).to_json_string();
+    assert!(items.contains("\"label\":\"read_line\""), "items={items}");
+    assert!(items.contains("\"label\":\"read_all\""), "items={items}");
+    assert!(!items.contains("\"label\":\"std/io\""), "should complete exports, not module paths: {items}");
+
+    let empty = "import \"std/io\" { ";
+    let all_items = compute_completions("file:///tmp/demo.noor", empty, 0, empty.len(), None).to_json_string();
+    assert!(all_items.contains("\"label\":\"print\""), "all_items={all_items}");
+    assert!(all_items.contains("\"label\":\"flush\""), "all_items={all_items}");
+    assert!(all_items.contains("\"label\":\"read_line\""), "all_items={all_items}");
+}

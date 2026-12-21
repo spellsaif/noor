@@ -125,6 +125,59 @@ fn completion_item(label: &str, kind: i64, detail: Option<&str>) -> Json {
     json_obj(fields)
 }
 
+fn collect_module_export_completions(
+    uri: &str,
+    imp_path: &str,
+    prefix: &str,
+    stdlib_dir: Option<&Path>,
+    seen: &mut std::collections::HashSet<String>,
+    items: &mut Vec<Json>,
+) -> bool {
+    let Some(mod_src) = load_module_source_for_completion(uri, imp_path, stdlib_dir) else {
+        return false;
+    };
+    let Ok(tokens) = lexer::tokenize(&mod_src) else {
+        return false;
+    };
+    let Ok(mod_prog) = parser::parse(tokens) else {
+        return false;
+    };
+    for f in &mod_prog.functions {
+        if !f.name.starts_with('_')
+            && f.name != "main"
+            && f.name.starts_with(prefix)
+            && seen.insert(f.name.clone())
+        {
+            items.push(completion_item(&f.name, 3, Some(&format_fun_detail(f))));
+        }
+    }
+    for s in &mod_prog.structs {
+        if !s.name.starts_with('_')
+            && s.name.starts_with(prefix)
+            && seen.insert(s.name.clone())
+        {
+            items.push(completion_item(&s.name, 22, Some(&format!("struct from {imp_path}"))));
+        }
+    }
+    for e in &mod_prog.enums {
+        if !e.name.starts_with('_')
+            && e.name.starts_with(prefix)
+            && seen.insert(e.name.clone())
+        {
+            items.push(completion_item(&e.name, 13, Some(&format!("enum from {imp_path}"))));
+        }
+    }
+    for c in &mod_prog.consts {
+        if !c.name.starts_with('_')
+            && c.name.starts_with(prefix)
+            && seen.insert(c.name.clone())
+        {
+            items.push(completion_item(&c.name, 21, Some(&format!("const from {imp_path}"))));
+        }
+    }
+    true
+}
+
 pub(super) fn compute_completions(
     uri: &str,
     text: &str,
@@ -191,17 +244,44 @@ pub(super) fn compute_completions(
     let cur_line = text.lines().nth(line).unwrap_or("");
     let prefix_line: String = cur_line.chars().take(col).collect();
 
-    // 1. Inside `import "..."`
+    // 1. Inside `import "..." { ... }` (named imports) or `import "..."` (module paths)
     if let Some(import_idx) = prefix_line.rfind("import ") {
-        let after = &prefix_line[import_idx..];
-        if let Some(q_idx) = after.rfind('"') {
-            let typed = &after[q_idx + 1..];
-            let items: Vec<Json> = STD_MODULES
-                .iter()
-                .filter(|m| m.starts_with(typed))
-                .map(|m| completion_item(m, 9, Some("Noor standard library module")))
-                .collect();
-            return Json::Array(items);
+        let after = &prefix_line[import_idx + "import ".len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest_q) = trimmed.strip_prefix('"') {
+            if let Some(end_q) = rest_q.find('"') {
+                let imp_path = &rest_q[..end_q];
+                let after_path = &rest_q[end_q + 1..];
+                if let Some(brace_idx) = after_path.rfind('{')
+                    && !after_path[brace_idx..].contains('}')
+                {
+                    let inside = &after_path[brace_idx + 1..];
+                    let ident_start = inside
+                        .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    let typed = &inside[ident_start..];
+                    let mut items = Vec::new();
+                    let mut seen = std::collections::HashSet::new();
+                    if collect_module_export_completions(
+                        uri,
+                        imp_path,
+                        typed,
+                        stdlib_dir,
+                        &mut seen,
+                        &mut items,
+                    ) {
+                        return Json::Array(items);
+                    }
+                }
+            } else {
+                let items: Vec<Json> = STD_MODULES
+                    .iter()
+                    .filter(|m| m.starts_with(rest_q))
+                    .map(|m| completion_item(m, 9, Some("Noor standard library module")))
+                    .collect();
+                return Json::Array(items);
+            }
         }
     }
 
@@ -226,43 +306,15 @@ pub(super) fn compute_completions(
         let qualifier = &before_dot[qual_start..];
         if !qualifier.is_empty()
             && let Some(imp_path) = find_import_path_for_alias(text, qualifier)
-            && let Some(mod_src) = load_module_source_for_completion(uri, &imp_path, stdlib_dir)
-            && let Ok(tokens) = lexer::tokenize(&mod_src)
-            && let Ok(mod_prog) = parser::parse(tokens)
+            && collect_module_export_completions(
+                uri,
+                &imp_path,
+                prefix,
+                stdlib_dir,
+                &mut seen,
+                &mut items,
+            )
         {
-            for f in &mod_prog.functions {
-                if !f.name.starts_with('_')
-                    && f.name != "main"
-                    && f.name.starts_with(prefix)
-                    && seen.insert(f.name.clone())
-                {
-                    items.push(completion_item(&f.name, 3, Some(&format_fun_detail(f))));
-                }
-            }
-            for s in &mod_prog.structs {
-                if !s.name.starts_with('_')
-                    && s.name.starts_with(prefix)
-                    && seen.insert(s.name.clone())
-                {
-                    items.push(completion_item(&s.name, 22, Some(&format!("struct from {imp_path}"))));
-                }
-            }
-            for e in &mod_prog.enums {
-                if !e.name.starts_with('_')
-                    && e.name.starts_with(prefix)
-                    && seen.insert(e.name.clone())
-                {
-                    items.push(completion_item(&e.name, 13, Some(&format!("enum from {imp_path}"))));
-                }
-            }
-            for c in &mod_prog.consts {
-                if !c.name.starts_with('_')
-                    && c.name.starts_with(prefix)
-                    && seen.insert(c.name.clone())
-                {
-                    items.push(completion_item(&c.name, 21, Some(&format!("const from {imp_path}"))));
-                }
-            }
             return Json::Array(items);
         }
 
