@@ -152,6 +152,28 @@ fun main() {
 
 ---
 
+## 5b. Dynamic Dispatch (`dyn Trait`) & Escaping Closures (`move fun`)
+
+Generics are monomorphized by default, and when you need heterogeneous collections or storable callbacks, Noor provides opt-in dynamic dispatch and owned escaping closures with deterministic RAII cleanup:
+
+```noor
+trait Plugin {
+    fun run(in self, input: String) String;
+}
+
+fun exec_one(in p: dyn Plugin, text: String) {
+    println(p.run(text)); // zero-allocation stack fat pointer
+}
+
+fun make_handler(move prefix: String) Box<fun(Int) String> {
+    return move fun(id) => "{prefix}#{id}"; // owned escaping closure
+}
+```
+
+Use `Box.new(move plugin)` to store heterogeneous `Box<dyn Plugin>` values in a `List<Box<dyn Plugin>>`, and `fun(x) => expr` / `move fun(x) => expr` for concise single-expression callbacks and closures.
+
+---
+
 ## 6. Concurrency: Threads vs. Cooperative Async
 
 Noor separates **OS threads** (CPU parallelism) from **cooperative async tasks** (I/O concurrency):

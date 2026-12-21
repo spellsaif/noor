@@ -39,10 +39,21 @@ jobs:
         run: |
           cargo run -- test --asan examples/kvdb.noor
           cargo run -- test --asan examples/async_load_test.noor
-      - name: Dogfood task_tracker project (noor test & release build)
+      - name: Dogfood example projects (noor test & release build)
         run: |
           cargo build
           (cd examples/task_tracker && "$OLDPWD/target/debug/noor" test && "$OLDPWD/target/debug/noor" build --release)
+          (cd examples/log_analyzer && "$OLDPWD/target/debug/noor" test --asan && "$OLDPWD/target/debug/noor" build --release)
+          (cd examples/mini_noor && "$OLDPWD/target/debug/noor" test --asan && "$OLDPWD/target/debug/noor" build --release)
+          (cd examples/auth_api && "$OLDPWD/target/debug/noor" test --asan && "$OLDPWD/target/debug/noor" build --release)
+          (cd examples/binrpc && "$OLDPWD/target/debug/noor" test --asan && "$OLDPWD/target/debug/noor" build --release)
+          (cd examples/scheduler && "$OLDPWD/target/debug/noor" test --asan && "$OLDPWD/target/debug/noor" build --release)
+          (cd examples/noor_doc && "$OLDPWD/target/debug/noor" test --asan && "$OLDPWD/target/debug/noor" build --release)
+      - name: Test VS Code extension LSP client end-to-end
+        run: |
+          node --check vscode/extension.js
+          node --check vscode/src/lspClient.js
+          (cd vscode && NOOR_BIN="$OLDPWD/target/debug/noor" npm test)
 
   macos:
     name: macOS (Unit + ASan/UBSan + Clang Examples)

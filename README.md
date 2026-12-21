@@ -51,7 +51,7 @@ Systems languages usually force a compromise between **manual memory safety**, *
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Memory Safety** | Manual / UB-prone | Borrow checker | Manual + safety checks | Tracing GC | Stack-only | **Scoped Ownership (no GC)** |
 | **Lifetime Annotations** | None | Required (`'a`) | None | None | None | **None** |
-| **Closures & Destructors** | Manual / RAII | Yes | No closures | GC + `defer` | Banned | **Scoped callbacks + RAII `drop`** |
+| **Closures & Destructors** | Manual / RAII | Yes | No closures | GC + `defer` | Banned | **Scoped callbacks, `Box<fun>` + RAII `drop`** |
 | **Graphs & Cyclic State** | Raw pointers | `Rc<RefCell>` / crates | Manual indices | GC pointers | Manual indices | **Built-in 3-array `Pool<T>`** |
 | **Compiler Aliasing Hints** | Manual `restrict` | `&mut` (`noalias`) | Manual | N/A | Manual | **Verified C `restrict` on `mut`** |
 | **Async Model** | Libraries / C++20 | `Future` + `Pin` + external runtime | Removed / WIP | Goroutines (GC) | None | **Built-in `task fun` / `wait` / `Task<T>`** |
@@ -174,9 +174,28 @@ fun main() {
 - **Top-level `const`, `if` & `match` expressions:** Compile-time constants (`const MAX_RETRIES = 3;`, `math.PI`) and expression-form `if cond { a } else { b }` and `match val { case ... { expr } }` (with exhaustiveness, OR patterns, and guards) lower with zero runtime overhead.
 - **Strings, interpolation & printing:** Plain strings support inline `{expr}` interpolation and `{{`/`}}` escaped braces, backtick raw strings (`` `{"ok": true}` ``) keep content verbatim across lines, and built-in `print(...)` / `println(...)` also accept positional `{}` format arguments (`println("name: {}", name)`).
 
-### 3. Generics, Traits (`impl Type: Trait`), `T?`, `??`, `if let` & `?`
+### 3. Generics, Traits, Dynamic Dispatch (`dyn Trait`), Closures (`move fun`), `T?`, `??` & `?`
 
-Structs, enums, `impl` blocks, and functions monomorphize cleanly (zero `void*` boxing). Traits use `trait Name { ... }` and `impl Type: Trait { ... }`, with `<T: Trait1 + Trait2>` bounds including built-in structural constraints (`Send`, `Copy`, `TrivialDrop`, `Eq`, `Clone`). `match` supports `|` OR-patterns and `if` guards; `?` propagates `Err`/`None` while dropping live locals in reverse order.
+Structs, enums, `impl` blocks, and functions monomorphize cleanly by default (zero `void*` boxing). Traits use `trait Name { ... }` and `impl Type: Trait { ... }`, with `<T: Trait1 + Trait2>` bounds including built-in structural constraints (`Send`, `Copy`, `TrivialDrop`, `Eq`, `Clone`). `match` supports `|` OR-patterns and `if` guards; `?` propagates `Err`/`None` while dropping live locals in reverse order.
+
+- **Dynamic dispatch (`dyn Trait` & `Box<dyn Trait>`):**
+  - `in dyn Trait` / `mut dyn Trait` parameters pass a zero-allocation stack fat pointer `{ data, vtable }` with automatic coercion from concrete types and `Box<dyn Trait>`.
+  - `Box<dyn Trait>` (`Box.new(move val)` or `Box<dyn Trait>.new(move val)`) stores heterogeneous trait objects in `List<Box<dyn Trait>>`, `Map`, structs, or `Option`, with deterministic RAII cleanup via the vtable's `drop_fn`.
+- **Arrow shorthand & owned escaping closures (`Box<fun(...)>`):**
+  - Single-expression shorthand `fun(x) => expr` and `move fun(x) => expr` works alongside `{ ... }` blocks for both value-returning and `Void` bodies.
+  - `move fun(...)` produces an owned `Box<fun(params...) Ret>` closure that moves/copies captured values into a heap environment (zero heap allocation when 0 captures) and drops them deterministically when the closure goes out of scope.
+
+```noor
+trait Speaker {
+    fun speak(in self) String;
+}
+
+fun announce(in s: dyn Speaker) { println(s.speak()); }
+
+fun make_prefixer(move prefix: String) Box<fun(String) String> {
+    return move fun(msg) => "{prefix}: {msg}";
+}
+```
 
 - **Optional & Result ergonomics:**
   - `T?` is type sugar for `Option<T>` (including `Handle<T>?`, which niche-packs into 8 bytes).
@@ -229,11 +248,11 @@ task fun run_async(move tx: Sender<String>) Int {
 
 ---
 
-## Standard Library (14 Bundled Modules)
+## Standard Library (18 Bundled Modules)
 
-Noor embeds 14 standard library modules directly into the compiler binary:
-- **Core I/O & System:** [`std/io`](./std/io.noor), [`std/fs`](./std/fs.noor), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor), [`std/env`](./std/env.noor), [`std/process`](./std/process.noor), [`std/cli`](./std/cli.noor)
-- **Networking & Data:** [`std/net`](./std/net.noor), [`std/http`](./std/http.noor), [`std/json`](./std/json.noor) (RFC-8259 parser + zero-reflection compile-time `json.encode(val)` / `json.decode<T>(text)`), [`std/bytes`](./std/bytes.noor)
+Noor embeds 18 standard library modules directly into the compiler binary:
+- **Core I/O, Strings & System:** [`std/io`](./std/io.noor), [`std/fs`](./std/fs.noor), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor), [`std/env`](./std/env.noor), [`std/process`](./std/process.noor), [`std/cli`](./std/cli.noor), [`std/string`](./std/string.noor), [`std/log`](./std/log.noor)
+- **Networking & Data:** [`std/net`](./std/net.noor), [`std/tls`](./std/tls.noor) (HTTPS/TLS via system OpenSSL), [`std/http`](./std/http.noor) (blocking & async HTTP/1.1 client & server), [`std/json`](./std/json.noor) (RFC-8259 parser + zero-reflection compile-time `json.encode(val)` / `json.decode<T>(text)`), [`std/csv`](./std/csv.noor), [`std/bytes`](./std/bytes.noor)
 - **Math, Randomness & Crypto:** [`std/math`](./std/math.noor), [`std/rand`](./std/rand.noor), [`std/crypto`](./std/crypto.noor) (SHA-256, HMAC-SHA256, constant-time compare, random tokens)
 
 See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
@@ -243,16 +262,18 @@ See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
 ## CLI Reference
 
 ```text
+noor --help | --version
 noor init  [dir]
+noor check [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]
 noor run   [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>]
            [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]
-noor build [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
+noor build [--emit-c[=<path>|-]] [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>]
            [--stdlib <dir>] [--link <lib>]... [-o|--output <path>] [<file.noor>]
 noor fmt   [--check] [<file.noor|dir>...]
 noor lsp   [--stdlib <dir>]
-noor test  [--asan] [--release] [--no-restrict] [--error-format <text|json>]
+noor test  [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>]
            [--stdlib <dir>] [--link <lib>]... [<file.noor>]
 noor       [--tokens | --ast] [--stdlib <dir>] [--error-format <text|json>] <file.noor>
@@ -280,7 +301,8 @@ noor/
 │   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
 │   ├── codegen/               # C codegen, async state machines, Win32/POSIX shims & restrict
 │   └── main.rs                # CLI (`init`, `run`, `build`, `test`, `--tokens`, `--ast`)
-├── std/                       # 14 bundled stdlib modules (`net`, `http`, `json`, `path`, `time`, `fs`, `io`, `env`, `process`, `math`, `rand`, `bytes`, `cli`, `crypto`)
+├── std/                       # 18 bundled stdlib modules (`net`, `tls`, `http`, `json`, `csv`, `string`, `log`, `path`, `time`, `fs`, `io`, `env`, `process`, `math`, `rand`, `bytes`, `cli`, `crypto`)
+├── vscode/                    # Zero-dependency VS Code extension wired to `noor lsp`
 ├── docs/                      # `spec.md`, `ownership.md`, `stdlib.md`
 ├── third_party/tinycc/        # Vendored TinyCC (LGPL-2.1) for Linux dev runs
 ├── tests/                     # Compiler unit, ASan/UBSan, TSan & CLI tooling tests

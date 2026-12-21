@@ -117,7 +117,9 @@ All numeric types and `Bool` are `Copy`, `TrivialDrop`, `Send`, and `Eq`.
 
 ### 5.3 Field-Sensitive Aliasing & Non-Escaping Callbacks
 - Calls with `mut` arguments check place paths (`a.b.c`): disjoint struct fields (`mut u.profile.age, mut u.level`) are allowed; overlapping prefixes or same-root indexed accesses (`mut data[0], mut data[1]`) are rejected (`list.swap`, `with_pair_mut`, and `with_split_mut` provide safe multi-element / disjoint-range mutation).
-- **Scoped Callbacks (`fun(arg) { ... }`):** Non-escaping closures cannot be stored or returned. Outer variables captured by callbacks participate in aliasing and move checks.
+- **Scoped Callbacks (`fun(arg) { ... }` / `fun(arg) => expr`):** Non-escaping zero-allocation callbacks cannot be stored or returned. Outer variables captured by callbacks participate in aliasing and move checks.
+- **Owned Escaping Closures (`move fun(arg) { ... }` / `move fun(arg) => expr` -> `Box<fun(...)>`):** Captures outer values by move/copy into an owned heap environment (zero heap allocation when 0 captures) with deterministic RAII cleanup. Captured values are immutable `in` bindings inside the body so the closure can be invoked repeatedly without moving out of captured state.
+- **Dynamic Dispatch (`in/mut dyn Trait` & `Box<dyn Trait>`):** `in dyn Trait` and `mut dyn Trait` parameters pass non-escaping zero-allocation stack fat pointers with automatic coercion from concrete implementing types and `Box<dyn Trait>`. `Box<dyn Trait>` (`Box.new(move val)` / `Box<dyn Trait>.new(move val)`) owns a heap-allocated trait object with deterministic RAII drop via vtable `drop_fn`. Traits used with `dyn` must be object-safe (`in`/`mut self` methods only, no `move self` or callback parameters).
 - **Scoped Borrow Projections (`with [mut] v = map[k]` / `pool[h]`):** Lexically borrows an entry in-place (`const T *` / `T * restrict`) without cloning; container mutation and overlapping borrows inside the block are rejected at compile time.
 
 ### 5.4 Thread Safety (`Shared`, `Mutex`, `RwLock`, `Channel`)

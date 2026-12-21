@@ -10,7 +10,7 @@ Noor uses **Scoped Ownership**: every value has a single owner, borrows (`in` / 
   - `let x = expr;` — immutable binding.
   - `mut x = expr;` — mutable binding.
 - **Copy types:** `Int`, `Float`, `Bool`, `Span`, `Ptr`, `Handle<T>`, and user `struct`/`enum` types whose fields are all `Copy` and have no custom `fun drop(mut self)`.
-- **Owned (`Drop`) types:** `String`, `List<T>`, `Map<K, V>`, `Pool<T>`, `Arena`, `File`, `Shared<T>`, `Weak<T>`, `Mutex<T>`, `RwLock<T>`, `Thread<T>`, `Channel<T>`, `Sender<T>`, `Receiver<T>`, any `struct`/`enum` containing a `Drop` field, and any `struct` with a custom `fun drop(mut self)`.
+- **Owned (`Drop`) types:** `String`, `List<T>`, `Map<K, V>`, `Pool<T>`, `Arena`, `File`, `Shared<T>`, `Weak<T>`, `Mutex<T>`, `RwLock<T>`, `Thread<T>`, `Channel<T>`, `Sender<T>`, `Receiver<T>`, `Box<dyn Trait>`, `Box<fun(...)>`, any `struct`/`enum` containing a `Drop` field, and any `struct` with a custom `fun drop(mut self)`.
 
 ---
 
@@ -52,11 +52,21 @@ Every owned local has an initialization state tracked per control-flow path: `Ow
 
 ---
 
-## 5. Scoped Callbacks (`fun(...) { ... }`)
+## 5. Callbacks (`fun(...)`), Arrow Shorthand (`=>`), Escaping Closures (`move fun`) & `dyn Trait`
 
-- Callback types are allowed **only as function parameters** — they cannot be stored in variables, structs, enums, or containers, or returned from functions.
-- Callbacks may capture outer variables by `in` or `mut` borrow, and **cannot move** captured outer non-`Copy` variables.
-- Captured places participate in the same call-site aliasing check across sibling and nested callbacks.
+- **Single-Expression Arrow Shorthand:** Both scoped callbacks and escaping closures accept `=> expr` in place of `{ ... }` for value-returning and `Void` expressions (e.g. `fun(x) => x * 2`, `move fun(x) => "{prefix}:{x}"`).
+- **Scoped Callbacks (`fun(...) { ... }` / `fun(...) => expr`):**
+  - Bare `fun(...)` types are allowed **only as function parameters** — they cannot be stored in variables, structs, enums, or containers, or returned from functions.
+  - Zero heap allocation; may capture outer variables by `in` or `mut` borrow, **cannot move** captured outer non-`Copy` variables, and participate in call-site aliasing checks across sibling and nested callbacks.
+- **Owned Escaping Closures (`move fun(...)` / `Box<fun(...)>`):**
+  - `move fun(...)` produces an owned `Box<fun(params...) Ret>` that can be stored in structs, `List`, `Map`, or returned from functions.
+  - Captures outer values by **move** (for non-`Copy` types) or **copy** (for `Copy` types); using a moved outer variable afterward is rejected at compile time.
+  - Zero-capture closures allocate **no heap memory** (`env = 0, drop_fn = 0`). Capturing closures allocate a typed environment whose owned fields are dropped deterministically when the `Box<fun(...)>` drops.
+  - Captured values are exposed as borrowed `in` bindings inside the closure body so the closure can be called any number of times safely (moving out of a captured variable inside the closure body is rejected; use `Shared<Mutex<T>>` or `Shared<AtomicInt>` for shared interior mutability).
+  - Non-escaping types (`Arena`, `dyn Trait`, callback parameters) cannot be captured in `move fun`.
+- **Trait Objects (`in/mut dyn Trait` vs `Box<dyn Trait>`):**
+  - `in dyn Trait` and `mut dyn Trait` are non-escaping stack fat pointers allowed only as parameters (zero allocation).
+  - `Box<dyn Trait>` is an owned heap trait object (`Box.new(move val)`) with deterministic RAII cleanup via its vtable `drop_fn`.
 - **Storable Zero-Copy Views (`BytesView`, `StrView`):** When you need to store or return slices across functions or `task fun` boundaries without `'a` lifetimes, `std/bytes` provides `BytesView` (`Shared<ByteBuf>` + `{ start, len }`) and `StrView` (`Shared<String>` + `{ start, len }`) with bounds-checked `.subview(...)` and `.to_string()`.
 
 ---
