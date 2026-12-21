@@ -74,6 +74,9 @@ pub fn compile_c_file(
         if c_code.contains("<pthread.h>") {
             cmd.arg("-lpthread");
         }
+        if c_code.contains("<dlfcn.h>") && cfg!(target_os = "linux") {
+            cmd.arg("-ldl");
+        }
         if c_code.contains("<math.h>") {
             cmd.arg("-lm");
         }

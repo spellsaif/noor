@@ -302,3 +302,63 @@ fn tarjan_scc_warns_only_on_strong_shared_cycles() {
         typed_acyclic.warnings
     );
 }
+
+#[test]
+fn check_all_collects_errors_across_multiple_functions_and_suggests_typos() {
+    let src = r#"
+        fun helper_a(total: Int) Int {
+            return totl;
+        }
+        fun helper_b() Int {
+            return "wrong";
+        }
+        fun main() {
+            let x = 1;
+        }
+    "#;
+    let tokens = crate::lexer::tokenize(src).expect("lex");
+    let prog = crate::parser::parse(tokens).expect("parse");
+    let errs = check_all(&prog).expect_err("should collect multiple errors");
+    assert_eq!(errs.len(), 2, "expected 2 errors, got: {errs:?}");
+    assert!(
+        errs[0].contains("undefined variable 'totl'") && errs[0].contains("did you mean 'total'?"),
+        "unexpected first error: {}",
+        errs[0]
+    );
+    assert!(
+        errs[1].contains("return type mismatch") || errs[1].contains("expected Int"),
+        "unexpected second error: {}",
+        errs[1]
+    );
+}
+
+#[test]
+fn check_all_with_tests_validates_test_blocks_and_allows_test_only_files() {
+    let ok_src = r#"
+        fun add(a: Int, b: Int) Int {
+            return a + b;
+        }
+        test "test-only file without main" {
+            assert_eq(add(2, 3), 5);
+        }
+    "#;
+    let ok_prog = crate::parser::parse(crate::lexer::tokenize(ok_src).expect("lex")).expect("parse");
+    check_all_with_tests(&ok_prog).expect("test-only file should pass check_all_with_tests");
+
+    let bad_src = r#"
+        fun main() {
+            let x = 1;
+        }
+        test "catches type error inside test block" {
+            let n: Int = "oops";
+        }
+    "#;
+    let bad_prog = crate::parser::parse(crate::lexer::tokenize(bad_src).expect("lex")).expect("parse");
+    let errs = check_all_with_tests(&bad_prog).expect_err("should catch type error in test block");
+    assert_eq!(errs.len(), 1, "expected 1 error, got: {errs:?}");
+    assert!(
+        errs[0].contains("expected Int") || errs[0].contains("type mismatch"),
+        "unexpected error: {}",
+        errs[0]
+    );
+}

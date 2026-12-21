@@ -1,5 +1,24 @@
 use std::collections::HashSet;
-use std::fmt::Write;
+
+/// Append formatted text to an infallible `String` buffer without `.unwrap()` noise.
+macro_rules! emit {
+    ($dst:expr, $($arg:tt)*) => {{
+        use ::std::fmt::Write as _;
+        let _ = ($dst).write_fmt(::std::format_args!($($arg)*));
+    }};
+}
+
+/// Append a formatted line to an infallible `String` buffer without `.unwrap()` noise.
+macro_rules! emitln {
+    ($dst:expr $(,)?) => {{
+        ($dst).push('\n');
+    }};
+    ($dst:expr, $($arg:tt)*) => {{
+        use ::std::fmt::Write as _;
+        let _ = ($dst).write_fmt(::std::format_args!($($arg)*));
+        ($dst).push('\n');
+    }};
+}
 
 mod async_emit;
 mod concurrency;
@@ -39,54 +58,59 @@ pub fn emit_program(program: &IrProgram) -> String {
 pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> String {
     let mut out = String::new();
 
-    writeln!(out, "#ifdef _WIN32").unwrap();
-    writeln!(out, "#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600").unwrap();
-    writeln!(out, "#undef _WIN32_WINNT").unwrap();
-    writeln!(out, "#define _WIN32_WINNT 0x0600").unwrap();
-    writeln!(out, "#endif").unwrap();
-    writeln!(out, "#endif").unwrap();
+    emit!(out, "#ifdef _WIN32
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#endif
+");
 
     if uses_pthread(program) {
-        writeln!(out, "#ifdef _WIN32").unwrap();
-        writeln!(out, "#ifndef WIN32_LEAN_AND_MEAN").unwrap();
-        writeln!(out, "#define WIN32_LEAN_AND_MEAN").unwrap();
-        writeln!(out, "#endif").unwrap();
-        writeln!(out, "#include <windows.h>").unwrap();
-        writeln!(out, "#include <process.h>").unwrap();
-        writeln!(out, "#include <stdlib.h>").unwrap();
-        writeln!(out, "typedef CRITICAL_SECTION pthread_mutex_t;").unwrap();
-        writeln!(out, "typedef struct {{ SRWLOCK lock; int writer; }} pthread_rwlock_t;").unwrap();
-        writeln!(out, "typedef CONDITION_VARIABLE pthread_cond_t;").unwrap();
-        writeln!(out, "typedef HANDLE pthread_t;").unwrap();
-        writeln!(out, "static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a) {{ (void)a; InitializeCriticalSection(m); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_mutex_destroy(pthread_mutex_t *m) {{ DeleteCriticalSection(m); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_mutex_lock(pthread_mutex_t *m) {{ EnterCriticalSection(m); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_mutex_unlock(pthread_mutex_t *m) {{ LeaveCriticalSection(m); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_rwlock_init(pthread_rwlock_t *rw, const void *a) {{ (void)a; InitializeSRWLock(&rw->lock); rw->writer = 0; return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_rwlock_destroy(pthread_rwlock_t *rw) {{ (void)rw; return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_rwlock_rdlock(pthread_rwlock_t *rw) {{ AcquireSRWLockShared(&rw->lock); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_rwlock_wrlock(pthread_rwlock_t *rw) {{ AcquireSRWLockExclusive(&rw->lock); rw->writer = 1; return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_rwlock_unlock(pthread_rwlock_t *rw) {{ if (rw->writer) {{ rw->writer = 0; ReleaseSRWLockExclusive(&rw->lock); }} else {{ ReleaseSRWLockShared(&rw->lock); }} return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_cond_init(pthread_cond_t *c, const void *a) {{ (void)a; InitializeConditionVariable(c); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_cond_destroy(pthread_cond_t *c) {{ (void)c; return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {{ SleepConditionVariableCS(c, m, INFINITE); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_cond_signal(pthread_cond_t *c) {{ WakeConditionVariable(c); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_cond_broadcast(pthread_cond_t *c) {{ WakeAllConditionVariable(c); return 0; }}").unwrap();
-        writeln!(out, "typedef struct {{ void *(*fn)(void *); void *arg; }} __noor_win_th_arg;").unwrap();
-        writeln!(out, "static unsigned __stdcall __noor_win_th_entry(void *p) {{ __noor_win_th_arg a = *(__noor_win_th_arg *)p; free(p); a.fn(a.arg); return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_create(pthread_t *t, const void *a, void *(*fn)(void *), void *arg) {{ (void)a; __noor_win_th_arg *p = (__noor_win_th_arg *)malloc(sizeof(__noor_win_th_arg)); if (!p) return -1; p->fn = fn; p->arg = arg; uintptr_t h = _beginthreadex(0, 0, __noor_win_th_entry, p, 0, 0); if (!h) {{ free(p); return -1; }} *t = (HANDLE)h; return 0; }}").unwrap();
-        writeln!(out, "static inline int pthread_join(pthread_t t, void **ret) {{ (void)ret; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 0; }}").unwrap();
-        writeln!(out, "#else").unwrap();
-        writeln!(out, "#include <pthread.h>").unwrap();
-        writeln!(out, "#endif").unwrap();
+        emit!(out, "#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+#include <stdlib.h>
+typedef CRITICAL_SECTION pthread_mutex_t;
+typedef struct {{ SRWLOCK lock; int writer; }} pthread_rwlock_t;
+typedef CONDITION_VARIABLE pthread_cond_t;
+typedef HANDLE pthread_t;
+static inline int pthread_mutex_init(pthread_mutex_t *m, const void *a) {{ (void)a; InitializeCriticalSection(m); return 0; }}
+static inline int pthread_mutex_destroy(pthread_mutex_t *m) {{ DeleteCriticalSection(m); return 0; }}
+static inline int pthread_mutex_lock(pthread_mutex_t *m) {{ EnterCriticalSection(m); return 0; }}
+static inline int pthread_mutex_unlock(pthread_mutex_t *m) {{ LeaveCriticalSection(m); return 0; }}
+static inline int pthread_rwlock_init(pthread_rwlock_t *rw, const void *a) {{ (void)a; InitializeSRWLock(&rw->lock); rw->writer = 0; return 0; }}
+static inline int pthread_rwlock_destroy(pthread_rwlock_t *rw) {{ (void)rw; return 0; }}
+static inline int pthread_rwlock_rdlock(pthread_rwlock_t *rw) {{ AcquireSRWLockShared(&rw->lock); return 0; }}
+static inline int pthread_rwlock_wrlock(pthread_rwlock_t *rw) {{ AcquireSRWLockExclusive(&rw->lock); rw->writer = 1; return 0; }}
+static inline int pthread_rwlock_unlock(pthread_rwlock_t *rw) {{ if (rw->writer) {{ rw->writer = 0; ReleaseSRWLockExclusive(&rw->lock); }} else {{ ReleaseSRWLockShared(&rw->lock); }} return 0; }}
+static inline int pthread_cond_init(pthread_cond_t *c, const void *a) {{ (void)a; InitializeConditionVariable(c); return 0; }}
+static inline int pthread_cond_destroy(pthread_cond_t *c) {{ (void)c; return 0; }}
+static inline int pthread_cond_wait(pthread_cond_t *c, pthread_mutex_t *m) {{ SleepConditionVariableCS(c, m, INFINITE); return 0; }}
+static inline int pthread_cond_signal(pthread_cond_t *c) {{ WakeConditionVariable(c); return 0; }}
+static inline int pthread_cond_broadcast(pthread_cond_t *c) {{ WakeAllConditionVariable(c); return 0; }}
+typedef struct {{ void *(*fn)(void *); void *arg; }} __noor_win_th_arg;
+static unsigned __stdcall __noor_win_th_entry(void *p) {{ __noor_win_th_arg a = *(__noor_win_th_arg *)p; free(p); a.fn(a.arg); return 0; }}
+static inline int pthread_create(pthread_t *t, const void *a, void *(*fn)(void *), void *arg) {{ (void)a; __noor_win_th_arg *p = (__noor_win_th_arg *)malloc(sizeof(__noor_win_th_arg)); if (!p) return -1; p->fn = fn; p->arg = arg; uintptr_t h = _beginthreadex(0, 0, __noor_win_th_entry, p, 0, 0); if (!h) {{ free(p); return -1; }} *t = (HANDLE)h; return 0; }}
+static inline int pthread_join(pthread_t t, void **ret) {{ (void)ret; WaitForSingleObject(t, INFINITE); CloseHandle(t); return 0; }}
+#define NOOR_THREAD_YIELD() SwitchToThread()
+#else
+#include <pthread.h>
+#include <sched.h>
+#define NOOR_THREAD_YIELD() sched_yield()
+#endif
+");
     }
     let has_file = uses_file(program);
     let has_atomics = uses_atomics(program);
     let has_io = program.externs.iter().any(|e| e.name.starts_with("noor_io_"));
     if has_file || has_io {
-        writeln!(out, "#include <stdio.h>").unwrap();
+        emitln!(out, "#include <stdio.h>");
     }
-    writeln!(out, "extern int printf(const char *fmt, ...);").unwrap();
+    emitln!(out, "extern int printf(const char *fmt, ...);");
     let has_ptr_ops = uses_ptr_ops(program);
     let has_args = uses_args(program);
     let has_with_cstr = uses_with_cstr(program);
@@ -98,41 +122,42 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         || has_args
         || has_with_cstr;
     if uses_alloc {
-        writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
-        writeln!(out, "#ifdef NOOR_USE_MIMALLOC").unwrap();
-        writeln!(out, "extern void *mi_malloc(noor_usize size);").unwrap();
-        writeln!(out, "extern void *mi_realloc(void *ptr, noor_usize size);").unwrap();
-        writeln!(out, "extern void mi_free(void *ptr);").unwrap();
-        writeln!(out, "#define malloc mi_malloc").unwrap();
-        writeln!(out, "#define realloc mi_realloc").unwrap();
-        writeln!(out, "#define free mi_free").unwrap();
-        writeln!(out, "#else").unwrap();
-        writeln!(out, "extern void *malloc(noor_usize size);").unwrap();
-        writeln!(out, "extern void *realloc(void *ptr, noor_usize size);").unwrap();
-        writeln!(out, "extern void free(void *ptr);").unwrap();
-        writeln!(out, "#endif").unwrap();
-        writeln!(out, "extern void *memcpy(void *dst, const void *src, noor_usize n);").unwrap();
-        writeln!(out, "extern void *memset(void *dst, int c, noor_usize n);").unwrap();
-        writeln!(out, "extern int memcmp(const void *a, const void *b, noor_usize n);").unwrap();
-        writeln!(out, "extern void *memchr(const void *s, int c, noor_usize n);").unwrap();
+        emit!(out, "typedef __SIZE_TYPE__ noor_usize;
+#ifdef NOOR_USE_MIMALLOC
+extern void *mi_malloc(noor_usize size);
+extern void *mi_realloc(void *ptr, noor_usize size);
+extern void mi_free(void *ptr);
+#define malloc mi_malloc
+#define realloc mi_realloc
+#define free mi_free
+#else
+extern void *malloc(noor_usize size);
+extern void *realloc(void *ptr, noor_usize size);
+extern void free(void *ptr);
+#endif
+extern void *memcpy(void *dst, const void *src, noor_usize n);
+extern void *memset(void *dst, int c, noor_usize n);
+extern int memcmp(const void *a, const void *b, noor_usize n);
+extern void *memchr(const void *s, int c, noor_usize n);
+");
         if !has_file && !has_io {
-            writeln!(out, "extern int snprintf(char *str, noor_usize size, const char *fmt, ...);").unwrap();
+            emitln!(out, "extern int snprintf(char *str, noor_usize size, const char *fmt, ...);");
         }
     } else if !program.externs.is_empty() {
-        writeln!(out, "typedef __SIZE_TYPE__ noor_usize;").unwrap();
+        emitln!(out, "typedef __SIZE_TYPE__ noor_usize;");
     }
     if !has_file && !has_io {
-        writeln!(out, "extern int fflush(void *stream);").unwrap();
+        emitln!(out, "extern int fflush(void *stream);");
     }
-    writeln!(out, "extern void abort(void);").unwrap();
-    writeln!(out).unwrap();
+    emitln!(out, "extern void abort(void);");
+    emitln!(out);
     emit_panic_macro_and_fn(&mut out);
     if has_args {
-        writeln!(out, "static int __noor_argc = 0;").unwrap();
-        writeln!(out, "static char **__noor_argv = (char **)0;").unwrap();
+        emitln!(out, "static int __noor_argc = 0;");
+        emitln!(out, "static char **__noor_argv = (char **)0;");
     }
     if !program.externs.is_empty() {
-        writeln!(out).unwrap();
+        emitln!(out);
         for ext in &program.externs {
             let ret_c = abi_c_type(ext.return_abi);
             let params_c = if ext.params.is_empty() {
@@ -144,11 +169,14 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            writeln!(out, "extern {ret_c} {}({params_c});", ext.name).unwrap();
+            emitln!(out, "extern {ret_c} {}({params_c});", ext.name);
         }
     }
-    if program.externs.iter().any(|e| e.name.starts_with("noor_net_")) {
+    if program.externs.iter().any(|e| e.name.starts_with("noor_net_") || e.name.starts_with("noor_tls_")) {
         emit_net_runtime(&mut out);
+    }
+    if program.externs.iter().any(|e| e.name.starts_with("noor_tls_")) {
+        emit_tls_runtime(&mut out);
     }
     if program.externs.iter().any(|e| e.name.starts_with("noor_time_")) {
         emit_time_runtime(&mut out);
@@ -177,19 +205,16 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     if has_io {
         emit_io_runtime(&mut out);
     }
-    writeln!(out).unwrap();
+    emitln!(out);
 
     if uses_string(program) || has_file || has_ptr_ops || has_args || has_with_cstr {
         emit_string_runtime(&mut out);
     }
     if has_file {
-        writeln!(out, "typedef struct noor_File {{ void *fp; }} noor_File;").unwrap();
-        writeln!(
-            out,
-            "NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fclose((FILE *)f->fp); f->fp = (void *)0; }} }}"
-        )
-        .unwrap();
-        writeln!(out).unwrap();
+        emit!(out, "typedef struct noor_File {{ void *fp; }} noor_File;
+NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fclose((FILE *)f->fp); f->fp = (void *)0; }} }}
+
+");
     }
     if has_atomics {
         emit_atomics_runtime(&mut out);
@@ -208,80 +233,84 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
 
     // Forward typedefs for all concrete structs, enums, lists, and arena refs.
     for s in &program.structs {
-        writeln!(out, "typedef struct noor_{0} noor_{0};", s.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0} noor_{0};", s.c_name);
     }
     for e in &program.enums {
-        writeln!(out, "typedef struct noor_{0} noor_{0};", e.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0} noor_{0};", e.c_name);
     }
     for l in &program.lists {
         if let Some(canon) = canonical_list_for(l.id, program) {
-            writeln!(
+            emitln!(
                 out,
                 "typedef noor_{} noor_{};",
                 program.lists[canon.0].c_name, l.c_name
-            )
-            .unwrap();
+            );
         } else {
-            writeln!(out, "typedef struct noor_{0} noor_{0};", l.c_name).unwrap();
+            emitln!(out, "typedef struct noor_{0} noor_{0};", l.c_name);
         }
     }
     for m in &program.maps {
-        writeln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", m.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} noor_{0};", m.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", m.c_name);
+        emitln!(out, "typedef struct noor_{0} noor_{0};", m.c_name);
     }
     if !program.arena_refs.is_empty() {
-        writeln!(
+        emitln!(
             out,
             "typedef struct {{ unsigned long long gen; unsigned int chunk; unsigned int off; }} noor_ArenaRef_raw;"
-        )
-        .unwrap();
+        );
         for ar in &program.arena_refs {
-            writeln!(out, "typedef noor_ArenaRef_raw noor_{};", ar.c_name).unwrap();
+            emitln!(out, "typedef noor_ArenaRef_raw noor_{};", ar.c_name);
         }
     }
     if !program.handles.is_empty() {
-        writeln!(
+        emitln!(
             out,
             "typedef struct {{ unsigned int idx; unsigned int gen; }} noor_Handle_raw;"
-        )
-        .unwrap();
+        );
         for h in &program.handles {
-            writeln!(out, "typedef noor_Handle_raw noor_{};", h.c_name).unwrap();
+            emitln!(out, "typedef noor_Handle_raw noor_{};", h.c_name);
         }
     }
     for p in &program.pools {
-        writeln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", p.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} noor_{0};", p.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_Slot noor_{0}_Slot;", p.c_name);
+        emitln!(out, "typedef struct noor_{0} noor_{0};", p.c_name);
     }
     for s in &program.shares {
         let w = &program.weaks[s.weak_id.0];
-        writeln!(out, "typedef struct noor_{0}_Ctrl noor_{0}_Ctrl;", s.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Ctrl *ctrl; }} noor_{0};", s.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{1}_Ctrl *ctrl; }} noor_{0};", w.c_name, s.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_Ctrl noor_{0}_Ctrl;", s.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{0}_Ctrl *ctrl; }} noor_{0};", s.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{1}_Ctrl *ctrl; }} noor_{0};", w.c_name, s.c_name);
     }
     for f in &program.futures {
-        writeln!(out, "typedef struct noor_{0} noor_{0};", f.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0} noor_{0};", f.c_name);
     }
     for m in &program.mutexes {
-        writeln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", m.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", m.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", m.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", m.c_name);
     }
     for r in &program.rwlocks {
-        writeln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", r.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", r.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_Inner noor_{0}_Inner;", r.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{0}_Inner *inner; }} noor_{0};", r.c_name);
     }
     for t in &program.threads {
-        writeln!(out, "typedef struct noor_{0}_State noor_{0}_State;", t.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", t.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_State noor_{0}_State;", t.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", t.c_name);
     }
     for c in &program.channels {
         let s = &program.senders[c.sender_id.0];
         let r = &program.receivers[c.receiver_id.0];
-        writeln!(out, "typedef struct noor_{0}_Cell noor_{0}_Cell;", c.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0}_State noor_{0}_State;", c.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", c.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", s.c_name, c.c_name).unwrap();
-        writeln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", r.c_name, c.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0}_Cell noor_{0}_Cell;", c.c_name);
+        emitln!(out, "typedef struct noor_{0}_State noor_{0}_State;", c.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{0}_State *state; }} noor_{0};", c.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", s.c_name, c.c_name);
+        emitln!(out, "typedef struct noor_{0} {{ noor_{1}_State *state; }} noor_{0};", r.c_name, c.c_name);
+    }
+    for dt in &program.dyn_traits {
+        emitln!(out, "typedef struct {0}_vtable {0}_vtable;", dt.c_name);
+        emitln!(out, "typedef struct {0} {{ void *data; const {0}_vtable *vtable; }} {0};", dt.c_name);
+    }
+    for bc in &program.box_closures {
+        emitln!(out, "typedef struct {0} {0};", bc.c_name);
     }
     if !program.structs.is_empty()
         || !program.enums.is_empty()
@@ -296,7 +325,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         || !program.threads.is_empty()
         || !program.channels.is_empty()
     {
-        writeln!(out).unwrap();
+        emitln!(out);
     }
 
     // Type definitions in topological dependency order.
@@ -304,17 +333,17 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         match decl {
             TypeDecl::Struct(sid) => {
                 let s = &program.structs[sid.0];
-                writeln!(out, "struct noor_{} {{", s.c_name).unwrap();
+                emitln!(out, "struct noor_{} {{", s.c_name);
                 if s.fields.is_empty() {
-                    writeln!(out, "    char _noor_empty;").unwrap();
+                    emitln!(out, "    char _noor_empty;");
                 } else {
                     for f in &s.fields {
                         let f_ty = c_type(f.ty, program);
-                        writeln!(out, "    {f_ty} noor_{};", f.name).unwrap();
+                        emitln!(out, "    {f_ty} noor_{};", f.name);
                     }
                 }
-                writeln!(out, "}};").unwrap();
-                writeln!(out).unwrap();
+                emitln!(out, "}};");
+                emitln!(out);
             }
             TypeDecl::Enum(eid) => {
                 let e = &program.enums[eid.0];
@@ -324,42 +353,46 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                 if canonical_list_for(*lid, program).is_none() {
                     let l = &program.lists[lid.0];
                     let elem_c = c_type(l.elem_ty, program);
-                    writeln!(out, "struct noor_{} {{", l.c_name).unwrap();
-                    writeln!(out, "    {elem_c} *data;").unwrap();
-                    writeln!(out, "    long long len;").unwrap();
-                    writeln!(out, "    long long cap;").unwrap();
-                    writeln!(out, "}};").unwrap();
-                    writeln!(out).unwrap();
+                    emitln!(out, "struct noor_{} {{", l.c_name);
+                    emit!(out, "    {elem_c} *data;
+    long long len;
+    long long cap;
+}};
+
+");
                 }
             }
             TypeDecl::Map(mid) => {
                 let m = &program.maps[mid.0];
-                writeln!(out, "struct noor_{} {{", m.c_name).unwrap();
-                writeln!(out, "    noor_{}_Slot *slots;", m.c_name).unwrap();
-                writeln!(out, "    unsigned char *dists;").unwrap();
-                writeln!(out, "    long long len;").unwrap();
-                writeln!(out, "    long long cap;").unwrap();
-                writeln!(out, "}};").unwrap();
-                writeln!(out).unwrap();
+                emitln!(out, "struct noor_{} {{", m.c_name);
+                emitln!(out, "    noor_{}_Slot *slots;", m.c_name);
+                emit!(out, "    unsigned char *dists;
+    long long len;
+    long long cap;
+}};
+
+");
             }
             TypeDecl::Pool(pid) => {
                 let p = &program.pools[pid.0];
                 let elem_c = c_type(p.elem_ty, program);
-                writeln!(out, "struct noor_{}_Slot {{", p.c_name).unwrap();
-                writeln!(out, "    unsigned int gen;").unwrap();
-                writeln!(out, "    unsigned int dense_idx;").unwrap();
-                writeln!(out, "}};").unwrap();
-                writeln!(out, "struct noor_{} {{", p.c_name).unwrap();
-                writeln!(out, "    noor_{}_Slot *slots;", p.c_name).unwrap();
-                writeln!(out, "    {elem_c} *values;").unwrap();
-                writeln!(out, "    unsigned int *dense_to_slot;").unwrap();
-                writeln!(out, "    long long len;").unwrap();
-                writeln!(out, "    long long dense_cap;").unwrap();
-                writeln!(out, "    long long slot_len;").unwrap();
-                writeln!(out, "    long long slot_cap;").unwrap();
-                writeln!(out, "    unsigned int free_head;").unwrap();
-                writeln!(out, "}};").unwrap();
-                writeln!(out).unwrap();
+                emitln!(out, "struct noor_{}_Slot {{", p.c_name);
+                emit!(out, "    unsigned int gen;
+    unsigned int dense_idx;
+}};
+");
+                emitln!(out, "struct noor_{} {{", p.c_name);
+                emitln!(out, "    noor_{}_Slot *slots;", p.c_name);
+                emit!(out, "    {elem_c} *values;
+    unsigned int *dense_to_slot;
+    long long len;
+    long long dense_cap;
+    long long slot_len;
+    long long slot_cap;
+    unsigned int free_head;
+}};
+
+");
             }
             TypeDecl::Shared(_)
             | TypeDecl::Weak(_)
@@ -369,220 +402,277 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
             | TypeDecl::Channel(_)
             | TypeDecl::Sender(_)
             | TypeDecl::Receiver(_)
-            | TypeDecl::Future(_) => {}
+            | TypeDecl::Future(_)
+            | TypeDecl::DynTrait(_) => {}
+            TypeDecl::BoxClosure(cid) => {
+                let bc = &program.box_closures[cid.0];
+                let ret_c = c_type(bc.sig.return_type, program);
+                let mut params_c = vec!["void *".to_string()];
+                for p in &bc.sig.params {
+                    let pt = c_type(p.ty, program);
+                    if p.mode == ParamMode::Mut {
+                        params_c.push(format!("{pt} *"));
+                    } else {
+                        params_c.push(pt);
+                    }
+                }
+                emitln!(out, "struct {} {{", bc.c_name);
+                emitln!(out, "    void *env;");
+                emitln!(out, "    void (*drop_fn)(void *);");
+                emitln!(out, "    {ret_c} (*call_fn)({});", params_c.join(", "));
+                emitln!(out, "}};");
+                emitln!(out);
+            }
         }
+    }
+
+    // Complete dyn Trait vtable structs after all value types exist.
+    for dt in &program.dyn_traits {
+        emitln!(out, "struct {}_vtable {{", dt.c_name);
+        emitln!(out, "    void (*drop_fn)(void *);");
+        for m in &dt.methods {
+            let ret_c = c_type(m.return_type, program);
+            let mut params_c = vec!["void *".to_string()];
+            for (pmode, pty) in &m.params {
+                let pt = c_type(*pty, program);
+                if *pmode == ParamMode::Mut {
+                    params_c.push(format!("{pt} *"));
+                } else {
+                    params_c.push(pt);
+                }
+            }
+            emitln!(out, "    {ret_c} (*m_{})({});", m.name, params_c.join(", "));
+        }
+        emitln!(out, "}};");
+        emitln!(out);
     }
 
     // Complete Map_Slot, Shared<T>, Mutex<T>, RwLock<T>, Thread<T>, Channel<T> state structs after value types exist.
     for m in &program.maps {
         let key_c = c_type(m.key_ty, program);
         let val_c = c_type(m.val_ty, program);
-        writeln!(out, "struct noor_{}_Slot {{", m.c_name).unwrap();
+        emitln!(out, "struct noor_{}_Slot {{", m.c_name);
         if map_stores_hash(m.key_ty) {
-            writeln!(out, "    unsigned long long hash;").unwrap();
+            emitln!(out, "    unsigned long long hash;");
         }
-        writeln!(out, "    {key_c} key;").unwrap();
-        writeln!(out, "    {val_c} val;").unwrap();
-        writeln!(out, "}};").unwrap();
-        writeln!(out).unwrap();
+        emit!(out, "    {key_c} key;
+    {val_c} val;
+}};
+
+");
     }
     for s in &program.shares {
         let elem_c = c_type(s.elem_ty, program);
-        writeln!(out, "struct noor_{}_Ctrl {{", s.c_name).unwrap();
-        writeln!(out, "    long long strong;").unwrap();
-        writeln!(out, "    long long weak;").unwrap();
-        writeln!(out, "    {elem_c} val;").unwrap();
-        writeln!(out, "}};").unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "struct noor_{}_Ctrl {{", s.c_name);
+        emit!(out, "    long long strong;
+    long long weak;
+    {elem_c} val;
+}};
+
+");
     }
     for f in &program.futures {
-        writeln!(out, "typedef struct noor_{0} noor_{0};", f.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0} noor_{0};", f.c_name);
     }
     for m in &program.mutexes {
         let elem_c = c_type(m.elem_ty, program);
-        writeln!(out, "struct noor_{}_Inner {{", m.c_name).unwrap();
-        writeln!(out, "    pthread_mutex_t mtx;").unwrap();
-        writeln!(out, "    {elem_c} val;").unwrap();
-        writeln!(out, "}};").unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "struct noor_{}_Inner {{", m.c_name);
+        emit!(out, "    pthread_mutex_t mtx;
+    {elem_c} val;
+}};
+
+");
     }
     for r in &program.rwlocks {
         let elem_c = c_type(r.elem_ty, program);
-        writeln!(out, "struct noor_{}_Inner {{", r.c_name).unwrap();
-        writeln!(out, "    pthread_rwlock_t rw;").unwrap();
-        writeln!(out, "    {elem_c} val;").unwrap();
-        writeln!(out, "}};").unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "struct noor_{}_Inner {{", r.c_name);
+        emit!(out, "    pthread_rwlock_t rw;
+    {elem_c} val;
+}};
+
+");
     }
     for t in &program.threads {
-        writeln!(out, "struct noor_{}_State {{", t.c_name).unwrap();
-        writeln!(out, "    pthread_t tid;").unwrap();
-        writeln!(out, "    _Bool joined;").unwrap();
+        emitln!(out, "struct noor_{}_State {{", t.c_name);
+        emitln!(out, "    pthread_t tid;");
+        emitln!(out, "    _Bool joined;");
         if t.ret_ty != Type::Void {
             let ret_c = c_type(t.ret_ty, program);
-            writeln!(out, "    _Bool has_ret;").unwrap();
-            writeln!(out, "    {ret_c} ret;").unwrap();
+            emitln!(out, "    _Bool has_ret;");
+            emitln!(out, "    {ret_c} ret;");
         }
-        writeln!(out, "}};").unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "}};");
+        emitln!(out);
     }
     for c in &program.channels {
         let elem_c = c_type(c.elem_ty, program);
-        writeln!(out, "struct noor_{}_Cell {{", c.c_name).unwrap();
-        writeln!(out, "    long long seq;").unwrap();
-        writeln!(out, "    {elem_c} val;").unwrap();
-        writeln!(out, "}};").unwrap();
-        writeln!(out, "struct noor_{}_State {{", c.c_name).unwrap();
-        writeln!(out, "    long long enq_pos;").unwrap();
-        writeln!(out, "    char _pad1[56];").unwrap();
-        writeln!(out, "    long long deq_pos;").unwrap();
-        writeln!(out, "    char _pad2[56];").unwrap();
-        writeln!(out, "    noor_{}_Cell *cells;", c.c_name).unwrap();
-        writeln!(out, "    unsigned long long mask;").unwrap();
-        writeln!(out, "    _Bool is_pow2;").unwrap();
-        writeln!(out, "    long long wait_recv;").unwrap();
-        writeln!(out, "    long long wait_send;").unwrap();
-        writeln!(out, "    int closed_flag;").unwrap();
-        writeln!(out, "    pthread_mutex_t mtx;").unwrap();
-        writeln!(out, "    pthread_cond_t not_empty;").unwrap();
-        writeln!(out, "    pthread_cond_t not_full;").unwrap();
-        writeln!(out, "    {elem_c} *buf;").unwrap();
-        writeln!(out, "    long long cap;").unwrap();
-        writeln!(out, "    long long head;").unwrap();
-        writeln!(out, "    long long len;").unwrap();
-        writeln!(out, "    long long cap_limit;").unwrap();
-        writeln!(out, "    long long refs;").unwrap();
-        writeln!(out, "    long long sender_count;").unwrap();
-        writeln!(out, "    _Bool closed;").unwrap();
-        writeln!(out, "}};").unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "struct noor_{}_Cell {{", c.c_name);
+        emit!(out, "    long long seq;
+    {elem_c} val;
+}};
+");
+        emitln!(out, "struct noor_{}_State {{", c.c_name);
+        emit!(out, "    long long enq_pos;
+    char _pad1[56];
+    long long deq_pos;
+    char _pad2[56];
+");
+        emitln!(out, "    noor_{}_Cell *cells;", c.c_name);
+        emit!(out, "    unsigned long long mask;
+    _Bool is_pow2;
+    long long wait_recv;
+    long long wait_send;
+    int closed_flag;
+    pthread_mutex_t mtx;
+    pthread_cond_t not_empty;
+    pthread_cond_t not_full;
+    {elem_c} *buf;
+    long long cap;
+    long long head;
+    long long len;
+    long long cap_limit;
+    long long refs;
+    long long sender_count;
+    _Bool closed;
+}};
+
+");
     }
     for th in &program.lifted_threads {
         let st_c = &program.threads[th.thread_id.0].c_name;
-        writeln!(out, "typedef struct {{").unwrap();
-        writeln!(out, "    noor_{st_c}_State *state;").unwrap();
+        emitln!(out, "typedef struct {{");
+        emitln!(out, "    noor_{st_c}_State *state;");
         for (_, field_name, ty) in &th.captures {
             let ct = c_type(*ty, program);
-            writeln!(out, "    {ct} {field_name};").unwrap();
+            emitln!(out, "    {ct} {field_name};");
         }
-        writeln!(out, "}} {};", th.env_c_type).unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "}} {};", th.env_c_type);
+        emitln!(out);
     }
 
     for sp in &program.lifted_scope_spawns {
         if sp.captures.is_empty() {
             continue;
         }
-        writeln!(out, "typedef struct {{").unwrap();
+        emitln!(out, "typedef struct {{");
         for (_, cap) in &sp.captures {
             if let IrCaptureKind::Value { ty, .. } = &cap.kind {
                 let ct = c_type(*ty, program);
-                writeln!(out, "    {ct} *{};", cap.field_name).unwrap();
+                emitln!(out, "    {ct} *{};", cap.field_name);
             }
         }
-        writeln!(out, "}} {};", sp.env_c_type).unwrap();
-        writeln!(out).unwrap();
+        emitln!(out, "}} {};", sp.env_c_type);
+        emitln!(out);
     }
 
     // Callback capture environment structs.
     for cb in &program.callbacks {
         if !cb.captures.is_empty() {
-            writeln!(out, "typedef struct {{").unwrap();
+            emitln!(out, "typedef struct {{");
             for cap in &cb.captures {
                 match &cap.kind {
                     IrCaptureKind::Value { ty, .. } => {
                         let ct = c_type(*ty, program);
-                        writeln!(out, "    {ct} *{};", cap.field_name).unwrap();
+                        emitln!(out, "    {ct} *{};", cap.field_name);
                     }
                     IrCaptureKind::Callback { sig } => {
-                        writeln!(out, "    void *{}__env;", cap.field_name).unwrap();
+                        emitln!(out, "    void *{}__env;", cap.field_name);
                         let fn_decl = emit_cb_fn_ptr_decl(
                             &format!("{}__fn", cap.field_name),
                             sig,
                             program,
                             opts,
                         );
-                        writeln!(out, "    {fn_decl};").unwrap();
+                        emitln!(out, "    {fn_decl};");
                     }
                 }
             }
-            writeln!(out, "}} {};", cb.env_c_type).unwrap();
-            writeln!(out).unwrap();
+            emitln!(out, "}} {};", cb.env_c_type);
+            emitln!(out);
         }
     }
 
+    let non_resizing_lists = compute_non_resizing_list_params(program);
+    let slice_abi = compute_slice_abi_params(program, &non_resizing_lists);
+    let _slice_abi_guard = enter_slice_abi(slice_abi);
+
     // Forward declarations for all user functions, callbacks, and thread entrypoints.
     for func in &program.functions {
-        writeln!(out, "{};", emit_signature(func, program, opts)).unwrap();
+        emitln!(out, "{};", emit_signature(func, program, opts));
     }
     for cb in &program.callbacks {
-        writeln!(out, "{};", emit_callback_signature(cb, program, opts)).unwrap();
+        emitln!(out, "{};", emit_callback_signature(cb, program, opts));
     }
     for th in &program.lifted_threads {
-        writeln!(out, "static void *{}(void *__raw);", th.fn_c_name).unwrap();
+        emitln!(out, "static void *{}(void *__raw);", th.fn_c_name);
     }
     for sp in &program.lifted_scope_spawns {
-        writeln!(out, "static void *{}(void *__raw);", sp.fn_c_name).unwrap();
+        emitln!(out, "static void *{}(void *__raw);", sp.fn_c_name);
     }
-    writeln!(out).unwrap();
+    emitln!(out);
 
     // Forward declarations for drop helpers (needed if List<Struct> and Struct drop reference each other).
     for decl in &program.decl_order {
         match decl {
             TypeDecl::Struct(sid) if program.structs[sid.0].needs_drop => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.structs[sid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.structs[sid.0].c_name);
             }
             TypeDecl::Enum(eid) if program.enums[eid.0].needs_drop => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.enums[eid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.enums[eid.0].c_name);
             }
             TypeDecl::List(lid) => {
                 if let Some(canon) = canonical_list_for(*lid, program) {
-                    writeln!(
+                    emitln!(
                         out,
                         "#define noor_drop_{0} noor_drop_{1}",
                         program.lists[lid.0].c_name,
                         program.lists[canon.0].c_name
-                    )
-                    .unwrap();
+                    );
                 } else {
-                    writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.lists[lid.0].c_name).unwrap();
+                    emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.lists[lid.0].c_name);
                 }
             }
             TypeDecl::Map(mid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.maps[mid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.maps[mid.0].c_name);
             }
             TypeDecl::Pool(pid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.pools[pid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.pools[pid.0].c_name);
             }
             TypeDecl::Shared(sid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.shares[sid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.shares[sid.0].c_name);
             }
             TypeDecl::Weak(wid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.weaks[wid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.weaks[wid.0].c_name);
             }
             TypeDecl::Mutex(mid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.mutexes[mid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.mutexes[mid.0].c_name);
             }
             TypeDecl::RwLock(rid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.rwlocks[rid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.rwlocks[rid.0].c_name);
             }
             TypeDecl::Thread(tid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.threads[tid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.threads[tid.0].c_name);
             }
             TypeDecl::Channel(cid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.channels[cid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.channels[cid.0].c_name);
             }
             TypeDecl::Sender(sid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.senders[sid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.senders[sid.0].c_name);
             }
             TypeDecl::Receiver(rid) => {
-                writeln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.receivers[rid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}(noor_{0} *v);", program.receivers[rid.0].c_name);
+            }
+            TypeDecl::DynTrait(did) => {
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}({0} *v);", program.dyn_traits[did.0].c_name);
+            }
+            TypeDecl::BoxClosure(cid) => {
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{0}({0} *v);", program.box_closures[cid.0].c_name);
             }
             _ => {}
         }
     }
     if !program.decl_order.is_empty() {
-        writeln!(out).unwrap();
+        emitln!(out);
     }
 
     // Synthesized `drop` helpers.
@@ -645,6 +735,26 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
                 emit_receiver_drop_helper(&mut out, r, program);
             }
             TypeDecl::Future(_) => {}
+            TypeDecl::DynTrait(did) => {
+                let c = &program.dyn_traits[did.0].c_name;
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{c}({c} *b) {{");
+                emitln!(out, "    if (b->data) {{");
+                emitln!(out, "        if (b->vtable && b->vtable->drop_fn) b->vtable->drop_fn(b->data);");
+                emitln!(out, "        free(b->data);");
+                emitln!(out, "        b->data = 0;");
+                emitln!(out, "    }}");
+                emitln!(out, "}}");
+            }
+            TypeDecl::BoxClosure(cid) => {
+                let c = &program.box_closures[cid.0].c_name;
+                emitln!(out, "NOOR_UNUSED static inline void noor_drop_{c}({c} *cl) {{");
+                emitln!(out, "    if (cl->env) {{");
+                emitln!(out, "        if (cl->drop_fn) cl->drop_fn(cl->env);");
+                emitln!(out, "        free(cl->env);");
+                emitln!(out, "        cl->env = 0;");
+                emitln!(out, "    }}");
+                emitln!(out, "}}");
+            }
         }
     }
 
@@ -653,34 +763,34 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     for decl in &program.decl_order {
         match decl {
             TypeDecl::Struct(sid) if used_clones.contains(&Type::Struct(*sid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.structs[sid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.structs[sid.0].c_name);
             }
             TypeDecl::Enum(eid) if used_clones.contains(&Type::Enum(*eid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.enums[eid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.enums[eid.0].c_name);
             }
             TypeDecl::List(lid) if used_clones.contains(&Type::List(*lid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.lists[lid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.lists[lid.0].c_name);
             }
             TypeDecl::Map(mid) if used_clones.contains(&Type::Map(*mid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.maps[mid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.maps[mid.0].c_name);
             }
             TypeDecl::Pool(pid) if used_clones.contains(&Type::Pool(*pid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.pools[pid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.pools[pid.0].c_name);
             }
             TypeDecl::Shared(sid) if used_clones.contains(&Type::Shared(*sid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.shares[sid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.shares[sid.0].c_name);
             }
             TypeDecl::Weak(wid) if used_clones.contains(&Type::Weak(*wid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.weaks[wid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.weaks[wid.0].c_name);
             }
             TypeDecl::Channel(cid) if used_clones.contains(&Type::Channel(*cid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.channels[cid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.channels[cid.0].c_name);
             }
             TypeDecl::Sender(sid) if used_clones.contains(&Type::Sender(*sid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.senders[sid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.senders[sid.0].c_name);
             }
             TypeDecl::Receiver(rid) if used_clones.contains(&Type::Receiver(*rid)) => {
-                writeln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.receivers[rid.0].c_name).unwrap();
+                emitln!(out, "NOOR_UNUSED static inline noor_{0} noor_clone_{0}(noor_{0} v);", program.receivers[rid.0].c_name);
             }
             _ => {}
         }
@@ -756,7 +866,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
 
     // Mutex<T>, RwLock<T>, Thread<T>, Channel/Sender/Receiver runtime helpers.
     for f in &program.futures {
-        writeln!(out, "typedef struct noor_{0} noor_{0};", f.c_name).unwrap();
+        emitln!(out, "typedef struct noor_{0} noor_{0};", f.c_name);
     }
     for m in &program.mutexes {
         emit_mutex_runtime_helpers(&mut out, m, program);
@@ -775,6 +885,167 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     }
     if !program.lifted_scope_spawns.is_empty() {
         emit_sync_scope_runtime_helpers(&mut out);
+    }
+
+    // Vtable thunks, static vtables, and Box<dyn Trait>.new helpers.
+    for vt in &program.vtables {
+        let dt = &program.dyn_traits[vt.dyn_id.0];
+        let concrete_c = c_type(vt.concrete_ty, program);
+        emitln!(out, "static void {}_drop(void *__p) {{", vt.c_name);
+        if type_needs_drop(vt.concrete_ty, program) {
+            let dfn = drop_fn_name(vt.concrete_ty, program);
+            emitln!(out, "    {dfn}(({concrete_c} *)__p);");
+        } else {
+            emitln!(out, "    (void)__p;");
+        }
+        emitln!(out, "}}");
+        for (mi, m) in dt.methods.iter().enumerate() {
+            let ret_c = c_type(m.return_type, program);
+            let mut sig_params = vec!["void *__p".to_string()];
+            let mut call_args = Vec::new();
+            if m.self_mode == ParamMode::Mut {
+                call_args.push(format!("({concrete_c} *)__p"));
+            } else {
+                call_args.push(format!("*(({concrete_c} *)__p)"));
+            }
+            for (pi, (pmode, pty)) in m.params.iter().enumerate() {
+                let pt = c_type(*pty, program);
+                if *pmode == ParamMode::Mut {
+                    sig_params.push(format!("{pt} *__a{pi}"));
+                } else {
+                    sig_params.push(format!("{pt} __a{pi}"));
+                }
+                call_args.push(format!("__a{pi}"));
+            }
+            emitln!(
+                out,
+                "static {ret_c} {}_m_{mi}({}) {{",
+                vt.c_name,
+                sig_params.join(", ")
+            );
+            let callee = &vt.method_c_names[mi];
+            if m.return_type == Type::Void {
+                emitln!(out, "    {callee}({});", call_args.join(", "));
+            } else {
+                emitln!(out, "    return {callee}({});", call_args.join(", "));
+            }
+            emitln!(out, "}}");
+        }
+        emitln!(out, "static const {}_vtable {} = {{", dt.c_name, vt.c_name);
+        emitln!(out, "    .drop_fn = {}_drop,", vt.c_name);
+        for (mi, m) in dt.methods.iter().enumerate() {
+            emitln!(out, "    .m_{} = {}_m_{mi},", m.name, vt.c_name);
+        }
+        emitln!(out, "}};");
+        emitln!(
+            out,
+            "NOOR_UNUSED static inline {} noor_box_new_{}({concrete_c} __val) {{",
+            dt.c_name,
+            vt.c_name
+        );
+        emitln!(
+            out,
+            "    {concrete_c} *__p = ({concrete_c} *)malloc(sizeof({concrete_c}));"
+        );
+        emitln!(out, "    if (!__p) noor_panic(\"out of memory in Box.new\");");
+        emitln!(out, "    *__p = __val;");
+        emitln!(
+            out,
+            "    return ({}){{ .data = (void *)__p, .vtable = &{} }};",
+            dt.c_name,
+            vt.c_name
+        );
+        emitln!(out, "}}");
+        emitln!(out);
+    }
+
+    // Lifted escaping closure env structs, drop helpers, forward decls, and constructors.
+    for cl in &program.lifted_closures {
+        let bc = &program.box_closures[cl.closure_id.0];
+        let ret_c = c_type(cl.return_type, program);
+        let mut fn_params = vec!["void *__raw".to_string()];
+        for p in &cl.params {
+            if let IrParam::Value { mode, c_name, ty, .. } = p {
+                let pt = c_type(*ty, program);
+                if *mode == ParamMode::Mut {
+                    fn_params.push(format!("{pt} *{c_name}"));
+                } else {
+                    fn_params.push(format!("{pt} {c_name}"));
+                }
+            }
+        }
+        emitln!(
+            out,
+            "static {ret_c} {}({});",
+            cl.fn_c_name,
+            fn_params.join(", ")
+        );
+        if !cl.captures.is_empty() {
+            emitln!(out, "typedef struct {} {{", cl.env_c_type);
+            for (_, field_name, ty) in &cl.captures {
+                let ct = c_type(*ty, program);
+                emitln!(out, "    {ct} {field_name};");
+            }
+            emitln!(out, "}} {};", cl.env_c_type);
+            emitln!(out, "static void {}(void *__raw) {{", cl.drop_c_name);
+            emitln!(out, "    {0} *__env = ({0} *)__raw;", cl.env_c_type);
+            let mut any_drop = false;
+            for (_, field_name, ty) in &cl.captures {
+                if type_needs_drop(*ty, program) {
+                    let dfn = drop_fn_name(*ty, program);
+                    emitln!(out, "    {dfn}(&__env->{field_name});");
+                    any_drop = true;
+                }
+            }
+            if !any_drop {
+                emitln!(out, "    (void)__env;");
+            }
+            emitln!(out, "}}");
+        }
+        let ctor_params: Vec<String> = cl
+            .captures
+            .iter()
+            .enumerate()
+            .map(|(i, (_, _, ty))| format!("{} __c{i}", c_type(*ty, program)))
+            .collect();
+        let ctor_sig = if ctor_params.is_empty() {
+            "void".to_string()
+        } else {
+            ctor_params.join(", ")
+        };
+        emitln!(
+            out,
+            "NOOR_UNUSED static inline {} noor_clos_new_{}({ctor_sig}) {{",
+            bc.c_name,
+            cl.id
+        );
+        if cl.captures.is_empty() {
+            emitln!(
+                out,
+                "    return ({}){{ .env = 0, .drop_fn = 0, .call_fn = {} }};",
+                bc.c_name,
+                cl.fn_c_name
+            );
+        } else {
+            emitln!(
+                out,
+                "    {0} *__env = ({0} *)malloc(sizeof({0}));",
+                cl.env_c_type
+            );
+            emitln!(out, "    if (!__env) noor_panic(\"out of memory in closure\");");
+            for (i, (_, field_name, _)) in cl.captures.iter().enumerate() {
+                emitln!(out, "    __env->{field_name} = __c{i};");
+            }
+            emitln!(
+                out,
+                "    return ({}){{ .env = (void *)__env, .drop_fn = {}, .call_fn = {} }};",
+                bc.c_name,
+                cl.drop_c_name,
+                cl.fn_c_name
+            );
+        }
+        emitln!(out, "}}");
+        emitln!(out);
     }
 
     // ArenaRef<T> typed runtime helpers.
@@ -797,15 +1068,19 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
     // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.
     for cb in &program.callbacks {
         emit_callback_def(&mut out, cb, program, opts);
-        writeln!(out).unwrap();
+        emitln!(out);
     }
     for th in &program.lifted_threads {
         emit_lifted_thread_def(&mut out, th, program, opts);
-        writeln!(out).unwrap();
+        emitln!(out);
     }
     for sp in &program.lifted_scope_spawns {
         emit_lifted_scope_spawn_def(&mut out, sp, program, opts);
-        writeln!(out).unwrap();
+        emitln!(out);
+    }
+    for cl in &program.lifted_closures {
+        emit_lifted_closure_def(&mut out, cl, program, opts);
+        emitln!(out);
     }
 
     // Function and method definitions.
@@ -813,9 +1088,15 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         if func.is_async {
             async_emit::emit_async_function(&mut out, func, program, opts);
         } else {
-            emit_function(&mut out, func, program, opts);
+            emit_function(
+                &mut out,
+                func,
+                program,
+                opts,
+                non_resizing_lists.get(&func.c_name),
+            );
         }
-        writeln!(out).unwrap();
+        emitln!(out);
     }
 
     // C entry point calling `noor_main`.
@@ -827,19 +1108,20 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
         .unwrap_or(Type::Void);
 
     if has_args {
-        writeln!(out, "int main(int __noor_main_argc, char **__noor_main_argv) {{").unwrap();
-        writeln!(out, "    __noor_argc = __noor_main_argc;").unwrap();
-        writeln!(out, "    __noor_argv = __noor_main_argv;").unwrap();
+        emit!(out, "int main(int __noor_main_argc, char **__noor_main_argv) {{
+    __noor_argc = __noor_main_argc;
+    __noor_argv = __noor_main_argv;
+");
     } else {
-        writeln!(out, "int main(void) {{").unwrap();
+        emitln!(out, "int main(void) {{");
     }
     if main_ret == Type::Int {
-        writeln!(out, "    return (int)noor_main();").unwrap();
+        emitln!(out, "    return (int)noor_main();");
     } else {
-        writeln!(out, "    noor_main();").unwrap();
-        writeln!(out, "    return 0;").unwrap();
+        emitln!(out, "    noor_main();");
+        emitln!(out, "    return 0;");
     }
-    writeln!(out, "}}").unwrap();
+    emitln!(out, "}}");
 
     out
 }
@@ -905,6 +1187,8 @@ pub(super) fn c_type(ty: Type, program: &IrProgram) -> String {
         Type::Sender(id) => format!("noor_{}", program.senders[id.0].c_name),
         Type::Receiver(id) => format!("noor_{}", program.receivers[id.0].c_name),
         Type::Future(id) => format!("noor_{}", program.futures[id.0].c_name),
+        Type::DynTrait(id) | Type::BoxDynTrait(id) => program.dyn_traits[id.0].c_name.clone(),
+        Type::BoxClosure(id) => program.box_closures[id.0].c_name.clone(),
     }
 }
 

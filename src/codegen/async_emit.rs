@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write;
 
 use crate::ast::*;
 use crate::ir::*;
@@ -238,30 +237,19 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::Print { arg: e }
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
-        | IrExprKind::StringLen { expr: e }
-        | IrExprKind::StringTrim { s: e }
-        | IrExprKind::IntToString { expr: e }
-        | IrExprKind::UIntToString { expr: e }
-        | IrExprKind::FloatToString { expr: e }
-        | IrExprKind::BoolToString { expr: e }
-        | IrExprKind::StringFromByte { byte: e }
         | IrExprKind::ListLen { expr: e }
         | IrExprKind::ListPop { list: e, .. }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
         | IrExprKind::EnumVariantField { expr: e, .. } => collect_awaits_in_expr(e, awaits),
+        IrExprKind::BuiltinCall { args, .. } => {
+            for a in args {
+                collect_awaits_in_expr(a, awaits);
+            }
+        }
         IrExprKind::Binary { left, right, .. }
-        | IrExprKind::StringConcat { left, right }
-        | IrExprKind::StringByteAt { s: left, index: right }
-        | IrExprKind::StringSlice { s: left, span: right }
-        | IrExprKind::StringTrySlice { s: left, span: right, .. }
         | IrExprKind::ListTryGet { list: left, index: right, .. }
         | IrExprKind::MapTryGet { map: left, key: right, .. }
         | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
-        | IrExprKind::StringContains { s: left, arg: right }
-        | IrExprKind::StringStartsWith { s: left, arg: right }
-        | IrExprKind::StringCompare { s: left, arg: right }
-        | IrExprKind::StringEndsWith { s: left, arg: right }
-        | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right } => {
             collect_awaits_in_expr(left, awaits);
             collect_awaits_in_expr(right, awaits);
@@ -377,57 +365,31 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
         match fut.kind {
             FutureKind::Yield => {
                 let fc = &fut.c_name;
-                writeln!(out, "struct noor_{fc} {{ int __state; }};").unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{ if (__f) __f->__state = -1; }}"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{ if (__f->__state == 0) {{ __f->__state = 1; __noor_yielded = 1; return 0; }} __f->__state = -1; return 1; }}"
-                )
-                .unwrap();
-                writeln!(out).unwrap();
+                emit!(out, "struct noor_{fc} {{ int __state; }};
+NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{ if (__f) __f->__state = -1; }}
+NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{ if (__f->__state == 0) {{ __f->__state = 1; __noor_yielded = 1; return 0; }} __f->__state = -1; return 1; }}
+
+");
             }
             FutureKind::Sleep => {
                 let fc = &fut.c_name;
-                writeln!(
-                    out,
-                    "struct noor_{fc} {{ int __state; long long ms; long long deadline_ms; }};"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{ if (__f) __f->__state = -1; }}"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{"
-                )
-                .unwrap();
-                writeln!(out, "    long long now = __noor_now_ms();").unwrap();
-                writeln!(out, "    if (__f->__state == 0) {{").unwrap();
-                writeln!(
-                    out,
-                    "        __f->deadline_ms = now + (__f->ms > 0LL ? __f->ms : 0LL);"
-                )
-                .unwrap();
-                writeln!(out, "        __f->__state = 1;").unwrap();
-                writeln!(out, "    }}").unwrap();
-                writeln!(out, "    if (now >= __f->deadline_ms) {{").unwrap();
-                writeln!(out, "        __f->__state = -1;").unwrap();
-                writeln!(out, "        return 1;").unwrap();
-                writeln!(out, "    }}").unwrap();
-                writeln!(
-                    out,
-                    "    if (__noor_next_wake_ms < 0LL || __f->deadline_ms < __noor_next_wake_ms) __noor_next_wake_ms = __f->deadline_ms;"
-                )
-                .unwrap();
-                writeln!(out, "    return 0;").unwrap();
-                writeln!(out, "}}").unwrap();
-                writeln!(out).unwrap();
+                emit!(out, "struct noor_{fc} {{ int __state; long long ms; long long deadline_ms; }};
+NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{ if (__f) __f->__state = -1; }}
+NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{
+    long long now = __noor_now_ms();
+    if (__f->__state == 0) {{
+        __f->deadline_ms = now + (__f->ms > 0LL ? __f->ms : 0LL);
+        __f->__state = 1;
+    }}
+    if (now >= __f->deadline_ms) {{
+        __f->__state = -1;
+        return 1;
+    }}
+    if (__noor_next_wake_ms < 0LL || __f->deadline_ms < __noor_next_wake_ms) __noor_next_wake_ms = __f->deadline_ms;
+    return 0;
+}}
+
+");
             }
             FutureKind::Join(f1, f2) => {
                 emit_one(f1, program, fn_by_fid, emitted, visiting, out);
@@ -435,42 +397,23 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                 let fc = &fut.c_name;
                 let f1c = &program.futures[f1.0].c_name;
                 let f2c = &program.futures[f2.0].c_name;
-                writeln!(
-                    out,
-                    "struct noor_{fc} {{ int __state; _Bool d1; _Bool d2; noor_{f1c} s1; noor_{f2c} s2; }};"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{"
-                )
-                .unwrap();
-                writeln!(out, "    if (!__f || __f->__state < 0) return;").unwrap();
-                writeln!(out, "    if (!__f->d1) noor_drop_{f1c}(&__f->s1);").unwrap();
-                writeln!(out, "    if (!__f->d2) noor_drop_{f2c}(&__f->s2);").unwrap();
-                writeln!(out, "    __f->__state = -1;").unwrap();
-                writeln!(out, "}}").unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{"
-                )
-                .unwrap();
-                writeln!(out, "    if (__f->__state < 0) return 1;").unwrap();
-                writeln!(out, "    __f->__state = 1;").unwrap();
-                writeln!(
-                    out,
-                    "    if (!__f->d1 && noor_poll_{f1c}(&__f->s1)) {{ __f->d1 = 1; __f->s1.__state = -1; }}"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "    if (!__f->d2 && noor_poll_{f2c}(&__f->s2)) {{ __f->d2 = 1; __f->s2.__state = -1; }}"
-                )
-                .unwrap();
-                writeln!(out, "    if (__f->d1 && __f->d2) {{ __f->__state = -1; return 1; }}").unwrap();
-                writeln!(out, "    return 0;").unwrap();
-                writeln!(out, "}}").unwrap();
-                writeln!(out).unwrap();
+                emit!(out, "struct noor_{fc} {{ int __state; _Bool d1; _Bool d2; noor_{f1c} s1; noor_{f2c} s2; }};
+NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{
+    if (!__f || __f->__state < 0) return;
+    if (!__f->d1) noor_drop_{f1c}(&__f->s1);
+    if (!__f->d2) noor_drop_{f2c}(&__f->s2);
+    __f->__state = -1;
+}}
+NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f) {{
+    if (__f->__state < 0) return 1;
+    __f->__state = 1;
+    if (!__f->d1 && noor_poll_{f1c}(&__f->s1)) {{ __f->d1 = 1; __f->s1.__state = -1; }}
+    if (!__f->d2 && noor_poll_{f2c}(&__f->s2)) {{ __f->d2 = 1; __f->s2.__state = -1; }}
+    if (__f->d1 && __f->d2) {{ __f->__state = -1; return 1; }}
+    return 0;
+}}
+
+");
             }
             FutureKind::Select(f1, f2) => {
                 emit_one(f1, program, fn_by_fid, emitted, visiting, out);
@@ -480,34 +423,22 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                 let f2_fut = &program.futures[f2.0];
                 let f1c = &f1_fut.c_name;
                 let f2c = &f2_fut.c_name;
-                writeln!(
-                    out,
-                    "struct noor_{fc} {{ int __state; noor_{f1c} s1; noor_{f2c} s2; }};"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{"
-                )
-                .unwrap();
-                writeln!(out, "    if (!__f || __f->__state < 0) return;").unwrap();
-                writeln!(out, "    noor_drop_{f1c}(&__f->s1);").unwrap();
-                writeln!(out, "    noor_drop_{f2c}(&__f->s2);").unwrap();
-                writeln!(out, "    __f->__state = -1;").unwrap();
-                writeln!(out, "}}").unwrap();
-                writeln!(
-                    out,
-                    "NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f, long long *__noor_out) {{"
-                )
-                .unwrap();
-                writeln!(out, "    if (__f->__state < 0) return 1;").unwrap();
-                writeln!(out, "    __f->__state = 1;").unwrap();
+                emit!(out, "struct noor_{fc} {{ int __state; noor_{f1c} s1; noor_{f2c} s2; }};
+NOOR_UNUSED static inline void noor_drop_{fc}(noor_{fc} *__f) {{
+    if (!__f || __f->__state < 0) return;
+    noor_drop_{f1c}(&__f->s1);
+    noor_drop_{f2c}(&__f->s2);
+    __f->__state = -1;
+}}
+NOOR_UNUSED static int noor_poll_{fc}(noor_{fc} *__f, long long *__noor_out) {{
+    if (__f->__state < 0) return 1;
+    __f->__state = 1;
+");
                 if f1_fut.out_ty == Type::Void {
-                    writeln!(
+                    emitln!(
                         out,
                         "    if (noor_poll_{f1c}(&__f->s1)) {{ __f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__noor_out = 0LL; return 1; }}"
-                    )
-                    .unwrap();
+                    );
                 } else {
                     let o1c = c_type(f1_fut.out_ty, program);
                     let drop_r1 = if type_needs_drop(f1_fut.out_ty, program) {
@@ -515,18 +446,16 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                     } else {
                         String::new()
                     };
-                    writeln!(
+                    emitln!(
                         out,
                         "    {{ {o1c} __r1; if (noor_poll_{f1c}(&__f->s1, &__r1)) {{ {drop_r1}__f->s1.__state = -1; noor_drop_{f2c}(&__f->s2); __f->__state = -1; *__noor_out = 0LL; return 1; }} }}"
-                    )
-                    .unwrap();
+                    );
                 }
                 if f2_fut.out_ty == Type::Void {
-                    writeln!(
+                    emitln!(
                         out,
                         "    if (noor_poll_{f2c}(&__f->s2)) {{ __f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__noor_out = 1LL; return 1; }}"
-                    )
-                    .unwrap();
+                    );
                 } else {
                     let o2c = c_type(f2_fut.out_ty, program);
                     let drop_r2 = if type_needs_drop(f2_fut.out_ty, program) {
@@ -534,15 +463,15 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
                     } else {
                         String::new()
                     };
-                    writeln!(
+                    emitln!(
                         out,
                         "    {{ {o2c} __r2; if (noor_poll_{f2c}(&__f->s2, &__r2)) {{ {drop_r2}__f->s2.__state = -1; noor_drop_{f1c}(&__f->s1); __f->__state = -1; *__noor_out = 1LL; return 1; }} }}"
-                    )
-                    .unwrap();
+                    );
                 }
-                writeln!(out, "    return 0;").unwrap();
-                writeln!(out, "}}").unwrap();
-                writeln!(out).unwrap();
+                emit!(out, "    return 0;
+}}
+
+");
             }
             FutureKind::User => {
                 let func = fn_by_fid[&fid];
@@ -558,22 +487,11 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
         emitted[fid.0] = true;
         if fut.out_ty == Type::Void {
             let fc = &fut.c_name;
-            writeln!(
-                out,
-                "NOOR_UNUSED static int __noor_task_poll_{fc}(void *__p) {{ return noor_poll_{fc}((noor_{fc} *)__p); }}"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "NOOR_UNUSED static void __noor_task_drop_{fc}(void *__p) {{ noor_drop_{fc}((noor_{fc} *)__p); }}"
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "NOOR_UNUSED static inline void __noor_spawn_{fc}(noor_{fc} __fut) {{ noor_{fc} *__h = (noor_{fc} *)malloc(sizeof(noor_{fc})); *__h = __fut; __noor_spawn_task(__h, __noor_task_poll_{fc}, __noor_task_drop_{fc}); }}"
-            )
-            .unwrap();
-            writeln!(out).unwrap();
+            emit!(out, "NOOR_UNUSED static int __noor_task_poll_{fc}(void *__p) {{ return noor_poll_{fc}((noor_{fc} *)__p); }}
+NOOR_UNUSED static void __noor_task_drop_{fc}(void *__p) {{ noor_drop_{fc}((noor_{fc} *)__p); }}
+NOOR_UNUSED static inline void __noor_spawn_{fc}(noor_{fc} __fut) {{ noor_{fc} *__h = (noor_{fc} *)malloc(sizeof(noor_{fc})); *__h = __fut; __noor_spawn_task(__h, __noor_task_poll_{fc}, __noor_task_drop_{fc}); }}
+
+");
         }
     }
 
@@ -592,77 +510,74 @@ pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProg
 fn emit_async_frame_struct(out: &mut String, info: &AsyncFrameInfo, program: &IrProgram) {
     let fut_c = &info.fut_c;
 
-    writeln!(out, "struct noor_{fut_c} {{").unwrap();
-    writeln!(out, "    int __state;").unwrap();
+    emitln!(out, "struct noor_{fut_c} {{");
+    emitln!(out, "    int __state;");
     for (v_c, v_ty) in &info.vars {
         let ct = c_type(*v_ty, program);
         if info.ptr_vars.contains(v_c) {
-            writeln!(out, "    {ct} *{v_c};").unwrap();
+            emitln!(out, "    {ct} *{v_c};");
         } else {
-            writeln!(out, "    {ct} {v_c};").unwrap();
+            emitln!(out, "    {ct} {v_c};");
         }
     }
     for scope_var in &info.async_scopes {
-        writeln!(out, "    __NoorAsyncScope {scope_var};").unwrap();
+        emitln!(out, "    __NoorAsyncScope {scope_var};");
     }
     for fname in &info.flags {
-        writeln!(out, "    _Bool {fname};").unwrap();
+        emitln!(out, "    _Bool {fname};");
     }
     for (lid, iter_ty, drop_temp) in &info.for_loops {
-        writeln!(out, "    long long __fl_i_{lid};").unwrap();
-        writeln!(out, "    long long __fl_len_{lid};").unwrap();
+        emitln!(out, "    long long __fl_i_{lid};");
+        emitln!(out, "    long long __fl_len_{lid};");
         if *drop_temp {
             let it_c = c_type(*iter_ty, program);
-            writeln!(out, "    {it_c} __fl_iter_{lid};").unwrap();
-            writeln!(out, "    _Bool __fl_init_{lid};").unwrap();
+            emitln!(out, "    {it_c} __fl_iter_{lid};");
+            emitln!(out, "    _Bool __fl_init_{lid};");
         }
     }
     for (k, sub_fid) in &info.awaits {
         let sub = &program.futures[sub_fid.0];
-        writeln!(out, "    noor_{} __sub_{k};", sub.c_name).unwrap();
+        emitln!(out, "    noor_{} __sub_{k};", sub.c_name);
         if sub.out_ty != Type::Void {
             let sub_out_c = c_type(sub.out_ty, program);
-            writeln!(out, "    {sub_out_c} __ares_{k};").unwrap();
+            emitln!(out, "    {sub_out_c} __ares_{k};");
         }
     }
-    writeln!(out, "}};").unwrap();
-    writeln!(out).unwrap();
+    emitln!(out, "}};");
+    emitln!(out);
 }
 
 fn emit_async_drop_and_poll_decl(out: &mut String, info: &AsyncFrameInfo, program: &IrProgram) {
     let fut_c = &info.fut_c;
 
-    writeln!(
+    emitln!(
         out,
         "NOOR_UNUSED static inline void noor_drop_{fut_c}(noor_{fut_c} *__f) {{"
-    )
-    .unwrap();
-    writeln!(out, "    if (!__f || __f->__state < 0) return;").unwrap();
+    );
+    emitln!(out, "    if (!__f || __f->__state < 0) return;");
     if !info.awaits.is_empty() {
-        writeln!(out, "    switch (__f->__state) {{").unwrap();
+        emitln!(out, "    switch (__f->__state) {{");
         for (k, sub_fid) in &info.awaits {
             let sub_c = &program.futures[sub_fid.0].c_name;
-            writeln!(
+            emitln!(
                 out,
                 "        case {k}: noor_drop_{sub_c}(&__f->__sub_{k}); break;"
-            )
-            .unwrap();
+            );
         }
-        writeln!(out, "        default: break;").unwrap();
-        writeln!(out, "    }}").unwrap();
+        emitln!(out, "        default: break;");
+        emitln!(out, "    }}");
     }
     for (lid, iter_ty, drop_temp) in info.for_loops.iter().rev() {
         if *drop_temp {
             let df = drop_fn_name(*iter_ty, program);
-            writeln!(
+            emitln!(
                 out,
                 "    if (__f->__fl_init_{lid}) {{ {df}(&__f->__fl_iter_{lid}); __f->__fl_init_{lid} = 0; }}"
-            )
-            .unwrap();
+            );
         }
     }
     for scope_var in info.async_scopes.iter().rev() {
-        writeln!(out, "    __noor_async_scope_drop(&__f->{scope_var});").unwrap();
+        emitln!(out, "    __noor_async_scope_drop(&__f->{scope_var});");
     }
     for ld in info.leaf_drops.iter().rev() {
         let df = drop_fn_name(ld.ty, program);
@@ -677,27 +592,26 @@ fn emit_async_drop_and_poll_decl(out: &mut String, info: &AsyncFrameInfo, progra
                 .join(".");
             format!("__f->{}.{fp}", ld.c_name)
         };
-        writeln!(
+        emitln!(
             out,
             "    if (__f->{}) {{ {df}(&{target}); __f->{} = 0; }}",
             ld.flag_name, ld.flag_name
-        )
-        .unwrap();
+        );
     }
-    writeln!(out, "    __f->__state = -1;").unwrap();
-    writeln!(out, "}}").unwrap();
-    writeln!(out).unwrap();
+    emit!(out, "    __f->__state = -1;
+}}
+
+");
 
     let out_param = if info.out_ty == Type::Void {
         String::new()
     } else {
         format!(", {} *__noor_out", c_type(info.out_ty, program))
     };
-    writeln!(
+    emitln!(
         out,
         "NOOR_UNUSED static int noor_poll_{fut_c}(noor_{fut_c} *__f{out_param});"
-    )
-    .unwrap();
+    );
 }
 
 struct PollEmitter<'a> {
@@ -744,13 +658,6 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::Print { arg: e }
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
-            | IrExprKind::StringLen { expr: e }
-        | IrExprKind::StringTrim { s: e }
-            | IrExprKind::IntToString { expr: e }
-        | IrExprKind::UIntToString { expr: e }
-        | IrExprKind::FloatToString { expr: e }
-        | IrExprKind::BoolToString { expr: e }
-        | IrExprKind::StringFromByte { byte: e }
             | IrExprKind::ListLen { expr: e }
             | IrExprKind::ListPop { list: e, .. }
             | IrExprKind::Await { future: e, .. }
@@ -774,29 +681,18 @@ impl<'a> PollEmitter<'a> {
             | IrExprKind::WeakUpgrade { weak: e, .. }
             | IrExprKind::WeakStrongCount { expr: e }
             | IrExprKind::WeakWeakCount { expr: e }
-            | IrExprKind::SpanStart { expr: e }
-            | IrExprKind::SpanLen { expr: e }
-            | IrExprKind::ArenaBytesUsed { arena: e }
             | IrExprKind::ThreadJoin { thread: e }
-            | IrExprKind::PtrIsNull { ptr: e }
-            | IrExprKind::PtrReadByte { ptr: e }
-            | IrExprKind::PtrReadInt { ptr: e }
-            | IrExprKind::PtrToString { ptr: e }
-            | IrExprKind::FileReadAll { file: e }
-            | IrExprKind::FileReadLine { file: e, .. }
-            | IrExprKind::FileFlush { file: e }
-            | IrExprKind::FileClose { file: e }
-            | IrExprKind::ReadFile { path: e, .. }
             | IrExprKind::ChannelBounded { cap: e, .. }
             | IrExprKind::SharedNew { val: e, .. }
             | IrExprKind::MutexNew { val: e, .. }
             | IrExprKind::MutexGet { expr: e }
             | IrExprKind::RwLockNew { val: e, .. }
-            | IrExprKind::RwLockGet { expr: e }
-            | IrExprKind::AtomicIntNew { val: e }
-            | IrExprKind::AtomicIntLoad { atom: e }
-            | IrExprKind::AtomicBoolNew { val: e }
-            | IrExprKind::AtomicBoolLoad { atom: e } => self.rewrite_expr_in_place(e),
+            | IrExprKind::RwLockGet { expr: e } => self.rewrite_expr_in_place(e),
+            IrExprKind::BuiltinCall { args, .. } => {
+                for a in args {
+                    self.rewrite_expr_in_place(a);
+                }
+            }
             IrExprKind::StringWithCstr { s: e, callback }
             | IrExprKind::SharedWith { shared: e, callback }
             | IrExprKind::MutexLock { mutex: e, callback }
@@ -831,28 +727,9 @@ impl<'a> PollEmitter<'a> {
                 handle: f2,
                 ..
             }
-            | IrExprKind::AtomicIntStore { atom: f1, val: f2 }
-            | IrExprKind::AtomicIntSwap { atom: f1, val: f2 }
-            | IrExprKind::AtomicIntFetchAdd { atom: f1, delta: f2 }
-            | IrExprKind::AtomicIntFetchSub { atom: f1, delta: f2 }
-            | IrExprKind::AtomicBoolStore { atom: f1, val: f2 }
-            | IrExprKind::AtomicBoolSwap { atom: f1, val: f2 } => {
+            => {
                 self.rewrite_expr_in_place(f1);
                 self.rewrite_expr_in_place(f2);
-            }
-            IrExprKind::AtomicIntCmpExch {
-                atom: a,
-                expected: b,
-                desired: c,
-            }
-            | IrExprKind::AtomicBoolCmpExch {
-                atom: a,
-                expected: b,
-                desired: c,
-            } => {
-                self.rewrite_expr_in_place(a);
-                self.rewrite_expr_in_place(b);
-                self.rewrite_expr_in_place(c);
             }
             IrExprKind::ListSwap { list, i, j } => {
                 self.rewrite_expr_in_place(list);
@@ -865,33 +742,14 @@ impl<'a> PollEmitter<'a> {
                 self.rewrite_expr_in_place(val);
             }
             IrExprKind::Binary { left, right, .. }
-            | IrExprKind::StringConcat { left, right }
-            | IrExprKind::StringByteAt { s: left, index: right }
-            | IrExprKind::StringSlice { s: left, span: right }
-        | IrExprKind::StringTrySlice { s: left, span: right, .. }
-        | IrExprKind::ListTryGet { list: left, index: right, .. }
-        | IrExprKind::MapTryGet { map: left, key: right, .. }
-        | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
-        | IrExprKind::StringContains { s: left, arg: right }
-        | IrExprKind::StringStartsWith { s: left, arg: right }
-        | IrExprKind::StringCompare { s: left, arg: right }
-        | IrExprKind::StringEndsWith { s: left, arg: right }
-        | IrExprKind::StringSplit { s: left, arg: right, .. }
+            | IrExprKind::ListTryGet { list: left, index: right, .. }
+            | IrExprKind::MapTryGet { map: left, key: right, .. }
+            | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
             | IrExprKind::Index { base: left, index: right }
-            | IrExprKind::SpanNew { start: left, len: right }
-            | IrExprKind::ArenaAllocStr { arena: left, s: right }
-            | IrExprKind::ArenaSlice { arena: left, span: right }
             | IrExprKind::ArenaAlloc { arena: left, val: right, .. }
             | IrExprKind::ArenaGet { arena: left, r: right, .. }
             | IrExprKind::MapRemove { map: left, key: right, .. }
-            | IrExprKind::PoolGet { pool: left, handle: right }
-            | IrExprKind::PtrOffset { ptr: left, bytes: right }
-            | IrExprKind::PtrWriteByte { ptr: left, byte: right }
-            | IrExprKind::PtrWriteInt { ptr: left, val: right }
-            | IrExprKind::PtrToStringLen { ptr: left, len: right }
-            | IrExprKind::FileOpen { path: left, mode: right, .. }
-            | IrExprKind::FileWriteStr { file: left, s: right, .. }
-            | IrExprKind::WriteFile { path: left, contents: right, .. } => {
+            | IrExprKind::PoolGet { pool: left, handle: right } => {
                 self.rewrite_expr_in_place(left);
                 self.rewrite_expr_in_place(right);
             }
@@ -969,20 +827,20 @@ impl<'a> PollEmitter<'a> {
                 let k = self.await_counter;
                 let sub = &self.program.futures[future_id.0];
                 let sub_c = &sub.c_name;
-                writeln!(out, "{pad}__f->__sub_{k} = {fut_c};").unwrap();
-                writeln!(out, "{pad}__f->__state = {k};").unwrap();
-                writeln!(out, "__noor_await_{k}:").unwrap();
+                emit!(out, "{pad}__f->__sub_{k} = {fut_c};
+{pad}__f->__state = {k};
+__noor_await_{k}:
+");
                 let res_arg = if sub.out_ty == Type::Void {
                     String::new()
                 } else {
                     format!(", &__f->__ares_{k}")
                 };
-                writeln!(
+                emitln!(
                     out,
                     "{pad}if (!noor_poll_{sub_c}(&__f->__sub_{k}{res_arg})) return 0;"
-                )
-                .unwrap();
-                writeln!(out, "{pad}__f->__sub_{k}.__state = -1;").unwrap();
+                );
+                emitln!(out, "{pad}__f->__sub_{k}.__state = -1;");
                 if sub.out_ty == Type::Void {
                     "((void)0)".to_string()
                 } else {
@@ -999,7 +857,7 @@ impl<'a> PollEmitter<'a> {
                 let tmp = format!("__await_tmp_{}", self.next_tmp());
                 let ct = c_type(expr.ty, self.program);
                 let res_c = emit_safe_binary(*op, left.ty, &l, &r);
-                writeln!(out, "{pad}{ct} {tmp} = {res_c};").unwrap();
+                emitln!(out, "{pad}{ct} {tmp} = {res_c};");
                 tmp
             }
             IrExprKind::Unary { op, expr: inner } => {
@@ -1013,9 +871,9 @@ impl<'a> PollEmitter<'a> {
                 let e = self.emit_expr_hoisting_awaits(out, inner, pad);
                 emit_safe_cast(inner.ty, *target_ty, &e, self.program)
             }
-            IrExprKind::StringConcat { left, right } => {
-                let l = self.emit_expr_hoisting_awaits(out, left, pad);
-                let r = self.emit_expr_hoisting_awaits(out, right, pad);
+            IrExprKind::BuiltinCall { op: BuiltinOp::StringConcat, args } => {
+                let l = self.emit_expr_hoisting_awaits(out, &args[0], pad);
+                let r = self.emit_expr_hoisting_awaits(out, &args[1], pad);
                 format!("noor_str_concat({l}, {r})")
             }
             IrExprKind::Call { c_callee, args } => {
@@ -1065,10 +923,10 @@ impl<'a> PollEmitter<'a> {
             IrExprKind::ListLit { list_id, items } => {
                 let lc = &self.program.lists[list_id.0].c_name;
                 let tmp = format!("__await_list_{}", self.next_tmp());
-                writeln!(out, "{pad}noor_{lc} {tmp} = noor_list_new_{lc}();").unwrap();
+                emitln!(out, "{pad}noor_{lc} {tmp} = noor_list_new_{lc}();");
                 for item in items {
                     let ic = self.emit_expr_hoisting_awaits(out, item, pad);
-                    writeln!(out, "{pad}noor_list_push_{lc}(&{tmp}, {ic});").unwrap();
+                    emitln!(out, "{pad}noor_list_push_{lc}(&{tmp}, {ic});");
                 }
                 tmp
             }
@@ -1134,9 +992,9 @@ impl<'a> PollEmitter<'a> {
                 } => {
                     let val_c = self.emit_expr_hoisting_awaits(out, value, &pad);
                     let _ = ty;
-                    writeln!(out, "{pad}__f->{c_name} = {val_c};").unwrap();
+                    emitln!(out, "{pad}__f->{c_name} = {val_c};");
                     for (_, fname) in drop_flags {
-                        writeln!(out, "{pad}__f->{fname} = 1;").unwrap();
+                        emitln!(out, "{pad}__f->{fname} = 1;");
                     }
                 }
                 IrStmt::Assign {
@@ -1150,7 +1008,7 @@ impl<'a> PollEmitter<'a> {
                     let val_c = self.emit_expr_hoisting_awaits(out, value, &pad);
                     if *drop_old && type_needs_drop(target.ty, self.program) {
                         let df = drop_fn_name(target.ty, self.program);
-                        writeln!(out, "{pad}{df}({target_ptr});").unwrap();
+                        emitln!(out, "{pad}{df}({target_ptr});");
                     }
                     if *op != AssignOp::Assign && target.ty.is_int() {
                         let bin_op = match op {
@@ -1169,8 +1027,8 @@ impl<'a> PollEmitter<'a> {
                         let tmp = format!("__await_slot_{}", self.next_tmp());
                         let elem_c = c_type(target.ty, self.program);
                         let res_c = emit_safe_binary(bin_op, target.ty, &format!("*{tmp}"), &val_c);
-                        writeln!(out, "{pad}{elem_c} *{tmp} = {target_ptr};").unwrap();
-                        writeln!(out, "{pad}*{tmp} = {res_c};").unwrap();
+                        emitln!(out, "{pad}{elem_c} *{tmp} = {target_ptr};");
+                        emitln!(out, "{pad}*{tmp} = {res_c};");
                     } else {
                         let op_str = match op {
                             AssignOp::Assign => "=",
@@ -1185,27 +1043,27 @@ impl<'a> PollEmitter<'a> {
                             AssignOp::ShlAssign => "<<=",
                             AssignOp::ShrAssign => ">>=",
                         };
-                        writeln!(out, "{pad}*({target_ptr}) {op_str} {val_c};").unwrap();
+                        emitln!(out, "{pad}*({target_ptr}) {op_str} {val_c};");
                     }
                 }
                 IrStmt::Expr(e) => {
                     let e_c = self.emit_expr_hoisting_awaits(out, e, &pad);
                     if !matches!(e.kind, IrExprKind::Await { .. }) {
                         if e.ty != Type::Void {
-                            writeln!(out, "{pad}(void){e_c};").unwrap();
+                            emitln!(out, "{pad}(void){e_c};");
                         } else {
-                            writeln!(out, "{pad}{e_c};").unwrap();
+                            emitln!(out, "{pad}{e_c};");
                         }
                     }
                 }
                 IrStmt::Return { value, drops } => {
                     if let Some((v, _)) = value {
                         let val_c = self.emit_expr_hoisting_awaits(out, v, &pad);
-                        writeln!(out, "{pad}*__noor_out = {val_c};").unwrap();
+                        emitln!(out, "{pad}*__noor_out = {val_c};");
                     }
                     self.emit_stmts(out, drops, indent);
-                    writeln!(out, "{pad}__f->__state = -1;").unwrap();
-                    writeln!(out, "{pad}return 1;").unwrap();
+                    emitln!(out, "{pad}__f->__state = -1;");
+                    emitln!(out, "{pad}return 1;");
                 }
                 IrStmt::DropDirect {
                     local_c_name,
@@ -1214,18 +1072,18 @@ impl<'a> PollEmitter<'a> {
                 } => {
                     let df = drop_fn_name(*ty, self.program);
                     if path.is_empty() {
-                        writeln!(out, "{pad}{df}(&__f->{local_c_name});").unwrap();
+                        emitln!(out, "{pad}{df}(&__f->{local_c_name});");
                     } else {
                         let field_path = path
                             .iter()
                             .map(|f| format!("noor_{f}"))
                             .collect::<Vec<_>>()
                             .join(".");
-                        writeln!(out, "{pad}{df}(&__f->{local_c_name}.{field_path});").unwrap();
+                        emitln!(out, "{pad}{df}(&__f->{local_c_name}.{field_path});");
                     }
                     for ld in &self.info.leaf_drops {
                         if ld.c_name == *local_c_name && ld.path.starts_with(path) {
-                            writeln!(out, "{pad}__f->{} = 0;", ld.flag_name).unwrap();
+                            emitln!(out, "{pad}__f->{} = 0;", ld.flag_name);
                         }
                     }
                 }
@@ -1237,44 +1095,42 @@ impl<'a> PollEmitter<'a> {
                 } => {
                     let df = drop_fn_name(*ty, self.program);
                     if path.is_empty() {
-                        writeln!(
+                        emitln!(
                             out,
                             "{pad}if (__f->{flag_name}) {{ {df}(&__f->{local_c_name}); __f->{flag_name} = 0; }}"
-                        )
-                        .unwrap();
+                        );
                     } else {
                         let field_path = path
                             .iter()
                             .map(|f| format!("noor_{f}"))
                             .collect::<Vec<_>>()
                             .join(".");
-                        writeln!(
+                        emitln!(
                             out,
                             "{pad}if (__f->{flag_name}) {{ {df}(&__f->{local_c_name}.{field_path}); __f->{flag_name} = 0; }}"
-                        )
-                        .unwrap();
+                        );
                     }
                 }
                 IrStmt::DropTemp { expr } => {
                     let rw = self.rewrite_expr_vars(expr);
                     let df = drop_fn_name(expr.ty, self.program);
                     let ptr = emit_place_addr(&rw, self.program);
-                    writeln!(out, "{pad}{df}({ptr});").unwrap();
+                    emitln!(out, "{pad}{df}({ptr});");
                 }
                 IrStmt::SetDropFlag { flag_name, active } => {
                     let v = if *active { 1 } else { 0 };
-                    writeln!(out, "{pad}__f->{flag_name} = {v};").unwrap();
+                    emitln!(out, "{pad}__f->{flag_name} = {v};");
                 }
                 IrStmt::Scope(body) => {
-                    writeln!(out, "{pad}{{").unwrap();
+                    emitln!(out, "{pad}{{");
                     self.emit_stmts(out, body, indent + 1);
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                 }
                 IrStmt::AsyncScope { scope_var, body } => {
-                    writeln!(out, "{pad}__noor_async_scope_init(&__f->{scope_var});").unwrap();
-                    writeln!(out, "{pad}{{").unwrap();
+                    emitln!(out, "{pad}__noor_async_scope_init(&__f->{scope_var});");
+                    emitln!(out, "{pad}{{");
                     self.emit_stmts(out, body, indent + 1);
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                 }
                 IrStmt::AsyncScopeSpawn {
                     scope_var,
@@ -1300,26 +1156,20 @@ impl<'a> PollEmitter<'a> {
                         .collect::<Vec<_>>()
                         .join(", ");
                     let tmp_sp = format!("__noor_asp_{}", self.next_tmp());
-                    writeln!(out, "{pad}noor_{fc} *{tmp_sp} = (noor_{fc} *)malloc(sizeof(noor_{fc}));").unwrap();
-                    writeln!(out, "{pad}if (NOOR_UNLIKELY(!{tmp_sp})) abort();").unwrap();
-                    writeln!(out, "{pad}*{tmp_sp} = {fn_c_name}({args_c});").unwrap();
-                    writeln!(
-                        out,
-                        "{pad}__noor_async_scope_push(&__f->{scope_var}, {tmp_sp}, __noor_task_poll_{fc}, __noor_task_drop_{fc});"
-                    )
-                    .unwrap();
+                    emit!(out, "{pad}noor_{fc} *{tmp_sp} = (noor_{fc} *)malloc(sizeof(noor_{fc}));
+{pad}if (NOOR_UNLIKELY(!{tmp_sp})) abort();
+{pad}*{tmp_sp} = {fn_c_name}({args_c});
+{pad}__noor_async_scope_push(&__f->{scope_var}, {tmp_sp}, __noor_task_poll_{fc}, __noor_task_drop_{fc});
+");
                 }
                 IrStmt::AsyncScopeJoin { scope_var } => {
                     self.scope_join_counter += 1;
                     let join_idx = self.scope_join_counter;
                     let state_id = self.info.awaits.len() + join_idx;
-                    writeln!(out, "{pad}__f->__state = {state_id};").unwrap();
-                    writeln!(out, "__noor_ascope_join_{join_idx}:").unwrap();
-                    writeln!(
-                        out,
-                        "{pad}if (!__noor_async_scope_poll(&__f->{scope_var})) return 0;"
-                    )
-                    .unwrap();
+                    emit!(out, "{pad}__f->__state = {state_id};
+__noor_ascope_join_{join_idx}:
+{pad}if (!__noor_async_scope_poll(&__f->{scope_var})) return 0;
+");
                 }
                 IrStmt::SyncScope { .. }
                 | IrStmt::SyncScopeSpawn { .. }
@@ -1332,21 +1182,21 @@ impl<'a> PollEmitter<'a> {
                     else_body,
                 } => {
                     let cond_c = self.emit_expr_hoisting_awaits(out, cond, &pad);
-                    writeln!(out, "{pad}if (!!({cond_c})) {{").unwrap();
+                    emitln!(out, "{pad}if (!!({cond_c})) {{");
                     self.emit_stmts(out, then_body, indent + 1);
                     if let Some(eb) = else_body {
-                        writeln!(out, "{pad}}} else {{").unwrap();
+                        emitln!(out, "{pad}}} else {{");
                         self.emit_stmts(out, eb, indent + 1);
                     }
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                 }
                 IrStmt::While { cond, body } => {
-                    writeln!(out, "{pad}while (1) {{").unwrap();
+                    emitln!(out, "{pad}while (1) {{");
                     let inner_pad = "    ".repeat(indent + 1);
                     let cond_c = self.emit_expr_hoisting_awaits(out, cond, &inner_pad);
-                    writeln!(out, "{inner_pad}if (!({cond_c})) break;").unwrap();
+                    emitln!(out, "{inner_pad}if (!({cond_c})) break;");
                     self.emit_stmts(out, body, indent + 1);
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                 }
                 IrStmt::ForRange {
                     var_c_name,
@@ -1356,13 +1206,12 @@ impl<'a> PollEmitter<'a> {
                 } => {
                     let s_c = self.emit_expr_hoisting_awaits(out, start, &pad);
                     let e_c = self.emit_expr_hoisting_awaits(out, end, &pad);
-                    writeln!(
+                    emitln!(
                         out,
                         "{pad}for (__f->{var_c_name} = {s_c}; __f->{var_c_name} < {e_c}; __f->{var_c_name}++) {{"
-                    )
-                    .unwrap();
+                    );
                     self.emit_stmts(out, body, indent + 1);
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                 }
                 IrStmt::For {
                     var_c_name,
@@ -1375,8 +1224,8 @@ impl<'a> PollEmitter<'a> {
                     self.for_counter += 1;
                     let iter_c = self.emit_expr_hoisting_awaits(out, iter, &pad);
                     let iter_ref = if *drop_temp_iter {
-                        writeln!(out, "{pad}__f->__fl_iter_{lid} = {iter_c};").unwrap();
-                        writeln!(out, "{pad}__f->__fl_init_{lid} = 1;").unwrap();
+                        emitln!(out, "{pad}__f->__fl_iter_{lid} = {iter_c};");
+                        emitln!(out, "{pad}__f->__fl_init_{lid} = 1;");
                         format!("__f->__fl_iter_{lid}")
                     } else {
                         iter_c
@@ -1386,34 +1235,32 @@ impl<'a> PollEmitter<'a> {
                     } else {
                         "data"
                     };
-                    writeln!(out, "{pad}__f->__fl_len_{lid} = ({iter_ref}).len;").unwrap();
-                    writeln!(
+                    emitln!(out, "{pad}__f->__fl_len_{lid} = ({iter_ref}).len;");
+                    emitln!(
                         out,
                         "{pad}for (__f->__fl_i_{lid} = 0LL; __f->__fl_i_{lid} < __f->__fl_len_{lid}; __f->__fl_i_{lid}++) {{"
-                    )
-                    .unwrap();
+                    );
                     let inner_pad = "    ".repeat(indent + 1);
-                    writeln!(
+                    emitln!(
                         out,
                         "{inner_pad}__f->{var_c_name} = ({iter_ref}).{data_field}[__f->__fl_i_{lid}];"
-                    )
-                    .unwrap();
+                    );
                     self.emit_stmts(out, body, indent + 1);
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                     if *drop_temp_iter {
                         let df = drop_fn_name(iter.ty, self.program);
-                        writeln!(out, "{pad}{df}(&__f->__fl_iter_{lid});").unwrap();
-                        writeln!(out, "{pad}__f->__fl_init_{lid} = 0;").unwrap();
+                        emitln!(out, "{pad}{df}(&__f->__fl_iter_{lid});");
+                        emitln!(out, "{pad}__f->__fl_init_{lid} = 0;");
                     }
                 }
-                IrStmt::Break => writeln!(out, "{pad}break;").unwrap(),
-                IrStmt::Continue => writeln!(out, "{pad}continue;").unwrap(),
+                IrStmt::Break => emitln!(out, "{pad}break;"),
+                IrStmt::Continue => emitln!(out, "{pad}continue;"),
                 IrStmt::Match { expr, arms, .. } => {
                     let scrut_c = self.emit_expr_hoisting_awaits(out, expr, &pad);
                     let tmp_id = self.next_tmp();
                     let tmp_name = format!("__noor_amatch_{tmp_id}");
                     let scrut_ty = c_type(expr.ty, self.program);
-                    writeln!(out, "{pad}{scrut_ty} {tmp_name} = {scrut_c};").unwrap();
+                    emitln!(out, "{pad}{scrut_ty} {tmp_name} = {scrut_c};");
                     let end_label = format!("__noor_amatch_end_{tmp_id}");
                     for arm in arms {
                         let mut conds = Vec::new();
@@ -1430,31 +1277,31 @@ impl<'a> PollEmitter<'a> {
                         } else {
                             conds.join(" && ")
                         };
-                        writeln!(out, "{pad}if ({cond_str}) {{").unwrap();
+                        emitln!(out, "{pad}if ({cond_str}) {{");
                         let inner_pad = "    ".repeat(indent + 1);
                         for (var_c_name, _, access_expr) in bindings {
-                            writeln!(out, "{inner_pad}__f->{var_c_name} = {access_expr};").unwrap();
+                            emitln!(out, "{inner_pad}__f->{var_c_name} = {access_expr};");
                         }
                         if let Some(guard) = &arm.guard {
                             let g_c = self.emit_expr_hoisting_awaits(out, guard, &inner_pad);
-                            writeln!(out, "{inner_pad}if ({g_c}) {{").unwrap();
+                            emitln!(out, "{inner_pad}if ({g_c}) {{");
                             for (_, fname) in &arm.arm_drop_flags {
-                                writeln!(out, "{inner_pad}    __f->{fname} = 1;").unwrap();
+                                emitln!(out, "{inner_pad}    __f->{fname} = 1;");
                             }
                             self.emit_stmts(out, &arm.body, indent + 2);
-                            writeln!(out, "{inner_pad}    goto {end_label};").unwrap();
-                            writeln!(out, "{inner_pad}}}").unwrap();
+                            emitln!(out, "{inner_pad}    goto {end_label};");
+                            emitln!(out, "{inner_pad}}}");
                         } else {
                             for (_, fname) in &arm.arm_drop_flags {
-                                writeln!(out, "{inner_pad}__f->{fname} = 1;").unwrap();
+                                emitln!(out, "{inner_pad}__f->{fname} = 1;");
                             }
                             self.emit_stmts(out, &arm.body, indent + 1);
-                            writeln!(out, "{inner_pad}goto {end_label};").unwrap();
+                            emitln!(out, "{inner_pad}goto {end_label};");
                         }
-                        writeln!(out, "{pad}}}").unwrap();
+                        emitln!(out, "{pad}}}");
                     }
-                    writeln!(out, "{pad}abort(); __builtin_unreachable();").unwrap();
-                    writeln!(out, "{end_label}: (void)0;").unwrap();
+                    emitln!(out, "{pad}abort(); __builtin_unreachable();");
+                    emitln!(out, "{end_label}: (void)0;");
                 }
                 IrStmt::Line(_) => {}
             }
@@ -1479,25 +1326,11 @@ fn expr_has_await(expr: &IrExpr) -> bool {
         | IrExprKind::Print { arg: e }
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
-        | IrExprKind::StringLen { expr: e }
-        | IrExprKind::StringTrim { s: e }
-        | IrExprKind::IntToString { expr: e }
-        | IrExprKind::UIntToString { expr: e }
-        | IrExprKind::FloatToString { expr: e }
-        | IrExprKind::BoolToString { expr: e }
-        | IrExprKind::StringFromByte { byte: e }
         | IrExprKind::ListLen { expr: e }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
         | IrExprKind::EnumVariantField { expr: e, .. } => expr_has_await(e),
+        IrExprKind::BuiltinCall { args, .. } => args.iter().any(expr_has_await),
         IrExprKind::Binary { left, right, .. }
-        | IrExprKind::StringConcat { left, right }
-        | IrExprKind::StringByteAt { s: left, index: right }
-        | IrExprKind::StringSlice { s: left, span: right }
-        | IrExprKind::StringContains { s: left, arg: right }
-        | IrExprKind::StringStartsWith { s: left, arg: right }
-        | IrExprKind::StringCompare { s: left, arg: right }
-        | IrExprKind::StringEndsWith { s: left, arg: right }
-        | IrExprKind::StringSplit { s: left, arg: right, .. }
         | IrExprKind::Index { base: left, index: right } => {
             expr_has_await(left) || expr_has_await(right)
         }
@@ -1536,42 +1369,40 @@ pub(super) fn emit_async_function(
     } else {
         param_strs.join(", ")
     };
-    writeln!(out, "noor_{fut_c} {}({sig_params}) {{", func.c_name).unwrap();
-    writeln!(out, "    noor_{fut_c} __f = {{0}};").unwrap();
-    writeln!(out, "    __f.__state = 0;").unwrap();
+    emitln!(out, "noor_{fut_c} {}({sig_params}) {{", func.c_name);
+    emitln!(out, "    noor_{fut_c} __f = {{0}};");
+    emitln!(out, "    __f.__state = 0;");
     for p in &func.params {
         if let IrParam::Value { c_name, .. } = p {
-            writeln!(out, "    __f.{c_name} = {c_name};").unwrap();
+            emitln!(out, "    __f.{c_name} = {c_name};");
         }
     }
     for (_, fname) in &func.param_drop_flags {
-        writeln!(out, "    __f.{fname} = 1;").unwrap();
+        emitln!(out, "    __f.{fname} = 1;");
     }
-    writeln!(out, "    return __f;").unwrap();
-    writeln!(out, "}}").unwrap();
-    writeln!(out).unwrap();
+    emit!(out, "    return __f;
+}}
+
+");
 
     let out_param = if info.out_ty == Type::Void {
         String::new()
     } else {
         format!(", {} *__noor_out", c_type(info.out_ty, program))
     };
-    writeln!(
-        out,
-        "NOOR_UNUSED static int noor_poll_{fut_c}(noor_{fut_c} *__f{out_param}) {{"
-    )
-    .unwrap();
-    writeln!(out, "    switch (__f->__state) {{").unwrap();
-    writeln!(out, "        case 0: break;").unwrap();
+    emit!(out, "NOOR_UNUSED static int noor_poll_{fut_c}(noor_{fut_c} *__f{out_param}) {{
+    switch (__f->__state) {{
+        case 0: break;
+");
     for (k, _) in &info.awaits {
-        writeln!(out, "        case {k}: goto __noor_await_{k};").unwrap();
+        emitln!(out, "        case {k}: goto __noor_await_{k};");
     }
     for join_idx in 1..=info.async_scope_joins {
         let state_id = info.awaits.len() + join_idx;
-        writeln!(out, "        case {state_id}: goto __noor_ascope_join_{join_idx};").unwrap();
+        emitln!(out, "        case {state_id}: goto __noor_ascope_join_{join_idx};");
     }
-    writeln!(out, "        default: return 1;").unwrap();
-    writeln!(out, "    }}").unwrap();
+    emitln!(out, "        default: return 1;");
+    emitln!(out, "    }}");
 
     let mut emitter = PollEmitter {
         info: &info,
@@ -1583,7 +1414,8 @@ pub(super) fn emit_async_function(
     };
     emitter.emit_stmts(out, &func.body, 1);
 
-    writeln!(out, "    __f->__state = -1;").unwrap();
-    writeln!(out, "    return 1;").unwrap();
-    writeln!(out, "}}").unwrap();
+    emit!(out, "    __f->__state = -1;
+    return 1;
+}}
+");
 }

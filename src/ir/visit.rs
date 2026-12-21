@@ -15,26 +15,7 @@ pub fn find_in_expr<T>(
         | IrExprKind::Print { arg: base }
         | IrExprKind::Println { arg: base }
         | IrExprKind::Assert { cond: base, .. }
-        | IrExprKind::StringLen { expr: base }
-        | IrExprKind::StringTrim { s: base }
         | IrExprKind::ListLen { expr: base }
-        | IrExprKind::SpanStart { expr: base }
-        | IrExprKind::SpanLen { expr: base }
-        | IrExprKind::ArenaBytesUsed { arena: base }
-        | IrExprKind::PtrIsNull { ptr: base }
-        | IrExprKind::PtrReadByte { ptr: base }
-        | IrExprKind::PtrReadInt { ptr: base }
-        | IrExprKind::PtrToString { ptr: base }
-        | IrExprKind::IntToString { expr: base }
-        | IrExprKind::UIntToString { expr: base }
-        | IrExprKind::FloatToString { expr: base }
-        | IrExprKind::BoolToString { expr: base }
-        | IrExprKind::StringFromByte { byte: base }
-        | IrExprKind::FileReadAll { file: base }
-        | IrExprKind::FileReadLine { file: base, .. }
-        | IrExprKind::FileFlush { file: base }
-        | IrExprKind::FileClose { file: base }
-        | IrExprKind::ReadFile { path: base, .. }
         | IrExprKind::EnumVariantTagIs { expr: base, .. }
         | IrExprKind::EnumVariantField { expr: base, .. }
         | IrExprKind::ListPop { list: base, .. }
@@ -65,36 +46,14 @@ pub fn find_in_expr<T>(
         | IrExprKind::BlockOn { future: base, .. }
         | IrExprKind::SpawnTask { future: base, .. }
         | IrExprKind::SleepMs { ms: base, .. }
-        | IrExprKind::AtomicIntNew { val: base }
-        | IrExprKind::AtomicIntLoad { atom: base }
-        | IrExprKind::AtomicBoolNew { val: base }
-        | IrExprKind::AtomicBoolLoad { atom: base } => find_in_expr(base, expr_f),
+        | IrExprKind::StringWithCstr { s: base, .. } => find_in_expr(base, expr_f),
 
         IrExprKind::Binary { left, right, .. }
-        | IrExprKind::StringConcat { left, right }
-        | IrExprKind::StringByteAt { s: left, index: right }
-        | IrExprKind::StringSlice { s: left, span: right }
-        | IrExprKind::StringTrySlice { s: left, span: right, .. }
         | IrExprKind::ListTryGet { list: left, index: right, .. }
         | IrExprKind::MapTryGet { map: left, key: right, .. }
         | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
-        | IrExprKind::StringContains { s: left, arg: right }
-        | IrExprKind::StringStartsWith { s: left, arg: right }
-        | IrExprKind::StringCompare { s: left, arg: right }
-        | IrExprKind::StringEndsWith { s: left, arg: right }
-        | IrExprKind::StringSplit { s: left, arg: right, .. }
-        | IrExprKind::SpanNew { start: left, len: right }
-        | IrExprKind::PtrOffset { ptr: left, bytes: right }
-        | IrExprKind::PtrWriteByte { ptr: left, byte: right }
-        | IrExprKind::PtrWriteInt { ptr: left, val: right }
-        | IrExprKind::PtrToStringLen { ptr: left, len: right }
-        | IrExprKind::FileOpen { path: left, mode: right, .. }
-        | IrExprKind::FileWriteStr { file: left, s: right, .. }
-        | IrExprKind::WriteFile { path: left, contents: right, .. }
         | IrExprKind::Index { base: left, index: right }
         | IrExprKind::ListPush { list: left, item: right }
-        | IrExprKind::ArenaAllocStr { arena: left, s: right }
-        | IrExprKind::ArenaSlice { arena: left, span: right }
         | IrExprKind::ArenaAlloc { arena: left, val: right, .. }
         | IrExprKind::ArenaGet { arena: left, r: right, .. }
         | IrExprKind::MapContains { map: left, key: right }
@@ -107,27 +66,17 @@ pub fn find_in_expr<T>(
         | IrExprKind::SenderSend { sender: left, val: right }
         | IrExprKind::JoinFutures { f1: left, f2: right, .. }
         | IrExprKind::SelectFutures { f1: left, f2: right, .. }
-        | IrExprKind::AtomicIntStore { atom: left, val: right }
-        | IrExprKind::AtomicIntSwap { atom: left, val: right }
-        | IrExprKind::AtomicIntFetchAdd { atom: left, delta: right }
-        | IrExprKind::AtomicIntFetchSub { atom: left, delta: right }
-        | IrExprKind::AtomicBoolStore { atom: left, val: right }
-        | IrExprKind::AtomicBoolSwap { atom: left, val: right } => {
+        | IrExprKind::MapWith { map: left, key: right, .. }
+        | IrExprKind::MapWithMut { map: left, key: right, .. }
+        | IrExprKind::PoolWith { pool: left, handle: right, .. }
+        | IrExprKind::PoolWithMut { pool: left, handle: right, .. }
+        | IrExprKind::ArenaWithMut { arena: left, r: right, .. }
+        | IrExprKind::ListWithSplitMut { list: left, mid: right, .. } => {
             find_in_expr(left, expr_f).or_else(|| find_in_expr(right, expr_f))
         }
 
-        IrExprKind::StringWithCstr { s: a, .. } => find_in_expr(a, expr_f),
-
-        IrExprKind::MapWith { map: a, key: b, .. }
-        | IrExprKind::MapWithMut { map: a, key: b, .. }
-        | IrExprKind::PoolWith { pool: a, handle: b, .. }
-        | IrExprKind::PoolWithMut { pool: a, handle: b, .. }
-        | IrExprKind::ArenaWithMut { arena: a, r: b, .. }
-        | IrExprKind::ListWithSplitMut { list: a, mid: b, .. } => {
-            find_in_expr(a, expr_f).or_else(|| find_in_expr(b, expr_f))
-        }
-
-        IrExprKind::ListLit { items, .. }
+        IrExprKind::BuiltinCall { args: items, .. }
+        | IrExprKind::ListLit { items, .. }
         | IrExprKind::EnumLit { fields: items, .. }
         | IrExprKind::ExternCall { args: items, .. } => {
             items.iter().find_map(|e| find_in_expr(e, expr_f))
@@ -144,8 +93,27 @@ pub fn find_in_expr<T>(
             })
         }
 
-        IrExprKind::SpawnThread { captures, .. } => {
+        IrExprKind::SpawnThread { captures, .. }
+        | IrExprKind::ClosureNew { captures, .. } => {
             captures.iter().find_map(|c| find_in_expr(&c.value, expr_f))
+        }
+        IrExprKind::DynCoerce { expr, .. }
+        | IrExprKind::BoxDynNew { expr, .. } => find_in_expr(expr, expr_f),
+        IrExprKind::DynMethodCall { receiver, args, .. } => {
+            find_in_expr(receiver, expr_f).or_else(|| {
+                args.iter().find_map(|a| match a {
+                    IrCallArg::Value { expr, .. } => find_in_expr(expr, expr_f),
+                    _ => None,
+                })
+            })
+        }
+        IrExprKind::ClosureCall { callee, args, .. } => {
+            find_in_expr(callee, expr_f).or_else(|| {
+                args.iter().find_map(|a| match a {
+                    IrCallArg::Value { expr, .. } => find_in_expr(expr, expr_f),
+                    _ => None,
+                })
+            })
         }
 
         IrExprKind::ListSwap { list, i, j }
@@ -165,19 +133,6 @@ pub fn find_in_expr<T>(
         IrExprKind::PoolWithPairMut { pool, h1, h2, .. } => find_in_expr(pool, expr_f)
             .or_else(|| find_in_expr(h1, expr_f))
             .or_else(|| find_in_expr(h2, expr_f)),
-
-        IrExprKind::AtomicIntCmpExch {
-            atom,
-            expected,
-            desired,
-        }
-        | IrExprKind::AtomicBoolCmpExch {
-            atom,
-            expected,
-            desired,
-        } => find_in_expr(atom, expr_f)
-            .or_else(|| find_in_expr(expected, expr_f))
-            .or_else(|| find_in_expr(desired, expr_f)),
 
         _ => None,
     }
@@ -263,6 +218,12 @@ pub fn find_in_program<T>(
                 .lifted_scope_spawns
                 .iter()
                 .find_map(|sp| find_in_stmts(&sp.body, stmt_f, expr_f))
+        })
+        .or_else(|| {
+            program
+                .lifted_closures
+                .iter()
+                .find_map(|cl| find_in_stmts(&cl.body, stmt_f, expr_f))
         })
         .or_else(|| {
             program

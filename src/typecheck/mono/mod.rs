@@ -11,6 +11,7 @@ pub(super) enum TargetTypeKey {
 }
 
 pub(super) struct MonoCtx<'a> {
+    pub(super) trait_defs: &'a HashMap<String, &'a TraitDef>,
     pub(super) trait_impls: &'a HashMap<String, Vec<&'a ImplBlock>>,
     pub(super) struct_defs: &'a HashMap<String, StructDef>,
     pub(super) enum_defs: &'a HashMap<String, EnumDef>,
@@ -18,6 +19,7 @@ pub(super) struct MonoCtx<'a> {
     pub(super) extern_funcs: &'a HashMap<String, TypedExternFunc>,
     pub(super) const_values: &'a HashMap<String, ConstValue>,
     pub(super) impl_entries: &'a HashMap<(ImplTargetKey, String), Vec<ImplEntry<'a>>>,
+    pub(super) module_files: &'a [String],
 
     pub(super) mono_structs: Vec<MonoStructDef>,
     pub(super) mono_enums: Vec<MonoEnumDef>,
@@ -35,6 +37,9 @@ pub(super) struct MonoCtx<'a> {
     pub(super) mono_senders: Vec<MonoSenderDef>,
     pub(super) mono_receivers: Vec<MonoReceiverDef>,
     pub(super) mono_futures: Vec<MonoFutureDef>,
+    pub(super) mono_dyn_traits: Vec<MonoDynTraitDef>,
+    pub(super) mono_vtables: Vec<MonoVTableDef>,
+    pub(super) mono_box_closures: Vec<MonoBoxClosureDef>,
     pub(super) mono_functions: Vec<TypedFunction>,
 
     pub(super) struct_cache: HashMap<(String, Vec<Type>), StructId>,
@@ -52,6 +57,9 @@ pub(super) struct MonoCtx<'a> {
     pub(super) channel_cache: HashMap<Type, ChannelId>,
     pub(super) sender_cache: HashMap<Type, SenderId>,
     pub(super) receiver_cache: HashMap<Type, ReceiverId>,
+    pub(super) dyn_trait_cache: HashMap<String, DynTraitId>,
+    pub(super) vtable_cache: HashMap<(DynTraitId, Type), usize>,
+    pub(super) box_closure_cache: HashMap<CallbackSig, BoxClosureId>,
     pub(super) func_cache: HashMap<(String, Vec<Type>), FuncSig>,
     pub(super) method_cache: HashMap<(TargetTypeKey, String, Vec<Type>), FuncSig>,
     pub(super) json_encode_cache: HashMap<Type, String>,
@@ -173,6 +181,9 @@ impl<'a> MonoCtx<'a> {
             Type::Sender(id) => self.mono_senders[id.0].display_name.clone(),
             Type::Receiver(id) => self.mono_receivers[id.0].display_name.clone(),
             Type::Future(id) => self.mono_futures[id.0].display_name.clone(),
+            Type::DynTrait(id) => format!("dyn {}", self.mono_dyn_traits[id.0].display_name),
+            Type::BoxDynTrait(id) => format!("Box<dyn {}>", self.mono_dyn_traits[id.0].display_name),
+            Type::BoxClosure(id) => self.mono_box_closures[id.0].display_name.clone(),
         }
     }
 
@@ -218,6 +229,9 @@ impl<'a> MonoCtx<'a> {
                     Type::Sender(id) => self.mono_senders[id.0].c_name.clone(),
                     Type::Receiver(id) => self.mono_receivers[id.0].c_name.clone(),
                     Type::Future(id) => self.mono_futures[id.0].c_name.clone(),
+                    Type::DynTrait(id) => self.mono_dyn_traits[id.0].c_name.clone(),
+                    Type::BoxDynTrait(id) => format!("box_{}", self.mono_dyn_traits[id.0].c_name),
+                    Type::BoxClosure(id) => self.mono_box_closures[id.0].c_name.clone(),
                 })
                 .collect::<Vec<_>>()
                 .join("_");
@@ -248,7 +262,13 @@ impl<'a> MonoCtx<'a> {
             TypeRefKind::Callback { .. } => {
                 return Err(err(
                     ty_ref.span,
-                    "callback types (`fun(...)`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
+                    "callback types (`fun(...)`) cannot be stored, returned, or used as value types; use `Box<fun(...)>` for owned escaping closures",
+                ));
+            }
+            TypeRefKind::DynTrait { .. } => {
+                return Err(err(
+                    ty_ref.span,
+                    "non-escaping `dyn` trait types can only be used as function parameters (`in dyn Trait` or `mut dyn Trait`); use `Box<dyn Trait>` to store or return them",
                 ));
             }
         };
@@ -297,6 +317,64 @@ impl<'a> MonoCtx<'a> {
                     return Err(err(ty_ref.span, "'String' does not take type arguments"));
                 }
                 Ok(Type::String)
+            }
+            "Box"
+                if !self.struct_defs.contains_key("Box")
+                    || (args.len() == 1
+                        && matches!(
+                            args[0].kind,
+                            TypeRefKind::DynTrait { .. } | TypeRefKind::Callback { .. }
+                        )) =>
+            {
+                if args.len() != 1 {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("'Box' expects 1 type argument, found {}", args.len()),
+                    ));
+                }
+                match &args[0].kind {
+                    TypeRefKind::DynTrait { name: tname, args: targs } => {
+                        let dyn_id = self.instantiate_dyn_trait(tname, targs, args[0].span)?;
+                        Ok(Type::BoxDynTrait(dyn_id))
+                    }
+                    TypeRefKind::Callback { params: cb_params_spec, return_type: cb_ret_opt } => {
+                        let mut cb_params = Vec::with_capacity(cb_params_spec.len());
+                        for cp in cb_params_spec {
+                            let cty = match &cp.ty.kind {
+                                TypeRefKind::DynTrait { name: tname, args: targs } => {
+                                    if cp.mode == ParamMode::Move {
+                                        return Err(err(
+                                            cp.span,
+                                            "non-escaping `dyn` parameter only supports `in` or `mut`",
+                                        ));
+                                    }
+                                    Type::DynTrait(self.instantiate_dyn_trait(tname, targs, cp.ty.span)?)
+                                }
+                                _ => self.resolve_type_ref(&cp.ty, type_env)?,
+                            };
+                            cb_params.push(CallbackParamSig { mode: cp.mode, ty: cty });
+                        }
+                        let cb_ret = match cb_ret_opt {
+                            Some(r) => {
+                                let resolved = self.resolve_type_ref(r, type_env)?;
+                                if resolved == Type::Arena {
+                                    return Err(err(r.span, "closures cannot return scoped `Arena`"));
+                                }
+                                resolved
+                            }
+                            None => Type::Void,
+                        };
+                        let cid = self.instantiate_box_closure(CallbackSig {
+                            params: cb_params,
+                            return_type: cb_ret,
+                        });
+                        Ok(Type::BoxClosure(cid))
+                    }
+                    _ => Err(err(
+                        args[0].span,
+                        "`Box<...>` expects `Box<dyn Trait>` or `Box<fun(...)>`",
+                    )),
+                }
             }
             "List" => {
                 if args.len() != 1 {
@@ -572,7 +650,26 @@ impl<'a> MonoCtx<'a> {
                 let eid = self.instantiate_enum(name, &resolved_args, ty_ref.span)?;
                 Ok(Type::Enum(eid))
             }
-            other => Err(err(ty_ref.span, &format!("unknown type '{other}'"))),
+            other => {
+                const BUILTIN_TYPES: &[&str] = &[
+                    "Int", "Float", "Bool", "String", "Byte", "Ptr", "Void",
+                    "List", "Map", "Set", "Option", "Result", "Pool", "Arena",
+                    "Span", "File", "Channel", "Mutex", "Shared", "Weak",
+                    "AtomicInt", "AtomicBool", "Task",
+                ];
+                let sug = crate::diag::closest_match(
+                    other,
+                    BUILTIN_TYPES
+                        .iter()
+                        .copied()
+                        .chain(self.struct_defs.keys().map(String::as_str))
+                        .chain(self.enum_defs.keys().map(String::as_str)),
+                );
+                Err(err(
+                    ty_ref.span,
+                    &crate::diag::with_suggestion(format!("unknown type '{other}'"), sug),
+                ))
+            }
         }
     }
 
@@ -817,7 +914,7 @@ impl<'a> MonoCtx<'a> {
                 Type::Channel(cc) => check(ctx, ctx.mono_channels[cc.0].elem_ty, visiting),
                 Type::Sender(sc) => check(ctx, ctx.mono_senders[sc.0].elem_ty, visiting),
                 Type::Receiver(rc) => check(ctx, ctx.mono_receivers[rc.0].elem_ty, visiting),
-                Type::Future(_) => false,
+                Type::Future(_) | Type::DynTrait(_) | Type::BoxDynTrait(_) | Type::BoxClosure(_) => false,
             }
         }
         let mut visiting = HashSet::new();
@@ -1101,7 +1198,186 @@ impl<'a> MonoCtx<'a> {
                 visiting.remove(&ty);
                 Ok(true)
             }
+            Type::DynTrait(_) => Ok(true),
+            Type::BoxDynTrait(_) | Type::BoxClosure(_) => Ok(false),
         }
+    }
+
+    pub(super) fn instantiate_dyn_trait(
+        &mut self,
+        trait_name: &str,
+        type_args: &[TypeRef],
+        span: Span,
+    ) -> Result<DynTraitId, String> {
+        if !type_args.is_empty() {
+            return Err(err(
+                span,
+                &format!("trait '{trait_name}' does not take generic type arguments"),
+            ));
+        }
+        if let Some(&id) = self.dyn_trait_cache.get(trait_name) {
+            return Ok(id);
+        }
+        let Some(tdef) = self.trait_defs.get(trait_name).cloned() else {
+            return Err(err(span, &format!("unknown trait '{trait_name}'")));
+        };
+        let empty_env = HashMap::new();
+        let mut methods = Vec::with_capacity(tdef.methods.len());
+        for m in &tdef.methods {
+            let Some(first) = m.params.first() else {
+                return Err(err(
+                    span,
+                    &format!(
+                        "trait '{trait_name}' is not object-safe: method '{}' has no `self` receiver",
+                        m.name
+                    ),
+                ));
+            };
+            if first.name != "self" {
+                return Err(err(
+                    span,
+                    &format!(
+                        "trait '{trait_name}' is not object-safe: method '{}' must take `in self` or `mut self`",
+                        m.name
+                    ),
+                ));
+            }
+            if first.mode == ParamMode::Move {
+                return Err(err(
+                    span,
+                    &format!(
+                        "trait '{trait_name}' is not object-safe: method '{}' takes `move self` (only `in self` or `mut self` allowed on `dyn`)",
+                        m.name
+                    ),
+                ));
+            }
+            let mut m_params = Vec::with_capacity(m.params.len().saturating_sub(1));
+            for p in &m.params[1..] {
+                let Some(pty) = &p.ty else {
+                    return Err(err(p.span, "trait method parameter requires a type"));
+                };
+                if matches!(pty.kind, TypeRefKind::Callback { .. }) {
+                    return Err(err(
+                        span,
+                        &format!(
+                            "trait '{trait_name}' is not object-safe: method '{}' has a scoped callback parameter",
+                            m.name
+                        ),
+                    ));
+                }
+                let resolved = match &pty.kind {
+                    TypeRefKind::DynTrait { name: dn, args: da } => {
+                        Type::DynTrait(self.instantiate_dyn_trait(dn, da, pty.span)?)
+                    }
+                    _ => self.resolve_type_ref(pty, &empty_env)?,
+                };
+                m_params.push((p.mode, resolved));
+            }
+            let ret_ty = match &m.return_type {
+                Some(rt) => self.resolve_type_ref(rt, &empty_env)?,
+                None => Type::Void,
+            };
+            methods.push(MonoDynMethod {
+                name: m.name.clone(),
+                self_mode: first.mode,
+                params: m_params,
+                return_type: ret_ty,
+            });
+        }
+        let id = DynTraitId(self.mono_dyn_traits.len());
+        let c_name = format!("noor_dyn_{}", trait_name.replace('.', "_"));
+        self.mono_dyn_traits.push(MonoDynTraitDef {
+            id,
+            trait_name: trait_name.to_string(),
+            type_args: Vec::new(),
+            display_name: trait_name.to_string(),
+            c_name,
+            methods,
+        });
+        self.dyn_trait_cache.insert(trait_name.to_string(), id);
+        Ok(id)
+    }
+
+    pub(super) fn instantiate_vtable(
+        &mut self,
+        dyn_id: DynTraitId,
+        concrete_ty: Type,
+        span: Span,
+    ) -> Result<usize, String> {
+        if let Some(&vid) = self.vtable_cache.get(&(dyn_id, concrete_ty)) {
+            return Ok(vid);
+        }
+        let trait_name = self.mono_dyn_traits[dyn_id.0].trait_name.clone();
+        if !self.type_implements_trait(concrete_ty, &trait_name, span)? {
+            return Err(err(
+                span,
+                &format!(
+                    "type '{}' does not implement trait '{trait_name}'",
+                    self.format_type(concrete_ty)
+                ),
+            ));
+        }
+        let dyn_methods = self.mono_dyn_traits[dyn_id.0].methods.clone();
+        let mut method_c_names = Vec::with_capacity(dyn_methods.len());
+        for m in &dyn_methods {
+            let Some(sig) = self.find_impl_method(concrete_ty, &m.name, &[], span)? else {
+                return Err(err(
+                    span,
+                    &format!(
+                        "type '{}' is missing method '{}' required by trait '{trait_name}'",
+                        self.format_type(concrete_ty),
+                        m.name
+                    ),
+                ));
+            };
+            method_c_names.push(sig.c_name);
+        }
+        let vid = self.mono_vtables.len();
+        let dyn_c = self.mono_dyn_traits[dyn_id.0].c_name.clone();
+        let c_name = format!("{dyn_c}_vt_{vid}");
+        self.mono_vtables.push(MonoVTableDef {
+            id: vid,
+            dyn_id,
+            concrete_ty,
+            c_name,
+            method_c_names,
+        });
+        self.vtable_cache.insert((dyn_id, concrete_ty), vid);
+        Ok(vid)
+    }
+
+    pub(super) fn instantiate_box_closure(&mut self, sig: CallbackSig) -> BoxClosureId {
+        if let Some(&id) = self.box_closure_cache.get(&sig) {
+            return id;
+        }
+        let id = BoxClosureId(self.mono_box_closures.len());
+        let ps: Vec<String> = sig
+            .params
+            .iter()
+            .map(|p| {
+                let m = match p.mode {
+                    ParamMode::In => "in ",
+                    ParamMode::Mut => "mut ",
+                    ParamMode::Move => "move ",
+                };
+                format!("{m}{}", self.format_type(p.ty))
+            })
+            .collect();
+        let ret_s = if sig.return_type == Type::Void {
+            String::new()
+        } else {
+            format!(" {}", self.format_type(sig.return_type))
+        };
+        let display_name = format!("Box<fun({}){ret_s}>", ps.join(", "));
+        let c_name = format!("noor_fn_{}", id.0);
+        self.mono_box_closures.push(MonoBoxClosureDef {
+            id,
+            display_name,
+            c_name,
+            sig: sig.clone(),
+        });
+        self.box_closure_cache.insert(sig, id);
+        id
     }
 
 }

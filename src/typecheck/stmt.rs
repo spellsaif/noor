@@ -98,7 +98,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
     pub(super) fn lookup_value_var(&self, name: &str, span: Span) -> Result<(usize, Type, bool, bool), String> {
         let (idx, info) = self
             .lookup_binding(name)
-            .ok_or_else(|| err(span, &format!("undefined variable '{name}'")))?;
+            .ok_or_else(|| {
+                let sug = crate::diag::closest_match(
+                    name,
+                    self.scopes.iter().rev().flat_map(|s| s.keys().map(String::as_str)),
+                );
+                err(span, &crate::diag::with_suggestion(format!("undefined variable '{name}'"), sug))
+            })?;
         match info {
             BindingInfo::Value {
                 ty,
@@ -731,9 +737,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             params: vec![CallbackParam {
                                 mode: if *is_mut { ParamMode::Mut } else { ParamMode::In },
                                 name: var_name.clone(),
+                                ty: None,
                                 span: *span,
                             }],
                             body: body.clone(),
+                            arrow_expr: None,
                         },
                         span: *span,
                     };
@@ -982,6 +990,56 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
     }
 
+    fn check_match_arm_header(
+        &mut self,
+        cov: &mut MatchCoverage,
+        pattern: &Pattern,
+        guard: Option<&Expr>,
+        arm_span: Span,
+    ) -> Result<(TypedPattern, Option<TypedExpr>), String> {
+        if cov.covered_all {
+            return Err(err(arm_span, "unreachable match arm after wildcard/catch-all"));
+        }
+        self.scopes.push(HashMap::new());
+        let typed_pat = match self.check_pattern(pattern, cov.scrutinee_ty) {
+            Ok(p) => p,
+            Err(e) => {
+                self.scopes.pop();
+                return Err(e);
+            }
+        };
+        let typed_guard = match guard {
+            Some(g) => {
+                let tg = match self.check_expr(g, Some(Type::Bool)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.scopes.pop();
+                        return Err(e);
+                    }
+                };
+                if tg.ty != Type::Bool {
+                    self.scopes.pop();
+                    return Err(err(
+                        g.span,
+                        &format!(
+                            "`match` guard must be Bool, found {}",
+                            self.mono.format_type(tg.ty)
+                        ),
+                    ));
+                }
+                Some(tg)
+            }
+            None => None,
+        };
+        if typed_guard.is_none()
+            && let Err(e) = cov.record(self.mono, &typed_pat, arm_span)
+        {
+            self.scopes.pop();
+            return Err(e);
+        }
+        Ok((typed_pat, typed_guard))
+    }
+
     pub(super) fn check_match_expr(
         &mut self,
         expr: &Expr,
@@ -993,134 +1051,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             return Err(err(span, "`match` expression must have at least one `case` arm"));
         }
         let typed_expr = self.check_expr(expr, None)?;
-        let scrutinee_ty = typed_expr.ty;
-        if scrutinee_ty == Type::Void {
-            return Err(err(span, "cannot `match` on Void"));
-        }
-
-        let mut covered_variants = match scrutinee_ty {
-            Type::Enum(eid) => vec![false; self.mono.mono_enums[eid.0].variants.len()],
-            _ => Vec::new(),
-        };
-        let mut seen_true = false;
-        let mut seen_false = false;
-        let mut covered_all = false;
-
+        let mut cov = MatchCoverage::new(self.mono, typed_expr.ty, span)?;
         let mut typed_arms = Vec::with_capacity(arms.len());
-        let mut unguarded_pats: Vec<TypedPattern> = Vec::new();
         let mut result_ty: Option<Type> = expected;
 
         for arm in arms {
-            if covered_all {
-                return Err(err(arm.span, "unreachable match arm after wildcard/catch-all"));
-            }
-
-            self.scopes.push(HashMap::new());
-            let typed_pat = self.check_pattern(&arm.pattern, scrutinee_ty)?;
-            let typed_guard = match &arm.guard {
-                Some(g) => {
-                    let tg = self.check_expr(g, Some(Type::Bool))?;
-                    if tg.ty != Type::Bool {
-                        self.scopes.pop();
-                        return Err(err(
-                            g.span,
-                            &format!(
-                                "`match` guard must be Bool, found {}",
-                                self.mono.format_type(tg.ty)
-                            ),
-                        ));
-                    }
-                    Some(tg)
-                }
-                None => None,
-            };
-
-            if typed_guard.is_none() {
-                let mut track = |p: &TypedPattern| -> Result<(), String> {
-                    match (p, scrutinee_ty) {
-                        (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
-                            covered_all = true;
-                        }
-                        (TypedPattern::Bool(true), Type::Bool) => {
-                            if seen_true {
-                                return Err(err(arm.span, "duplicate `true` match arm"));
-                            }
-                            seen_true = true;
-                            if seen_false {
-                                covered_all = true;
-                            }
-                        }
-                        (TypedPattern::Bool(false), Type::Bool) => {
-                            if seen_false {
-                                return Err(err(arm.span, "duplicate `false` match arm"));
-                            }
-                            seen_false = true;
-                            if seen_true {
-                                covered_all = true;
-                            }
-                        }
-                        (
-                            TypedPattern::Variant {
-                                variant_idx,
-                                bindings,
-                                ..
-                            },
-                            Type::Enum(_),
-                        )
-                            if bindings.iter().all(pattern_is_irrefutable) =>
-                        {
-                            if covered_variants[*variant_idx] {
-                                return Err(err(arm.span, "duplicate match arm for enum variant"));
-                            }
-                            covered_variants[*variant_idx] = true;
-                            if covered_variants.iter().all(|&c| c) {
-                                covered_all = true;
-                            }
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                };
-                let track_res = if let TypedPattern::Or(alts) = &typed_pat {
-                    let mut res = Ok(());
-                    for alt in alts {
-                        res = track(alt);
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                    res
-                } else {
-                    track(&typed_pat)
-                };
-                if let Err(e) = track_res {
-                    self.scopes.pop();
-                    return Err(e);
-                }
-                unguarded_pats.push(typed_pat.clone());
-                if !covered_all
-                    && let Type::Enum(eid) = scrutinee_ty
-                {
-                    for (v_idx, covered) in covered_variants.iter_mut().enumerate() {
-                        if !*covered
-                            && is_enum_variant_covered(self.mono, eid, v_idx, &unguarded_pats)
-                        {
-                            *covered = true;
-                        }
-                    }
-                    if covered_variants.iter().all(|&c| c) {
-                        covered_all = true;
-                    }
-                }
-            }
+            let (typed_pat, typed_guard) =
+                self.check_match_arm_header(&mut cov, &arm.pattern, arm.guard.as_ref(), arm.span)?;
 
             let mut typed_stmts = Vec::with_capacity(arm.stmts.len());
             let mut arm_diverges = false;
             for stmt in &arm.stmts {
                 let (ts, stmt_returns) = self.check_stmt(stmt)?;
-                if stmt_returns
-                    || matches!(stmt, Stmt::Break { .. } | Stmt::Continue { .. })
-                {
+                if stmt_returns || matches!(stmt, Stmt::Break { .. } | Stmt::Continue { .. }) {
                     arm_diverges = true;
                 }
                 typed_stmts.push(ts);
@@ -1144,14 +1087,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     result_ty = Some(v.ty);
                 }
                 Some(v)
+            } else if !arm_diverges {
+                self.scopes.pop();
+                return Err(err(
+                    arm.span,
+                    "`match` expression arm must end with a value expression or diverge with `return`, `break`, or `continue`",
+                ));
             } else {
-                if !arm_diverges {
-                    self.scopes.pop();
-                    return Err(err(
-                        arm.span,
-                        "`match` expression arm must end with a value expression or diverge with `return`, `break`, or `continue`",
-                    ));
-                }
                 None
             };
             self.scopes.pop();
@@ -1164,39 +1106,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
-        if !covered_all {
-            match scrutinee_ty {
-                Type::Enum(eid) => {
-                    let missing: Vec<&str> = self.mono.mono_enums[eid.0]
-                        .variants
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| !covered_variants[*i])
-                        .map(|(_, v)| v.name.as_str())
-                        .collect();
-                    return Err(err(
-                        span,
-                        &format!(
-                            "non-exhaustive `match`: missing enum variant(s): {}",
-                            missing.join(", ")
-                        ),
-                    ));
-                }
-                Type::Bool => {
-                    return Err(err(
-                        span,
-                        "non-exhaustive `match` on Bool: cover both `true` and `false`, or add `case _`",
-                    ));
-                }
-                _ => {
-                    return Err(err(
-                        span,
-                        "non-exhaustive `match`: add a wildcard `case _` arm",
-                    ));
-                }
-            }
-        }
-
+        cov.finish(self.mono, span)?;
         Ok(TypedExpr {
             ty: result_ty.unwrap_or(Type::Void),
             kind: TypedExprKind::MatchExpr {
@@ -1215,7 +1125,6 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         if arms.is_empty() {
             return Err(err(span, "`match` must have at least one arm"));
         }
-
         let typed_expr = self.check_expr(expr, None)?;
         self.check_match_with_expr(typed_expr, arms, span)
     }
@@ -1226,126 +1135,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         arms: &[ast::MatchArm],
         span: Span,
     ) -> Result<(TypedStmt, bool), String> {
-        let scrutinee_ty = typed_expr.ty;
-        if scrutinee_ty == Type::Void {
-            return Err(err(span, "cannot `match` on Void"));
-        }
-
-        let mut covered_variants = match scrutinee_ty {
-            Type::Enum(eid) => vec![false; self.mono.mono_enums[eid.0].variants.len()],
-            _ => Vec::new(),
-        };
-        let mut seen_true = false;
-        let mut seen_false = false;
-        let mut covered_all = false;
-
+        let mut cov = MatchCoverage::new(self.mono, typed_expr.ty, span)?;
         let mut typed_arms = Vec::with_capacity(arms.len());
-        let mut unguarded_pats: Vec<TypedPattern> = Vec::new();
         let mut all_arms_return = true;
 
         for arm in arms {
-            if covered_all {
-                return Err(err(arm.span, "unreachable match arm after wildcard/catch-all"));
-            }
-
-            self.scopes.push(HashMap::new());
-            let typed_pat = self.check_pattern(&arm.pattern, scrutinee_ty)?;
-            let typed_guard = match &arm.guard {
-                Some(g) => {
-                    let tg = self.check_expr(g, Some(Type::Bool))?;
-                    if tg.ty != Type::Bool {
-                        return Err(err(
-                            g.span,
-                            &format!(
-                                "`match` guard must be Bool, found {}",
-                                self.mono.format_type(tg.ty)
-                            ),
-                        ));
-                    }
-                    Some(tg)
-                }
-                None => None,
-            };
-
-            // Guarded arms are never exhaustively covering.
-            if typed_guard.is_none() {
-                let mut track = |p: &TypedPattern| -> Result<(), String> {
-                    match (p, scrutinee_ty) {
-                        (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
-                            covered_all = true;
-                        }
-                        (TypedPattern::Bool(true), Type::Bool) => {
-                            if seen_true {
-                                return Err(err(arm.span, "duplicate `true` match arm"));
-                            }
-                            seen_true = true;
-                            if seen_false {
-                                covered_all = true;
-                            }
-                        }
-                        (TypedPattern::Bool(false), Type::Bool) => {
-                            if seen_false {
-                                return Err(err(arm.span, "duplicate `false` match arm"));
-                            }
-                            seen_false = true;
-                            if seen_true {
-                                covered_all = true;
-                            }
-                        }
-                        (
-                            TypedPattern::Variant {
-                                variant_idx,
-                                bindings,
-                                ..
-                            },
-                            Type::Enum(_),
-                        )
-                            if bindings.iter().all(pattern_is_irrefutable) => {
-                                if covered_variants[*variant_idx] {
-                                    return Err(err(arm.span, "duplicate match arm for enum variant"));
-                                }
-                                covered_variants[*variant_idx] = true;
-                                if covered_variants.iter().all(|&c| c) {
-                                    covered_all = true;
-                                }
-                            }
-                        _ => {}
-                    }
-                    Ok(())
-                };
-                let track_res = if let TypedPattern::Or(alts) = &typed_pat {
-                    let mut res = Ok(());
-                    for alt in alts {
-                        res = track(alt);
-                        if res.is_err() {
-                            break;
-                        }
-                    }
-                    res
-                } else {
-                    track(&typed_pat)
-                };
-                if let Err(e) = track_res {
-                    self.scopes.pop();
-                    return Err(e);
-                }
-                unguarded_pats.push(typed_pat.clone());
-                if !covered_all
-                    && let Type::Enum(eid) = scrutinee_ty
-                {
-                    for (v_idx, covered) in covered_variants.iter_mut().enumerate() {
-                        if !*covered
-                            && is_enum_variant_covered(self.mono, eid, v_idx, &unguarded_pats)
-                        {
-                            *covered = true;
-                        }
-                    }
-                    if covered_variants.iter().all(|&c| c) {
-                        covered_all = true;
-                    }
-                }
-            }
-
+            let (typed_pat, typed_guard) =
+                self.check_match_arm_header(&mut cov, &arm.pattern, arm.guard.as_ref(), arm.span)?;
             let (arm_body, arm_returns) = self.check_block(&arm.body, false)?;
             self.scopes.pop();
 
@@ -1359,44 +1155,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
-        if !covered_all {
-            match scrutinee_ty {
-                Type::Enum(eid) => {
-                    let ed = &self.mono.mono_enums[eid.0];
-                    let missing: Vec<&str> = ed
-                        .variants
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| !covered_variants[*idx])
-                        .map(|(_, v)| v.name.as_str())
-                        .collect();
-                    return Err(err(
-                        span,
-                        &format!(
-                            "non-exhaustive `match` on '{}': missing variant(s) {}",
-                            ed.display_name,
-                            missing.join(", ")
-                        ),
-                    ));
-                }
-                Type::Bool => {
-                    return Err(err(
-                        span,
-                        "non-exhaustive `match` on Bool: cover both `true` and `false` or add `_`",
-                    ));
-                }
-                _ => {
-                    return Err(err(
-                        span,
-                        &format!(
-                            "non-exhaustive `match` on {}: add a `_` wildcard arm",
-                            self.mono.format_type(scrutinee_ty)
-                        ),
-                    ));
-                }
-            }
-        }
-
+        cov.finish(self.mono, span)?;
         Ok((
             TypedStmt::Match {
                 expr: typed_expr,
@@ -1414,7 +1173,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 for alt in alts {
                     self.scopes.push(HashMap::new());
                     let tp = self.check_pattern(alt, expected)?;
-                    let alt_scope = self.scopes.pop().unwrap();
+                    let alt_scope = self.scopes.pop().expect("pushed alt pattern scope");
                     let mut alt_map = HashMap::new();
                     for (k, info) in alt_scope {
                         if let BindingInfo::Value { ty, .. } = info {
@@ -1786,5 +1545,139 @@ fn is_enum_variant_covered(
         !rows.is_empty()
     } else {
         is_matrix_exhaustive(mono, field_tys, &rows)
+    }
+}
+
+struct MatchCoverage {
+    scrutinee_ty: Type,
+    covered_variants: Vec<bool>,
+    seen_true: bool,
+    seen_false: bool,
+    covered_all: bool,
+    unguarded_pats: Vec<TypedPattern>,
+}
+
+impl MatchCoverage {
+    fn new(mono: &MonoCtx<'_>, scrutinee_ty: Type, span: Span) -> Result<Self, String> {
+        if scrutinee_ty == Type::Void {
+            return Err(err(span, "cannot `match` on Void"));
+        }
+        let covered_variants = match scrutinee_ty {
+            Type::Enum(eid) => vec![false; mono.mono_enums[eid.0].variants.len()],
+            _ => Vec::new(),
+        };
+        Ok(Self {
+            scrutinee_ty,
+            covered_variants,
+            seen_true: false,
+            seen_false: false,
+            covered_all: false,
+            unguarded_pats: Vec::new(),
+        })
+    }
+
+    fn record_single(&mut self, p: &TypedPattern, arm_span: Span) -> Result<(), String> {
+        match (p, self.scrutinee_ty) {
+            (TypedPattern::Wildcard | TypedPattern::Binding { .. }, _) => {
+                self.covered_all = true;
+            }
+            (TypedPattern::Bool(true), Type::Bool) => {
+                if self.seen_true {
+                    return Err(err(arm_span, "duplicate `true` match arm"));
+                }
+                self.seen_true = true;
+                if self.seen_false {
+                    self.covered_all = true;
+                }
+            }
+            (TypedPattern::Bool(false), Type::Bool) => {
+                if self.seen_false {
+                    return Err(err(arm_span, "duplicate `false` match arm"));
+                }
+                self.seen_false = true;
+                if self.seen_true {
+                    self.covered_all = true;
+                }
+            }
+            (
+                TypedPattern::Variant {
+                    variant_idx,
+                    bindings,
+                    ..
+                },
+                Type::Enum(_),
+            ) if bindings.iter().all(pattern_is_irrefutable) => {
+                if self.covered_variants[*variant_idx] {
+                    return Err(err(arm_span, "duplicate match arm for enum variant"));
+                }
+                self.covered_variants[*variant_idx] = true;
+                if self.covered_variants.iter().all(|&c| c) {
+                    self.covered_all = true;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, mono: &MonoCtx<'_>, pat: &TypedPattern, arm_span: Span) -> Result<(), String> {
+        if let TypedPattern::Or(alts) = pat {
+            for alt in alts {
+                self.record_single(alt, arm_span)?;
+            }
+        } else {
+            self.record_single(pat, arm_span)?;
+        }
+        self.unguarded_pats.push(pat.clone());
+        if !self.covered_all
+            && let Type::Enum(eid) = self.scrutinee_ty
+        {
+            for (v_idx, covered) in self.covered_variants.iter_mut().enumerate() {
+                if !*covered && is_enum_variant_covered(mono, eid, v_idx, &self.unguarded_pats) {
+                    *covered = true;
+                }
+            }
+            if self.covered_variants.iter().all(|&c| c) {
+                self.covered_all = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self, mono: &MonoCtx<'_>, span: Span) -> Result<(), String> {
+        if self.covered_all {
+            return Ok(());
+        }
+        match self.scrutinee_ty {
+            Type::Enum(eid) => {
+                let ed = &mono.mono_enums[eid.0];
+                let missing: Vec<&str> = ed
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| !self.covered_variants[*idx])
+                    .map(|(_, v)| v.name.as_str())
+                    .collect();
+                Err(err(
+                    span,
+                    &format!(
+                        "non-exhaustive `match` on '{}': missing variant(s): {}",
+                        ed.display_name,
+                        missing.join(", ")
+                    ),
+                ))
+            }
+            Type::Bool => Err(err(
+                span,
+                "non-exhaustive `match` on Bool: cover both `true` and `false`, or add `case _`",
+            )),
+            _ => Err(err(
+                span,
+                &format!(
+                    "non-exhaustive `match` on {}: add a `case _` wildcard arm",
+                    mono.format_type(self.scrutinee_ty)
+                ),
+            )),
+        }
     }
 }

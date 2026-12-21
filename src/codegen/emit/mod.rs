@@ -1,10 +1,11 @@
-use std::fmt::Write;
 
 use super::*;
 
 
 mod expr;
+mod opt;
 pub(in crate::codegen) use expr::*;
+pub(in crate::codegen) use opt::*;
 pub(super) fn emit_cb_fn_ptr_decl(
     var_name: &str,
     sig: &CallbackSig,
@@ -59,22 +60,62 @@ pub(super) fn emit_callback_def(
     opts: CodegenOptions,
 ) {
     let mut temp_counter = 0usize;
-    writeln!(out, "{} {{", emit_callback_signature(cb, program, opts)).unwrap();
+    emitln!(out, "{} {{", emit_callback_signature(cb, program, opts));
     if cb.captures.is_empty() {
-        writeln!(out, "    (void)__raw_env;").unwrap();
+        emitln!(out, "    (void)__raw_env;");
     } else {
-        writeln!(
+        emitln!(
             out,
             "    {0} *__env = ({0} *)__raw_env;",
             cb.env_c_type
-        )
-        .unwrap();
+        );
     }
     for (_, fname) in &cb.param_drop_flags {
-        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+        emitln!(out, "    _Bool {fname} = 1;");
     }
     emit_block(out, &cb.body, 1, program, &mut temp_counter, opts);
-    writeln!(out, "}}").unwrap();
+    emitln!(out, "}}");
+}
+
+pub(super) fn emit_lifted_closure_def(
+    out: &mut String,
+    cl: &IrLiftedClosure,
+    program: &IrProgram,
+    opts: CodegenOptions,
+) {
+    let mut temp_counter = 0usize;
+    let ret_c = c_type(cl.return_type, program);
+    let mut fn_params = vec!["void *__raw".to_string()];
+    for p in &cl.params {
+        if let IrParam::Value { mode, c_name, ty, .. } = p {
+            let pt = c_type(*ty, program);
+            if *mode == ParamMode::Mut {
+                fn_params.push(format!("{pt} *{c_name}"));
+            } else {
+                fn_params.push(format!("{pt} {c_name}"));
+            }
+        }
+    }
+    emitln!(
+        out,
+        "static {ret_c} {}({}) {{",
+        cl.fn_c_name,
+        fn_params.join(", ")
+    );
+    if cl.captures.is_empty() {
+        emitln!(out, "    (void)__raw;");
+    } else {
+        emitln!(out, "    {0} *__env = ({0} *)__raw;", cl.env_c_type);
+        for (local_c_name, field_name, ty) in &cl.captures {
+            let ct = c_type(*ty, program);
+            emitln!(out, "    {ct} {local_c_name} = __env->{field_name};");
+        }
+    }
+    for (_, fname) in &cl.param_drop_flags {
+        emitln!(out, "    _Bool {fname} = 1;");
+    }
+    emit_block(out, &cl.body, 1, program, &mut temp_counter, opts);
+    emitln!(out, "}}");
 }
 
 pub(super) fn emit_lifted_thread_def(
@@ -85,19 +126,19 @@ pub(super) fn emit_lifted_thread_def(
 ) {
     let mut temp_counter = 0usize;
     let st_c = &program.threads[th.thread_id.0].c_name;
-    writeln!(out, "static void *{}(void *__raw) {{", th.fn_c_name).unwrap();
-    writeln!(out, "    {0} *__env = ({0} *)__raw;", th.env_c_type).unwrap();
-    writeln!(out, "    noor_{st_c}_State *__st = __env->state;").unwrap();
+    emitln!(out, "static void *{}(void *__raw) {{", th.fn_c_name);
+    emitln!(out, "    {0} *__env = ({0} *)__raw;", th.env_c_type);
+    emitln!(out, "    noor_{st_c}_State *__st = __env->state;");
     if th.return_type == Type::Void {
-        writeln!(out, "    (void)__st;").unwrap();
+        emitln!(out, "    (void)__st;");
     }
     for (local_c_name, field_name, ty) in &th.captures {
         let ct = c_type(*ty, program);
-        writeln!(out, "    {ct} {local_c_name} = __env->{field_name};").unwrap();
+        emitln!(out, "    {ct} {local_c_name} = __env->{field_name};");
     }
-    writeln!(out, "    free(__env);").unwrap();
+    emitln!(out, "    free(__env);");
     for (_, fname) in &th.param_drop_flags {
-        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+        emitln!(out, "    _Bool {fname} = 1;");
     }
     emit_block_with_thread_ret(
         out,
@@ -108,8 +149,8 @@ pub(super) fn emit_lifted_thread_def(
         Some(th.return_type),
         opts,
     );
-    writeln!(out, "    return 0;").unwrap();
-    writeln!(out, "}}").unwrap();
+    emitln!(out, "    return 0;");
+    emitln!(out, "}}");
 }
 
 pub(super) fn emit_lifted_scope_spawn_def(
@@ -119,21 +160,21 @@ pub(super) fn emit_lifted_scope_spawn_def(
     opts: CodegenOptions,
 ) {
     let mut temp_counter = 0usize;
-    writeln!(out, "static void *{}(void *__raw) {{", sp.fn_c_name).unwrap();
+    emitln!(out, "static void *{}(void *__raw) {{", sp.fn_c_name);
     if sp.captures.is_empty() {
-        writeln!(out, "    (void)__raw;").unwrap();
+        emitln!(out, "    (void)__raw;");
     } else {
-        writeln!(out, "    {0} *__env = ({0} *)__raw;", sp.env_c_type).unwrap();
+        emitln!(out, "    {0} *__env = ({0} *)__raw;", sp.env_c_type);
         for (local_c_name, cap) in &sp.captures {
             if let IrCaptureKind::Value { ty, .. } = &cap.kind {
                 let ct = c_type(*ty, program);
-                writeln!(out, "    {ct} *{local_c_name} = __env->{};", cap.field_name).unwrap();
+                emitln!(out, "    {ct} *{local_c_name} = __env->{};", cap.field_name);
             }
         }
-        writeln!(out, "    free(__env);").unwrap();
+        emitln!(out, "    free(__env);");
     }
     for (_, fname) in &sp.param_drop_flags {
-        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+        emitln!(out, "    _Bool {fname} = 1;");
     }
     emit_block_with_thread_ret(
         out,
@@ -144,8 +185,8 @@ pub(super) fn emit_lifted_scope_spawn_def(
         Some(Type::Void),
         opts,
     );
-    writeln!(out, "    return 0;").unwrap();
-    writeln!(out, "}}").unwrap();
+    emitln!(out, "    return 0;");
+    emitln!(out, "}}");
 }
 
 pub(super) fn emit_signature(func: &IrFunction, program: &IrProgram, opts: CodegenOptions) -> String {
@@ -155,10 +196,19 @@ pub(super) fn emit_signature(func: &IrFunction, program: &IrProgram, opts: Codeg
     } else {
         func.params
             .iter()
-            .map(|p| match p {
+            .enumerate()
+            .map(|(idx, p)| match p {
                 IrParam::Value {
                     c_name, mode, ty, ..
                 } => {
+                    if *mode == ParamMode::Mut
+                        && let Type::List(lid) = ty
+                        && opt::is_slice_abi_param(&func.c_name, idx)
+                    {
+                        let elem_c = c_type(program.lists[lid.0].elem_ty, program);
+                        let restrict_kw = if opts.emit_restrict { "restrict " } else { "" };
+                        return format!("{elem_c} *{restrict_kw}{c_name}__data, long long {c_name}__len");
+                    }
                     let base = c_type(*ty, program);
                     match mode {
                         ParamMode::In | ParamMode::Move => format!("{base} {c_name}"),
@@ -180,20 +230,50 @@ pub(super) fn emit_signature(func: &IrFunction, program: &IrProgram, opts: Codeg
     format!("{ret} {}({params})", func.c_name)
 }
 
-pub(super) fn emit_function(out: &mut String, func: &IrFunction, program: &IrProgram, opts: CodegenOptions) {
+pub(super) fn emit_function(
+    out: &mut String,
+    func: &IrFunction,
+    program: &IrProgram,
+    opts: CodegenOptions,
+    non_resizing: Option<&std::collections::HashSet<String>>,
+) {
     let mut temp_counter = 0usize;
-    writeln!(out, "{} {{", emit_signature(func, program, opts)).unwrap();
-    for p in &func.params {
-        if let IrParam::Value { c_name, .. } = p
-            && c_name.starts_with("noor__") {
-                writeln!(out, "    (void){c_name};").unwrap();
+    emitln!(out, "{} {{", emit_signature(func, program, opts));
+    let mut cached_slices = std::collections::HashSet::new();
+    let restrict_kw = if opts.emit_restrict { "restrict " } else { "" };
+    for (idx, p) in func.params.iter().enumerate() {
+        if let IrParam::Value {
+            c_name, mode, ty, ..
+        } = p
+        {
+            if c_name.starts_with("noor__") {
+                emitln!(out, "    (void){c_name};");
+            } else if *mode == ParamMode::Mut
+                && matches!(ty, Type::List(_))
+                && opt::is_slice_abi_param(&func.c_name, idx)
+            {
+                emitln!(out, "    (void){c_name}__data; (void){c_name}__len;");
+                cached_slices.insert(c_name.clone());
+            } else if *mode == ParamMode::Mut
+                && let Type::List(lid) = ty
+                && non_resizing.is_some_and(|set| set.contains(c_name))
+            {
+                let elem_c = c_type(program.lists[lid.0].elem_ty, program);
+                emitln!(
+                    out,
+                    "    NOOR_UNUSED {elem_c} *{restrict_kw}{c_name}__data = {c_name}->data;"
+                );
+                emitln!(out, "    NOOR_UNUSED long long {c_name}__len = {c_name}->len;");
+                cached_slices.insert(c_name.clone());
             }
+        }
     }
     for (_, fname) in &func.param_drop_flags {
-        writeln!(out, "    _Bool {fname} = 1;").unwrap();
+        emitln!(out, "    _Bool {fname} = 1;");
     }
+    let _slice_guard = opt::enter_cached_slices(cached_slices);
     emit_block(out, &func.body, 1, program, &mut temp_counter, opts);
-    writeln!(out, "}}").unwrap();
+    emitln!(out, "}}");
 }
 
 pub(super) fn emit_drop_ptr(local_c_name: &str, path: &[String]) -> String {
@@ -241,12 +321,12 @@ pub(super) fn emit_block_with_thread_ret(
             } => {
                 let c_ty = c_type(*ty, program);
                 let val_c = emit_expr(value, program);
-                writeln!(out, "{pad}{c_ty} {c_name} = {val_c};").unwrap();
+                emitln!(out, "{pad}{c_ty} {c_name} = {val_c};");
                 if c_name.starts_with("noor__") {
-                    writeln!(out, "{pad}(void){c_name};").unwrap();
+                    emitln!(out, "{pad}(void){c_name};");
                 }
                 for (_, fname) in drop_flags {
-                    writeln!(out, "{pad}_Bool {fname} = 1;").unwrap();
+                    emitln!(out, "{pad}_Bool {fname} = 1;");
                 }
             }
             IrStmt::Assign {
@@ -275,10 +355,11 @@ pub(super) fn emit_block_with_thread_ret(
                     let ptr_c = emit_place_addr(target, program);
                     let val_c = emit_expr(value, program);
                     let helper = drop_fn_name(target.ty, program);
-                    writeln!(out, "{pad}{elem_c} *__noor_slot_{tmp_id} = {ptr_c};").unwrap();
-                    writeln!(out, "{pad}{elem_c} __noor_new_{tmp_id} = {val_c};").unwrap();
-                    writeln!(out, "{pad}{helper}(__noor_slot_{tmp_id});").unwrap();
-                    writeln!(out, "{pad}*__noor_slot_{tmp_id} = __noor_new_{tmp_id};").unwrap();
+                    emit!(out, "{pad}{elem_c} *__noor_slot_{tmp_id} = {ptr_c};
+{pad}{elem_c} __noor_new_{tmp_id} = {val_c};
+{pad}{helper}(__noor_slot_{tmp_id});
+{pad}*__noor_slot_{tmp_id} = __noor_new_{tmp_id};
+");
                 } else if *op != AssignOp::Assign && target.ty.is_int() {
                     let bin_op = match op {
                         AssignOp::AddAssign => BinaryOp::Add,
@@ -299,17 +380,17 @@ pub(super) fn emit_block_with_thread_ret(
                     let ptr_c = emit_place_addr(target, program);
                     let val_c = emit_expr(value, program);
                     let res_c = emit_safe_binary(bin_op, target.ty, &format!("*__noor_slot_{tmp_id}"), &val_c);
-                    writeln!(out, "{pad}{elem_c} *__noor_slot_{tmp_id} = {ptr_c};").unwrap();
-                    writeln!(out, "{pad}*__noor_slot_{tmp_id} = {res_c};").unwrap();
+                    emitln!(out, "{pad}{elem_c} *__noor_slot_{tmp_id} = {ptr_c};");
+                    emitln!(out, "{pad}*__noor_slot_{tmp_id} = {res_c};");
                 } else {
                     let target_c = emit_lvalue(target, program);
                     let val_c = emit_expr(value, program);
-                    writeln!(out, "{pad}{target_c} {op_c} {val_c};").unwrap();
+                    emitln!(out, "{pad}{target_c} {op_c} {val_c};");
                 }
             }
             IrStmt::SetDropFlag { flag_name, active } => {
                 let val = if *active { 1 } else { 0 };
-                writeln!(out, "{pad}{flag_name} = {val};").unwrap();
+                emitln!(out, "{pad}{flag_name} = {val};");
             }
             IrStmt::DropDirect {
                 local_c_name,
@@ -318,7 +399,7 @@ pub(super) fn emit_block_with_thread_ret(
             } => {
                 let helper = drop_fn_name(*ty, program);
                 let ptr = emit_drop_ptr(local_c_name, path);
-                writeln!(out, "{pad}{helper}({ptr});").unwrap();
+                emitln!(out, "{pad}{helper}({ptr});");
             }
             IrStmt::DropIfFlag {
                 flag_name,
@@ -328,9 +409,10 @@ pub(super) fn emit_block_with_thread_ret(
             } => {
                 let helper = drop_fn_name(*ty, program);
                 let ptr = emit_drop_ptr(local_c_name, path);
-                writeln!(out, "{pad}if ({flag_name}) {{").unwrap();
-                writeln!(out, "{pad}    {helper}({ptr});").unwrap();
-                writeln!(out, "{pad}}}").unwrap();
+                emit!(out, "{pad}if ({flag_name}) {{
+{pad}    {helper}({ptr});
+{pad}}}
+");
             }
             IrStmt::DropTemp { expr } => {
                 let tmp_id = *temp_counter;
@@ -338,15 +420,15 @@ pub(super) fn emit_block_with_thread_ret(
                 let c_ty = c_type(expr.ty, program);
                 let val_c = emit_expr(expr, program);
                 let helper = drop_fn_name(expr.ty, program);
-                writeln!(out, "{pad}{c_ty} __noor_tmp_{tmp_id} = {val_c};").unwrap();
-                writeln!(out, "{pad}{helper}(&__noor_tmp_{tmp_id});").unwrap();
+                emitln!(out, "{pad}{c_ty} __noor_tmp_{tmp_id} = {val_c};");
+                emitln!(out, "{pad}{helper}(&__noor_tmp_{tmp_id});");
             }
             IrStmt::Return { value: None, drops } => {
                 emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret, opts);
                 if thread_ret.is_some() {
-                    writeln!(out, "{pad}return 0;").unwrap();
+                    emitln!(out, "{pad}return 0;");
                 } else {
-                    writeln!(out, "{pad}return;").unwrap();
+                    emitln!(out, "{pad}return;");
                 }
             }
             IrStmt::Return {
@@ -358,20 +440,21 @@ pub(super) fn emit_block_with_thread_ret(
                     let tmp_id = *temp_counter;
                     *temp_counter += 1;
                     let c_ty = c_type(*ty, program);
-                    writeln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};").unwrap();
+                    emitln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};");
                     emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret, opts);
-                    writeln!(out, "{pad}__st->ret = __noor_ret_{tmp_id};").unwrap();
-                    writeln!(out, "{pad}__st->has_ret = 1;").unwrap();
-                    writeln!(out, "{pad}return 0;").unwrap();
+                    emit!(out, "{pad}__st->ret = __noor_ret_{tmp_id};
+{pad}__st->has_ret = 1;
+{pad}return 0;
+");
                 } else if drops.is_empty() {
-                    writeln!(out, "{pad}return {val_c};").unwrap();
+                    emitln!(out, "{pad}return {val_c};");
                 } else {
                     let tmp_id = *temp_counter;
                     *temp_counter += 1;
                     let c_ty = c_type(*ty, program);
-                    writeln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};").unwrap();
+                    emitln!(out, "{pad}{c_ty} __noor_ret_{tmp_id} = {val_c};");
                     emit_block_with_thread_ret(out, drops, indent, program, temp_counter, thread_ret, opts);
-                    writeln!(out, "{pad}return __noor_ret_{tmp_id};").unwrap();
+                    emitln!(out, "{pad}return __noor_ret_{tmp_id};");
                 }
             }
             IrStmt::If {
@@ -380,19 +463,38 @@ pub(super) fn emit_block_with_thread_ret(
                 else_body,
             } => {
                 let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
-                writeln!(out, "{pad}if ({cond_c}) {{").unwrap();
+                emitln!(out, "{pad}if ({cond_c}) {{");
                 emit_block_with_thread_ret(out, then_body, indent + 1, program, temp_counter, thread_ret, opts);
                 if let Some(eb) = else_body {
-                    writeln!(out, "{pad}}} else {{").unwrap();
+                    emitln!(out, "{pad}}} else {{");
                     emit_block_with_thread_ret(out, eb, indent + 1, program, temp_counter, thread_ret, opts);
                 }
-                writeln!(out, "{pad}}}").unwrap();
+                emitln!(out, "{pad}}}");
             }
             IrStmt::While { cond, body } => {
-                let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
-                writeln!(out, "{pad}while ({cond_c}) {{").unwrap();
-                emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
-                writeln!(out, "{pad}}}").unwrap();
+                if !opt::try_emit_hoisted_while(
+                    out,
+                    cond,
+                    body,
+                    indent,
+                    program,
+                    temp_counter,
+                    thread_ret,
+                    opts,
+                ) {
+                    let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
+                    emitln!(out, "{pad}while ({cond_c}) {{");
+                    emit_block_with_thread_ret(
+                        out,
+                        body,
+                        indent + 1,
+                        program,
+                        temp_counter,
+                        thread_ret,
+                        opts,
+                    );
+                    emitln!(out, "{pad}}}");
+                }
             }
             IrStmt::For {
                 var_c_name,
@@ -410,7 +512,7 @@ pub(super) fn emit_block_with_thread_ret(
 
                 let iter_ref = if *drop_temp_iter {
                     let iter_tmp = format!("__noor_iter_{loop_id}");
-                    writeln!(out, "{pad}{iter_c_ty} {iter_tmp} = {iter_expr_c};").unwrap();
+                    emitln!(out, "{pad}{iter_c_ty} {iter_tmp} = {iter_expr_c};");
                     iter_tmp
                 } else {
                     iter_expr_c
@@ -422,36 +524,27 @@ pub(super) fn emit_block_with_thread_ret(
                 } else {
                     "data"
                 };
-                writeln!(out, "{pad}long long __noor_len_{loop_id} = {iter_ref}.len;").unwrap();
-                writeln!(
-                    out,
-                    "{pad}{elem_c_ty} *__noor_data_{loop_id} = {iter_ref}.{data_field};"
-                )
-                .unwrap();
-                writeln!(
-                    out,
-                    "{pad}for (long long __noor_i_{loop_id} = 0LL; __noor_i_{loop_id} < __noor_len_{loop_id}; __noor_i_{loop_id}++) {{"
-                )
-                .unwrap();
+                emit!(out, "{pad}long long __noor_len_{loop_id} = {iter_ref}.len;
+{pad}{elem_c_ty} *__noor_data_{loop_id} = {iter_ref}.{data_field};
+{pad}for (long long __noor_i_{loop_id} = 0LL; __noor_i_{loop_id} < __noor_len_{loop_id}; __noor_i_{loop_id}++) {{
+");
                 let inner_pad = "    ".repeat(indent + 1);
                 if *mutable {
-                    writeln!(
+                    emitln!(
                         out,
                         "{inner_pad}{elem_c_ty} *{var_c_name} = &__noor_data_{loop_id}[__noor_i_{loop_id}];"
-                    )
-                    .unwrap();
+                    );
                 } else {
-                    writeln!(
+                    emitln!(
                         out,
                         "{inner_pad}{elem_c_ty} {var_c_name} = __noor_data_{loop_id}[__noor_i_{loop_id}];"
-                    )
-                    .unwrap();
+                    );
                 }
                 emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
-                writeln!(out, "{pad}}}").unwrap();
+                emitln!(out, "{pad}}}");
                 if *drop_temp_iter {
                     let helper = drop_fn_name(iter.ty, program);
-                    writeln!(out, "{pad}{helper}(&{iter_ref});").unwrap();
+                    emitln!(out, "{pad}{helper}(&{iter_ref});");
                 }
             }
             IrStmt::ForRange {
@@ -460,16 +553,29 @@ pub(super) fn emit_block_with_thread_ret(
                 end,
                 body,
             } => {
+                if opt::try_emit_hoisted_for_range(
+                    out,
+                    var_c_name,
+                    start,
+                    end,
+                    body,
+                    indent,
+                    program,
+                    temp_counter,
+                    thread_ret,
+                    opts,
+                ) {
+                    continue;
+                }
                 let loop_id = *temp_counter;
                 *temp_counter += 1;
                 let start_c = emit_expr(start, program);
                 let end_c = emit_expr(end, program);
-                writeln!(out, "{pad}long long __noor_end_{loop_id} = {end_c};").unwrap();
-                writeln!(
+                emitln!(out, "{pad}long long __noor_end_{loop_id} = {end_c};");
+                emitln!(
                     out,
                     "{pad}for (long long {var_c_name} = {start_c}; {var_c_name} < __noor_end_{loop_id}; {var_c_name}++) {{"
-                )
-                .unwrap();
+                );
                 emit_block_with_thread_ret(
                     out,
                     body,
@@ -479,7 +585,7 @@ pub(super) fn emit_block_with_thread_ret(
                     thread_ret,
                     opts,
                 );
-                writeln!(out, "{pad}}}").unwrap();
+                emitln!(out, "{pad}}}");
             }
             IrStmt::Match {
                 expr,
@@ -492,11 +598,12 @@ pub(super) fn emit_block_with_thread_ret(
                 let tmp_name = format!("__noor_match_{tmp_id}");
                 let scrut_ty = c_type(expr.ty, program);
                 let scrut_val = emit_expr(expr, program);
-                writeln!(out, "{pad}{scrut_ty} {tmp_name} = {scrut_val};").unwrap();
+                emitln!(out, "{pad}{scrut_ty} {tmp_name} = {scrut_val};");
 
                 let has_guards = arms.iter().any(|a| a.guard.is_some());
                 if has_guards {
                     let end_label = format!("__noor_match_end_{tmp_id}");
+                    let mut needs_end_label = false;
                     for arm in arms {
                         let mut conds = Vec::new();
                         let mut bindings = Vec::new();
@@ -512,19 +619,19 @@ pub(super) fn emit_block_with_thread_ret(
                         } else {
                             conds.join(" && ")
                         };
-                        writeln!(out, "{pad}if ({cond_str}) {{").unwrap();
+                        emitln!(out, "{pad}if ({cond_str}) {{");
                         let inner_pad = "    ".repeat(indent + 1);
                         for (var_c_name, var_ty, access_expr) in bindings {
                             let b_ty = c_type(var_ty, program);
-                            writeln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};")
-                                .unwrap();
+                            emitln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};");
                         }
+                        let arm_terminates = block_terminates(&arm.body);
                         if let Some(guard) = &arm.guard {
                             let g_c = emit_expr(guard, program);
-                            writeln!(out, "{inner_pad}if ({g_c}) {{").unwrap();
+                            emitln!(out, "{inner_pad}if ({g_c}) {{");
                             let body_pad = "    ".repeat(indent + 2);
                             for (_, fname) in &arm.arm_drop_flags {
-                                writeln!(out, "{body_pad}_Bool {fname} = 1;").unwrap();
+                                emitln!(out, "{body_pad}_Bool {fname} = 1;");
                             }
                             emit_block_with_thread_ret(
                                 out,
@@ -535,11 +642,14 @@ pub(super) fn emit_block_with_thread_ret(
                                 thread_ret,
                                 opts,
                             );
-                            writeln!(out, "{body_pad}goto {end_label};").unwrap();
-                            writeln!(out, "{inner_pad}}}").unwrap();
+                            if !arm_terminates {
+                                emitln!(out, "{body_pad}goto {end_label};");
+                                needs_end_label = true;
+                            }
+                            emitln!(out, "{inner_pad}}}");
                         } else {
                             for (_, fname) in &arm.arm_drop_flags {
-                                writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
+                                emitln!(out, "{inner_pad}_Bool {fname} = 1;");
                             }
                             emit_block_with_thread_ret(
                                 out,
@@ -550,12 +660,17 @@ pub(super) fn emit_block_with_thread_ret(
                                 thread_ret,
                                 opts,
                             );
-                            writeln!(out, "{inner_pad}goto {end_label};").unwrap();
+                            if !arm_terminates {
+                                emitln!(out, "{inner_pad}goto {end_label};");
+                                needs_end_label = true;
+                            }
                         }
-                        writeln!(out, "{pad}}}").unwrap();
+                        emitln!(out, "{pad}}}");
                     }
-                    writeln!(out, "{pad}abort(); __builtin_unreachable();").unwrap();
-                    writeln!(out, "{end_label}: (void)0;").unwrap();
+                    emitln!(out, "{pad}abort(); __builtin_unreachable();");
+                    if needs_end_label {
+                        emitln!(out, "{end_label}: (void)0;");
+                    }
                 } else {
                     let last_idx = arms.len().saturating_sub(1);
                     for (idx, arm) in arms.iter().enumerate() {
@@ -570,33 +685,32 @@ pub(super) fn emit_block_with_thread_ret(
                         );
 
                         if arms.len() == 1 {
-                            writeln!(out, "{pad}{{").unwrap();
+                            emitln!(out, "{pad}{{");
                         } else if idx == 0 {
                             let cond_str = if conds.is_empty() {
                                 "1".to_string()
                             } else {
                                 conds.join(" && ")
                             };
-                            writeln!(out, "{pad}if ({cond_str}) {{").unwrap();
+                            emitln!(out, "{pad}if ({cond_str}) {{");
                         } else if idx == last_idx {
-                            writeln!(out, "{pad}}} else {{").unwrap();
+                            emitln!(out, "{pad}}} else {{");
                         } else {
                             let cond_str = if conds.is_empty() {
                                 "1".to_string()
                             } else {
                                 conds.join(" && ")
                             };
-                            writeln!(out, "{pad}}} else if ({cond_str}) {{").unwrap();
+                            emitln!(out, "{pad}}} else if ({cond_str}) {{");
                         }
 
                         let inner_pad = "    ".repeat(indent + 1);
                         for (var_c_name, var_ty, access_expr) in bindings {
                             let b_ty = c_type(var_ty, program);
-                            writeln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};")
-                                .unwrap();
+                            emitln!(out, "{inner_pad}{b_ty} {var_c_name} = {access_expr};");
                         }
                         for (_, fname) in &arm.arm_drop_flags {
-                            writeln!(out, "{inner_pad}_Bool {fname} = 1;").unwrap();
+                            emitln!(out, "{inner_pad}_Bool {fname} = 1;");
                         }
                         emit_block_with_thread_ret(
                             out,
@@ -608,31 +722,32 @@ pub(super) fn emit_block_with_thread_ret(
                             opts,
                         );
                     }
-                    writeln!(out, "{pad}}}").unwrap();
+                    emitln!(out, "{pad}}}");
                 }
 
                 if *move_scrutinee && type_needs_drop(*scrutinee_ty, program) {
                     let helper = drop_fn_name(*scrutinee_ty, program);
-                    writeln!(out, "{pad}{helper}(&{tmp_name});").unwrap();
+                    emitln!(out, "{pad}{helper}(&{tmp_name});");
                 }
             }
             IrStmt::Break => {
-                writeln!(out, "{pad}break;").unwrap();
+                emitln!(out, "{pad}break;");
             }
             IrStmt::Continue => {
-                writeln!(out, "{pad}continue;").unwrap();
+                emitln!(out, "{pad}continue;");
             }
             IrStmt::Scope(body) => {
-                writeln!(out, "{pad}{{").unwrap();
+                emitln!(out, "{pad}{{");
                 emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
-                writeln!(out, "{pad}}}").unwrap();
+                emitln!(out, "{pad}}}");
             }
             IrStmt::SyncScope { scope_var, body } => {
-                writeln!(out, "{pad}NoorSyncScope {scope_var};").unwrap();
-                writeln!(out, "{pad}noor_sync_scope_init(&{scope_var});").unwrap();
-                writeln!(out, "{pad}{{").unwrap();
+                emit!(out, "{pad}NoorSyncScope {scope_var};
+{pad}noor_sync_scope_init(&{scope_var});
+{pad}{{
+");
                 emit_block_with_thread_ret(out, body, indent + 1, program, temp_counter, thread_ret, opts);
-                writeln!(out, "{pad}}}").unwrap();
+                emitln!(out, "{pad}}}");
             }
             IrStmt::SyncScopeSpawn {
                 scope_var,
@@ -641,26 +756,26 @@ pub(super) fn emit_block_with_thread_ret(
             } => {
                 let sp = &program.lifted_scope_spawns[*lifted_id];
                 if captures.is_empty() {
-                    writeln!(out, "{pad}noor_sync_scope_spawn(&{scope_var}, {}, 0);", sp.fn_c_name).unwrap();
+                    emitln!(out, "{pad}noor_sync_scope_spawn(&{scope_var}, {}, 0);", sp.fn_c_name);
                 } else {
                     let env_t = &sp.env_c_type;
                     let env_var = format!("__noor_senv_{}", *temp_counter);
                     *temp_counter += 1;
-                    writeln!(out, "{pad}{env_t} *{env_var} = ({env_t} *)malloc(sizeof({env_t}));").unwrap();
-                    writeln!(out, "{pad}if (NOOR_UNLIKELY(!{env_var})) noor_panic(\"out of memory\");").unwrap();
+                    emitln!(out, "{pad}{env_t} *{env_var} = ({env_t} *)malloc(sizeof({env_t}));");
+                    emitln!(out, "{pad}if (NOOR_UNLIKELY(!{env_var})) noor_panic(\"out of memory\");");
                     for cap in captures {
                         let addr = if cap.outer_is_mut_param {
                             cap.outer_c_name.clone()
                         } else {
                             format!("&{}", cap.outer_c_name)
                         };
-                        writeln!(out, "{pad}{env_var}->{} = {addr};", cap.field_name).unwrap();
+                        emitln!(out, "{pad}{env_var}->{} = {addr};", cap.field_name);
                     }
-                    writeln!(out, "{pad}noor_sync_scope_spawn(&{scope_var}, {}, {env_var});", sp.fn_c_name).unwrap();
+                    emitln!(out, "{pad}noor_sync_scope_spawn(&{scope_var}, {}, {env_var});", sp.fn_c_name);
                 }
             }
             IrStmt::SyncScopeJoin { scope_var } => {
-                writeln!(out, "{pad}noor_sync_scope_join(&{scope_var});").unwrap();
+                emitln!(out, "{pad}noor_sync_scope_join(&{scope_var});");
             }
             IrStmt::AsyncScope { .. }
             | IrStmt::AsyncScopeSpawn { .. }
@@ -670,15 +785,15 @@ pub(super) fn emit_block_with_thread_ret(
             IrStmt::Expr(expr) => {
                 let expr_c = emit_expr(expr, program);
                 if expr.ty == Type::Void {
-                    writeln!(out, "{pad}{expr_c};").unwrap();
+                    emitln!(out, "{pad}{expr_c};");
                 } else {
-                    writeln!(out, "{pad}(void){expr_c};").unwrap();
+                    emitln!(out, "{pad}(void){expr_c};");
                 }
             }
             IrStmt::Line(span) => {
                 if opts.debug_info && span.line > 0 {
                     let src_name = program.source_file.as_deref().unwrap_or("main.noor");
-                    writeln!(out, "#line {} {}", span.line, emit_c_string_literal(src_name)).unwrap();
+                    emitln!(out, "#line {} {}", span.line, emit_c_string_literal(src_name));
                 }
             }
         }
@@ -796,3 +911,22 @@ pub(super) fn collect_pattern_checks(
     }
 }
 
+
+fn block_terminates(stmts: &[IrStmt]) -> bool {
+    let Some(last) = stmts.last() else {
+        return false;
+    };
+    match last {
+        IrStmt::Return { .. } | IrStmt::Break | IrStmt::Continue => true,
+        IrStmt::Scope(inner) => block_terminates(inner),
+        IrStmt::If {
+            then_body,
+            else_body: Some(else_body),
+            ..
+        } => block_terminates(then_body) && block_terminates(else_body),
+        IrStmt::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| block_terminates(&a.body))
+        }
+        _ => false,
+    }
+}

@@ -55,8 +55,8 @@ impl Parser {
         } else {
             let tok = self.peek();
             Err(format!(
-                "line {}, col {}: expected {description}, found {:?}",
-                tok.line, tok.col, tok.kind
+                "line {}, col {}: expected {description}, found {}",
+                tok.line, tok.col, tok.kind.display_name()
             ))
         }
     }
@@ -75,7 +75,7 @@ impl Parser {
                 ))
             }
             other => Err(format!(
-                "line {}, col {}: expected {description}, found {:?}",
+                "line {}, col {}: expected {description}, found {}",
                 tok.line, tok.col, other
             )),
         }
@@ -112,7 +112,7 @@ impl Parser {
                 ref other => {
                     let tok = self.peek();
                     return Err(format!(
-                        "line {}, col {}: expected top-level 'import', 'extern', 'trait', 'struct', 'enum', 'impl', 'fun', or 'test', found {:?}",
+                        "line {}, col {}: expected top-level 'import', 'extern', 'trait', 'struct', 'enum', 'impl', 'fun', or 'test', found {}",
                         tok.line, tok.col, other
                     ));
                 }
@@ -129,6 +129,7 @@ impl Parser {
             impls,
             functions,
             tests,
+            module_files: Vec::new(),
         })
     }
 
@@ -170,7 +171,7 @@ impl Parser {
             other => {
                 let tok = self.peek();
                 return Err(format!(
-                    "line {}, col {}: expected test name string literal, found {:?}",
+                    "line {}, col {}: expected test name string literal, found {}",
                     tok.line, tok.col, other
                 ));
             }
@@ -646,7 +647,7 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RParen, "')'")?;
-            let return_type = if matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::Fun) {
+            let return_type = if matches!(self.peek().kind, TokenKind::Ident(_) | TokenKind::Fun | TokenKind::Dyn) {
                 Some(Box::new(self.parse_type_ref()?))
             } else {
                 None
@@ -656,6 +657,33 @@ impl Parser {
                     params,
                     return_type,
                 },
+                span,
+            });
+        }
+
+        if self.peek().kind == TokenKind::Dyn {
+            self.advance(); // consume 'dyn'
+            let (mut name, _) = self.expect_ident("trait name after 'dyn'")?;
+            if self.peek().kind == TokenKind::Dot {
+                self.advance();
+                let (member, _) = self.expect_ident("trait name after '.'")?;
+                name = format!("{name}.{member}");
+            }
+            let mut args = Vec::new();
+            if self.peek().kind == TokenKind::Less {
+                self.advance();
+                while !matches!(self.peek().kind, TokenKind::Greater | TokenKind::Eof) {
+                    args.push(self.parse_type_ref()?);
+                    if self.peek().kind == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::Greater, "'>'")?;
+            }
+            return Ok(TypeRef {
+                kind: TypeRefKind::DynTrait { name, args },
                 span,
             });
         }

@@ -391,3 +391,146 @@ fn cli_lsp_stdio_roundtrip() {
     assert!(stdout.contains("\"noor-lsp\""), "stdout: {stdout}");
     assert!(stdout.contains("\"diagnostics\":[]"), "expected clean diagnostics for std/json file, got: {stdout}");
 }
+
+#[test]
+fn cli_check_emit_c_and_json_diagnostics() {
+    let root = temp_dir("cli_check_emit_c");
+    let good = root.join("good.noor");
+    let bad = root.join("bad.noor");
+    fs::write(&good, "fun main() {\n    let x = 40 + 2;\n    println(x);\n}\n")
+        .expect("write good.noor");
+    fs::write(&bad, "fun main() {\n    let x: Int = \"oops\";\n    println(x);\n}\n")
+        .expect("write bad.noor");
+
+    // 1. `noor check` succeeds without creating `build/`
+    let chk = Command::new(noor_bin())
+        .args(["check", good.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor check");
+    assert!(chk.status.success(), "stderr: {}", String::from_utf8_lossy(&chk.stderr));
+    assert!(
+        String::from_utf8_lossy(&chk.stdout).contains("(ok)"),
+        "stdout: {}",
+        String::from_utf8_lossy(&chk.stdout)
+    );
+    assert!(!root.join("build").exists(), "`noor check` must not create build/");
+
+    // 2. `noor check --json` returns structured ok JSON
+    let chk_json = Command::new(noor_bin())
+        .args(["check", "--json", good.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor check --json");
+    assert!(chk_json.status.success());
+    let out_json = String::from_utf8_lossy(&chk_json.stdout);
+    assert!(out_json.contains("\"ok\":true"), "stdout: {out_json}");
+    assert!(out_json.contains("\"warnings\":0"), "stdout: {out_json}");
+
+    // 3. `noor check --json` on invalid file returns JSON error diagnostic on stderr
+    let bad_json = Command::new(noor_bin())
+        .args(["check", "--json", bad.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor check --json on bad file");
+    assert!(!bad_json.status.success());
+    let err_json = String::from_utf8_lossy(&bad_json.stderr);
+    assert!(err_json.contains("\"severity\":\"error\""), "stderr: {err_json}");
+    assert!(err_json.contains("\"line\":2"), "stderr: {err_json}");
+    assert!(err_json.contains("type mismatch"), "stderr: {err_json}");
+
+    // 4. `noor build --emit-c -` emits C to stdout without creating `build/`
+    let emit_stdout = Command::new(noor_bin())
+        .args(["build", "--emit-c", "-", good.to_str().unwrap()])
+        .current_dir(&root)
+        .output()
+        .expect("run noor build --emit-c -");
+    assert!(emit_stdout.status.success(), "stderr: {}", String::from_utf8_lossy(&emit_stdout.stderr));
+    let c_stdout = String::from_utf8_lossy(&emit_stdout.stdout);
+    assert!(c_stdout.contains("int main("), "expected C main in stdout");
+    assert!(!root.join("build").exists(), "`--emit-c -` must not create build/");
+
+    // 5. `noor build --emit-c=<path> --json` writes C file and skips compiling
+    let emitted_path = root.join("out_dir/generated.c");
+    let emit_file = Command::new(noor_bin())
+        .args([
+            "build",
+            &format!("--emit-c={}", emitted_path.display()),
+            "--json",
+            good.to_str().unwrap(),
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("run noor build --emit-c=<path>");
+    assert!(emit_file.status.success(), "stderr: {}", String::from_utf8_lossy(&emit_file.stderr));
+    let emit_json = String::from_utf8_lossy(&emit_file.stdout);
+    assert!(emit_json.contains("\"ok\":true"), "stdout: {emit_json}");
+    assert!(emit_json.contains("\"emitted_c\":"), "stdout: {emit_json}");
+    let written_c = fs::read_to_string(&emitted_path).expect("read emitted C");
+    assert!(written_c.contains("int main("));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cli_help_flag_and_test_filter() {
+    let bin = env!("CARGO_BIN_EXE_noor");
+
+    // 1. `--help`, `-h`, and `help` exit 0 and advertise `lsp` and `--filter`
+    for flag in ["--help", "-h", "help"] {
+        let out = Command::new(bin)
+            .arg(flag)
+            .output()
+            .expect("run noor --help");
+        assert!(
+            out.status.success(),
+            "noor {flag} should exit 0, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Usage:"), "missing Usage: in {stdout}");
+        assert!(stdout.contains("lsp"), "missing lsp in {stdout}");
+        assert!(stdout.contains("--filter"), "missing --filter in {stdout}");
+    }
+
+    // 2. `noor test --filter` runs only matching tests
+    let dir = std::env::temp_dir().join(format!("noor_test_filter_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let test_file = dir.join("sample.noor");
+    fs::write(
+        &test_file,
+        r#"
+test "alpha_math" {
+    assert(1 + 1 == 2);
+}
+
+test "beta_string" {
+    assert("hi".len() == 2);
+}
+
+test "alpha_extra" {
+    assert(2 * 3 == 6);
+}
+"#,
+    )
+    .expect("write sample.noor");
+
+    let out = Command::new(bin)
+        .current_dir(&dir)
+        .args(["test", "--filter", "alpha", "sample.noor"])
+        .output()
+        .expect("run noor test --filter");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "noor test --filter failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("test alpha_math ... ok"), "stdout: {stdout}");
+    assert!(stdout.contains("test alpha_extra ... ok"), "stdout: {stdout}");
+    assert!(!stdout.contains("beta_string"), "beta_string should be filtered out: {stdout}");
+    assert!(stdout.contains("2 passed; 0 failed; 1 filtered out"), "stdout: {stdout}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

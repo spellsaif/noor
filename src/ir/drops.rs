@@ -1,5 +1,16 @@
 use super::*;
 
+fn struct_field_ty(structs: &[MonoStructDef], sid: StructId, name: &str) -> Type {
+    structs[sid.0]
+        .fields
+        .iter()
+        .find(|f| f.name == name)
+        .expect("typechecked struct field")
+        .ty
+}
+
+
+
 impl<'a> LowerCtx<'a> {
     pub(super) fn extract_root_for_assign(&self, expr: &TypedExpr) -> Option<(LocalId, bool)> {
         match &expr.kind {
@@ -136,12 +147,7 @@ impl<'a> LowerCtx<'a> {
                 let Type::Struct(sid) = cur_ty else {
                     break;
                 };
-                cur_ty = self.structs[sid.0]
-                    .fields
-                    .iter()
-                    .find(|f| f.name == *seg)
-                    .unwrap()
-                    .ty;
+                cur_ty = struct_field_ty(self.structs, sid, seg);
             }
         }
 
@@ -258,12 +264,7 @@ impl<'a> LowerCtx<'a> {
                     unreachable!("Partial state only on structs");
                 };
                 for (fname, fstate) in fields.iter().rev() {
-                    let fty = self.structs[sid.0]
-                        .fields
-                        .iter()
-                        .find(|f| f.name == *fname)
-                        .unwrap()
-                        .ty;
+                    let fty = struct_field_ty(self.structs, sid, fname);
                     let mut fp = path.clone();
                     fp.push(fname.clone());
                     self.emit_drops_for_state(local, local_c_name, fp, fty, fstate, out);
@@ -315,7 +316,7 @@ pub(super) fn get_sub_state(state: &InitState, path: &[String]) -> InitState {
         InitState::Moved => InitState::Moved,
         InitState::MaybeMoved => InitState::MaybeMoved,
         InitState::Partial(fields) => {
-            let (_, sub) = fields.iter().find(|(n, _)| n == &path[0]).unwrap();
+            let (_, sub) = fields.iter().find(|(n, _)| n == &path[0]).expect("partial field state exists");
             get_sub_state(sub, &path[1..])
         }
     }
@@ -352,13 +353,8 @@ pub(super) fn mark_path_moved(
     let Type::Struct(sid) = ty else {
         unreachable!();
     };
-    let field_ty = structs[sid.0]
-        .fields
-        .iter()
-        .find(|f| f.name == path[0])
-        .unwrap()
-        .ty;
-    let (_, sub) = fields.iter_mut().find(|(n, _)| n == &path[0]).unwrap();
+    let field_ty = struct_field_ty(structs, sid, &path[0]);
+    let (_, sub) = fields.iter_mut().find(|(n, _)| n == &path[0]).expect("partial field state exists");
     mark_path_moved(sub, &path[1..], field_ty, structs);
 
     if fields.iter().all(|(_, s)| *s == InitState::Moved) {
@@ -382,13 +378,8 @@ pub(super) fn set_path_owned(
     let Type::Struct(sid) = ty else {
         unreachable!();
     };
-    let field_ty = structs[sid.0]
-        .fields
-        .iter()
-        .find(|f| f.name == path[0])
-        .unwrap()
-        .ty;
-    let (_, sub) = fields.iter_mut().find(|(n, _)| n == &path[0]).unwrap();
+    let field_ty = struct_field_ty(structs, sid, &path[0]);
+    let (_, sub) = fields.iter_mut().find(|(n, _)| n == &path[0]).expect("partial field state exists");
     set_path_owned(sub, &path[1..], field_ty, structs);
 
     if fields.iter().all(|(_, s)| *s == InitState::Owned) {
@@ -408,7 +399,7 @@ pub(super) fn merge_init_states(a: &InitState, b: &InitState) -> InitState {
                 .iter()
                 .map(|(n, sa)| {
                     let sb = match b {
-                        InitState::Partial(fb) => fb.iter().find(|(nb, _)| nb == n).unwrap().1.clone(),
+                        InitState::Partial(fb) => fb.iter().find(|(nb, _)| nb == n).expect("matching partial field").1.clone(),
                         other => other.clone(),
                     };
                     (n.clone(), merge_init_states(sa, &sb))
@@ -515,6 +506,20 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
     match &expr.kind {
         TypedExprKind::TryResult { .. } | TypedExprKind::TryOption { .. } => true,
         TypedExprKind::ListLit { items, .. } => items.iter().any(typed_expr_has_try),
+        TypedExprKind::DynMethodCall { receiver, args, .. } => {
+            typed_expr_has_try(receiver)
+                || args.iter().any(|a| match a {
+                    TypedCallArg::Value { expr, .. } => typed_expr_has_try(expr),
+                    TypedCallArg::Callback { .. } => false,
+                })
+        }
+        TypedExprKind::ClosureCall { callee, args, .. } => {
+            typed_expr_has_try(callee)
+                || args.iter().any(|a| match a {
+                    TypedCallArg::Value { expr, .. } => typed_expr_has_try(expr),
+                    TypedCallArg::Callback { .. } => false,
+                })
+        }
         TypedExprKind::Index { base, index } => {
             typed_expr_has_try(base) || typed_expr_has_try(index)
         }
@@ -535,101 +540,43 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
                         || !a.stmts.is_empty()
                 })
         }
-        TypedExprKind::StringConcat { left, right }
-        | TypedExprKind::Binary { left, right, .. }
+        TypedExprKind::Binary { left, right, .. }
         | TypedExprKind::NullCoalesce {
             expr: left,
             fallback: right,
             ..
-        } => {
-            typed_expr_has_try(left) || typed_expr_has_try(right)
-        }
-        TypedExprKind::StringLen { expr: e }
-        | TypedExprKind::StringTrim { s: e }
-        | TypedExprKind::ListLen { expr: e }
+        } => typed_expr_has_try(left) || typed_expr_has_try(right),
+        TypedExprKind::ListLen { expr: e }
         | TypedExprKind::ListPop { list: e, .. }
         | TypedExprKind::FieldAccess { base: e, .. }
         | TypedExprKind::Unary { expr: e, .. }
         | TypedExprKind::Cast { expr: e, .. }
         | TypedExprKind::Move { expr: e }
         | TypedExprKind::Clone { expr: e }
-        | TypedExprKind::SpanStart { expr: e }
-        | TypedExprKind::SpanLen { expr: e }
-        | TypedExprKind::ArenaBytesUsed { arena: e }
-        | TypedExprKind::PtrIsNull { ptr: e }
-        | TypedExprKind::PtrReadByte { ptr: e }
-        | TypedExprKind::PtrReadInt { ptr: e }
-        | TypedExprKind::PtrToString { ptr: e }
-        | TypedExprKind::IntToString { expr: e }
-        | TypedExprKind::UIntToString { expr: e }
-        | TypedExprKind::FloatToString { expr: e }
-        | TypedExprKind::BoolToString { expr: e }
-        | TypedExprKind::StringFromByte { byte: e }
-        | TypedExprKind::FileReadAll { file: e }
-        | TypedExprKind::FileReadLine { file: e, .. }
-        | TypedExprKind::FileFlush { file: e }
-        | TypedExprKind::FileClose { file: e }
-        | TypedExprKind::ReadFile { path: e, .. }
+        | TypedExprKind::DynCoerce { expr: e, .. }
+        | TypedExprKind::BoxDynNew { expr: e, .. }
         | TypedExprKind::Await { future: e, .. }
         | TypedExprKind::BlockOn { future: e, .. }
         | TypedExprKind::SpawnTask { future: e, .. }
         | TypedExprKind::SleepMs { ms: e, .. }
         | TypedExprKind::Print { arg: e }
         | TypedExprKind::Println { arg: e }
-        | TypedExprKind::Assert { cond: e, .. }
-        | TypedExprKind::AtomicIntNew { val: e }
-        | TypedExprKind::AtomicIntLoad { atom: e }
-        | TypedExprKind::AtomicBoolNew { val: e }
-        | TypedExprKind::AtomicBoolLoad { atom: e } => typed_expr_has_try(e),
-        TypedExprKind::StringByteAt { s: a, index: b }
-        | TypedExprKind::StringWithCstr { s: a, callback: b }
-        | TypedExprKind::PtrOffset { ptr: a, bytes: b }
-        | TypedExprKind::PtrWriteByte { ptr: a, byte: b }
-        | TypedExprKind::PtrWriteInt { ptr: a, val: b }
-        | TypedExprKind::PtrToStringLen { ptr: a, len: b }
-        | TypedExprKind::FileOpen { path: a, mode: b, .. }
-        | TypedExprKind::WriteFile { path: a, contents: b, .. }
-        | TypedExprKind::SpanNew { start: a, len: b }
+        | TypedExprKind::Assert { cond: e, .. } => typed_expr_has_try(e),
+        TypedExprKind::StringWithCstr { s: a, callback: b }
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
         | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
-        | TypedExprKind::StringSlice { s: a, span: b }
-        | TypedExprKind::StringTrySlice { s: a, span: b, .. }
         | TypedExprKind::ListTryGet { list: a, index: b, .. }
         | TypedExprKind::MapTryGet { map: a, key: b, .. }
         | TypedExprKind::PoolTryGet { pool: a, handle: b, .. }
-        | TypedExprKind::StringContains { s: a, arg: b }
-        | TypedExprKind::StringStartsWith { s: a, arg: b }
-        | TypedExprKind::StringCompare { s: a, arg: b }
-        | TypedExprKind::StringEndsWith { s: a, arg: b }
-        | TypedExprKind::StringSplit { s: a, arg: b, .. }
-        | TypedExprKind::AtomicIntStore { atom: a, val: b }
-        | TypedExprKind::AtomicIntSwap { atom: a, val: b }
-        | TypedExprKind::AtomicIntFetchAdd { atom: a, delta: b }
-        | TypedExprKind::AtomicIntFetchSub { atom: a, delta: b }
-        | TypedExprKind::AtomicBoolStore { atom: a, val: b }
-        | TypedExprKind::AtomicBoolSwap { atom: a, val: b }
         | TypedExprKind::ListWithSplitMut { list: a, mid: b, .. } => {
-            typed_expr_has_try(a) || typed_expr_has_try(b)
-        }
-        TypedExprKind::AtomicIntCmpExch {
-            atom: a,
-            expected: b,
-            desired: c,
-        }
-        | TypedExprKind::AtomicBoolCmpExch {
-            atom: a,
-            expected: b,
-            desired: c,
-        } => typed_expr_has_try(a) || typed_expr_has_try(b) || typed_expr_has_try(c),
-        TypedExprKind::FileWriteStr { file: a, s: b, .. } => {
             typed_expr_has_try(a) || typed_expr_has_try(b)
         }
         TypedExprKind::Call { args, .. } | TypedExprKind::CallbackCall { args, .. } => args
             .iter()
             .any(|a| matches!(a, TypedCallArg::Value { expr, .. } if typed_expr_has_try(expr))),
-        TypedExprKind::ExternCall { args, .. } | TypedExprKind::EnumLit { fields: args, .. } => {
-            args.iter().any(typed_expr_has_try)
-        }
+        TypedExprKind::BuiltinCall { args, .. }
+        | TypedExprKind::ExternCall { args, .. }
+        | TypedExprKind::EnumLit { fields: args, .. } => args.iter().any(typed_expr_has_try),
         TypedExprKind::StructLit { fields, .. } => fields.iter().any(|f| typed_expr_has_try(&f.value)),
         _ => false,
     }

@@ -32,13 +32,7 @@ fn var_expr(name: impl Into<String>, ty: Type) -> TypedExpr {
 }
 
 fn str_concat(left: TypedExpr, right: TypedExpr) -> TypedExpr {
-    TypedExpr {
-        kind: TypedExprKind::StringConcat {
-            left: Box::new(left),
-            right: Box::new(right),
-        },
-        ty: Type::String,
-    }
+    TypedExpr::builtin(BuiltinOp::StringConcat, vec![left, right], Type::String)
 }
 
 fn call_in1(c_callee: String, arg: TypedExpr, ret_ty: Type) -> TypedExpr {
@@ -52,6 +46,119 @@ fn call_in1(c_callee: String, arg: TypedExpr, ret_ty: Type) -> TypedExpr {
         },
         ty: ret_ty,
     }
+}
+
+
+fn ret(value: TypedExpr) -> TypedStmt {
+    TypedStmt::Return { value: Some(value) }
+}
+
+fn let_stmt(name: impl Into<String>, ty: Type, value: TypedExpr) -> TypedStmt {
+    TypedStmt::Let {
+        name: name.into(),
+        ty,
+        value,
+    }
+}
+
+fn bin_op(left: TypedExpr, op: BinaryOp, right: TypedExpr, ty: Type) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::Binary {
+            left: Box::new(left),
+            op,
+            right: Box::new(right),
+        },
+        ty,
+    }
+}
+
+fn cast_if_needed(expr: TypedExpr, target_ty: Type) -> TypedExpr {
+    if expr.ty == target_ty {
+        expr
+    } else {
+        TypedExpr {
+            kind: TypedExprKind::Cast {
+                expr: Box::new(expr),
+                target_ty,
+            },
+            ty: target_ty,
+        }
+    }
+}
+
+fn enum_lit(enum_id: EnumId, variant_idx: usize, fields: Vec<TypedExpr>, ty: Type) -> TypedExpr {
+    TypedExpr {
+        kind: TypedExprKind::EnumLit {
+            enum_id,
+            variant_idx,
+            fields,
+        },
+        ty,
+    }
+}
+
+fn match_guarded_variant_or_err(
+    expr: TypedExpr,
+    enum_id: EnumId,
+    variant_idx: usize,
+    bindings: Vec<TypedPattern>,
+    arm_body: Vec<TypedStmt>,
+    err_expr: TypedExpr,
+) -> Vec<TypedStmt> {
+    vec![
+        TypedStmt::Match {
+            expr,
+            arms: vec![
+                TypedMatchArm {
+                    pattern: TypedPattern::Variant {
+                        enum_id,
+                        variant_idx,
+                        bindings,
+                    },
+                    guard: Some(bool_lit(true)),
+                    body: arm_body,
+                },
+                TypedMatchArm {
+                    pattern: TypedPattern::Wildcard,
+                    guard: None,
+                    body: vec![ret(err_expr.clone())],
+                },
+            ],
+        },
+        ret(err_expr),
+    ]
+}
+
+fn match_variant_or_err(
+    expr: TypedExpr,
+    enum_id: EnumId,
+    variant_idx: usize,
+    bindings: Vec<TypedPattern>,
+    arm_body: Vec<TypedStmt>,
+    err_expr: TypedExpr,
+) -> Vec<TypedStmt> {
+    vec![
+        TypedStmt::Match {
+            expr,
+            arms: vec![
+                TypedMatchArm {
+                    pattern: TypedPattern::Variant {
+                        enum_id,
+                        variant_idx,
+                        bindings,
+                    },
+                    guard: None,
+                    body: arm_body,
+                },
+                TypedMatchArm {
+                    pattern: TypedPattern::Wildcard,
+                    guard: None,
+                    body: vec![ret(err_expr.clone())],
+                },
+            ],
+        },
+        ret(err_expr),
+    ]
 }
 
 struct JsonValueLayout {
@@ -205,82 +312,27 @@ impl<'a> MonoCtx<'a> {
         let v_var = var_expr("v", ty);
 
         match ty {
-            Type::Bool => Ok(vec![TypedStmt::Return {
-                value: Some(TypedExpr {
-                    kind: TypedExprKind::BoolToString {
-                        expr: Box::new(v_var),
-                    },
-                    ty: Type::String,
-                }),
-            }]),
+            Type::Bool => Ok(vec![ret(TypedExpr::builtin(BuiltinOp::BoolToString, vec![v_var], Type::String))]),
 
             Type::Int | Type::Int8 | Type::Int16 | Type::Int32 => {
-                let as_int = if ty == Type::Int {
-                    v_var
-                } else {
-                    TypedExpr {
-                        kind: TypedExprKind::Cast {
-                            expr: Box::new(v_var),
-                            target_ty: Type::Int,
-                        },
-                        ty: Type::Int,
-                    }
-                };
-                Ok(vec![TypedStmt::Return {
-                    value: Some(TypedExpr {
-                        kind: TypedExprKind::IntToString {
-                            expr: Box::new(as_int),
-                        },
-                        ty: Type::String,
-                    }),
-                }])
+                let as_int = cast_if_needed(v_var, Type::Int);
+                Ok(vec![ret(TypedExpr::builtin(BuiltinOp::IntToString, vec![as_int], Type::String))])
             }
 
             Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => {
-                let as_u64 = if ty == Type::UInt64 {
-                    v_var
-                } else {
-                    TypedExpr {
-                        kind: TypedExprKind::Cast {
-                            expr: Box::new(v_var),
-                            target_ty: Type::UInt64,
-                        },
-                        ty: Type::UInt64,
-                    }
-                };
-                Ok(vec![TypedStmt::Return {
-                    value: Some(TypedExpr {
-                        kind: TypedExprKind::UIntToString {
-                            expr: Box::new(as_u64),
-                        },
-                        ty: Type::String,
-                    }),
-                }])
+                let as_u64 = cast_if_needed(v_var, Type::UInt64);
+                Ok(vec![ret(TypedExpr::builtin(BuiltinOp::UIntToString, vec![as_u64], Type::String))])
             }
 
             Type::Float | Type::Float32 => {
-                let as_f64 = if ty == Type::Float {
-                    v_var
-                } else {
-                    TypedExpr {
-                        kind: TypedExprKind::Cast {
-                            expr: Box::new(v_var),
-                            target_ty: Type::Float,
-                        },
-                        ty: Type::Float,
-                    }
-                };
+                let as_f64 = cast_if_needed(v_var, Type::Float);
                 let fmt_fn = self.find_json_helper("format_json_float", span)?;
-                Ok(vec![TypedStmt::Return {
-                    value: Some(call_in1(fmt_fn, as_f64, Type::String)),
-                }])
+                Ok(vec![ret(call_in1(fmt_fn, as_f64, Type::String))])
             }
 
             Type::String => {
                 let esc_fn = self.find_json_helper("escape_json_str", span)?;
-                Ok(vec![TypedStmt::Return {
-                    value: Some(call_in1(esc_fn, v_var, Type::String)),
-                }])
+                Ok(vec![ret(call_in1(esc_fn, v_var, Type::String))])
             }
 
             Type::List(lid) => {
@@ -302,16 +354,8 @@ impl<'a> MonoCtx<'a> {
                 let encoded_elem = call_in1(elem_enc, elem_access, Type::String);
 
                 Ok(vec![
-                    TypedStmt::Let {
-                        name: "out".to_string(),
-                        ty: Type::String,
-                        value: str_lit("["),
-                    },
-                    TypedStmt::Let {
-                        name: "n".to_string(),
-                        ty: Type::Int,
-                        value: list_len,
-                    },
+                    let_stmt("out", Type::String, str_lit("[")),
+                    let_stmt("n", Type::Int, list_len),
                     TypedStmt::ForRange {
                         mutable: false,
                         var_name: "i".to_string(),
@@ -341,19 +385,13 @@ impl<'a> MonoCtx<'a> {
                             },
                         ],
                     },
-                    TypedStmt::Return {
-                        value: Some(str_concat(var_expr("out", Type::String), str_lit("]"))),
-                    },
+                    ret(str_concat(var_expr("out", Type::String), str_lit("]"))),
                 ])
             }
 
             Type::Struct(sid) => {
                 let fields = self.mono_structs[sid.0].fields.clone();
-                let mut stmts = vec![TypedStmt::Let {
-                    name: "out".to_string(),
-                    ty: Type::String,
-                    value: str_lit("{"),
-                }];
+                let mut stmts = vec![let_stmt("out", Type::String, str_lit("{"))];
                 for (i, field) in fields.iter().enumerate() {
                     let fname = &field.name;
                     let fty = &field.ty;
@@ -380,18 +418,14 @@ impl<'a> MonoCtx<'a> {
                         ),
                     });
                 }
-                stmts.push(TypedStmt::Return {
-                    value: Some(str_concat(var_expr("out", Type::String), str_lit("}"))),
-                });
+                stmts.push(ret(str_concat(var_expr("out", Type::String), str_lit("}"))));
                 Ok(stmts)
             }
 
             Type::Enum(eid) => {
                 if self.is_json_value_enum(eid) {
                     let stringify_fn = self.find_json_helper("stringify", span)?;
-                    return Ok(vec![TypedStmt::Return {
-                        value: Some(call_in1(stringify_fn, v_var, Type::String)),
-                    }]);
+                    return Ok(vec![ret(call_in1(stringify_fn, v_var, Type::String))]);
                 }
 
                 if let Some(inner_ty) = self.option_inner_type(eid) {
@@ -413,9 +447,7 @@ impl<'a> MonoCtx<'a> {
                                     },
                                     // Borrowing guard ensures zero-clone borrow of `inner` from `in v`.
                                     guard: Some(bool_lit(true)),
-                                    body: vec![TypedStmt::Return {
-                                        value: Some(encoded_inner),
-                                    }],
+                                    body: vec![ret(encoded_inner)],
                                 },
                                 TypedMatchArm {
                                     pattern: TypedPattern::Variant {
@@ -424,15 +456,11 @@ impl<'a> MonoCtx<'a> {
                                         bindings: Vec::new(),
                                     },
                                     guard: None,
-                                    body: vec![TypedStmt::Return {
-                                        value: Some(str_lit("null")),
-                                    }],
+                                    body: vec![ret(str_lit("null"))],
                                 },
                             ],
                         },
-                        TypedStmt::Return {
-                            value: Some(str_lit("null")),
-                        },
+                        ret(str_lit("null")),
                     ]);
                 }
 
@@ -448,16 +476,12 @@ impl<'a> MonoCtx<'a> {
                                 bindings: Vec::new(),
                             },
                             guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(str_lit(format!("\"{}\"", var.name))),
-                            }],
+                            body: vec![ret(str_lit(format!("\"{}\"", var.name)))],
                         });
                     }
                     return Ok(vec![
                         TypedStmt::Match { expr: v_var, arms },
-                        TypedStmt::Return {
-                            value: Some(str_lit("null")),
-                        },
+                        ret(str_lit("null")),
                     ]);
                 }
 
@@ -533,87 +557,27 @@ impl<'a> MonoCtx<'a> {
         let jv_var = var_expr("jv", jv_ty);
         let res_ty = Type::Enum(res_eid);
 
-        let mk_ok = |val: TypedExpr| TypedExpr {
-            kind: TypedExprKind::EnumLit {
-                enum_id: res_eid,
-                variant_idx: 0,
-                fields: vec![val],
-            },
-            ty: res_ty,
-        };
-        let mk_err = |msg: &str| TypedExpr {
-            kind: TypedExprKind::EnumLit {
-                enum_id: res_eid,
-                variant_idx: 1,
-                fields: vec![str_lit(msg)],
-            },
-            ty: res_ty,
-        };
+        let mk_ok = |val: TypedExpr| enum_lit(res_eid, 0, vec![val], res_ty);
+        let mk_err = |msg: &str| enum_lit(res_eid, 1, vec![str_lit(msg)], res_ty);
 
         match ty {
-            Type::Bool => Ok(vec![
-                TypedStmt::Match {
-                    expr: jv_var,
-                    arms: vec![
-                        TypedMatchArm {
-                            pattern: TypedPattern::Variant {
-                                enum_id: layout.enum_id,
-                                variant_idx: layout.bool_idx,
-                                bindings: vec![TypedPattern::Binding {
-                                    name: "b".to_string(),
-                                    ty: Type::Bool,
-                                }],
-                            },
-                            guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_ok(var_expr("b", Type::Bool))),
-                            }],
-                        },
-                        TypedMatchArm {
-                            pattern: TypedPattern::Wildcard,
-                            guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_err("expected JSON Bool")),
-                            }],
-                        },
-                    ],
-                },
-                TypedStmt::Return {
-                    value: Some(mk_err("expected JSON Bool")),
-                },
-            ]),
+            Type::Bool => Ok(match_variant_or_err(
+                jv_var,
+                layout.enum_id,
+                layout.bool_idx,
+                vec![TypedPattern::Binding { name: "b".to_string(), ty: Type::Bool }],
+                vec![ret(mk_ok(var_expr("b", Type::Bool)))],
+                mk_err("expected JSON Bool"),
+            )),
 
-            Type::Int => Ok(vec![
-                TypedStmt::Match {
-                    expr: jv_var,
-                    arms: vec![
-                        TypedMatchArm {
-                            pattern: TypedPattern::Variant {
-                                enum_id: layout.enum_id,
-                                variant_idx: layout.int_idx,
-                                bindings: vec![TypedPattern::Binding {
-                                    name: "n".to_string(),
-                                    ty: Type::Int,
-                                }],
-                            },
-                            guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_ok(var_expr("n", Type::Int))),
-                            }],
-                        },
-                        TypedMatchArm {
-                            pattern: TypedPattern::Wildcard,
-                            guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_err("expected JSON Int")),
-                            }],
-                        },
-                    ],
-                },
-                TypedStmt::Return {
-                    value: Some(mk_err("expected JSON Int")),
-                },
-            ]),
+            Type::Int => Ok(match_variant_or_err(
+                jv_var,
+                layout.enum_id,
+                layout.int_idx,
+                vec![TypedPattern::Binding { name: "n".to_string(), ty: Type::Int }],
+                vec![ret(mk_ok(var_expr("n", Type::Int)))],
+                mk_err("expected JSON Int"),
+            )),
 
             Type::Int8
             | Type::Int16
@@ -638,30 +602,10 @@ impl<'a> MonoCtx<'a> {
                 let range_msg = format!("JSON integer out of range for {ty_name}");
                 let type_msg = format!("expected JSON integer for {ty_name}");
 
-                let low_check = TypedExpr {
-                    kind: TypedExprKind::Binary {
-                        left: Box::new(var_expr("n", Type::Int)),
-                        op: BinaryOp::Lt,
-                        right: Box::new(int_lit(min_v)),
-                    },
-                    ty: Type::Bool,
-                };
+                let low_check = bin_op(var_expr("n", Type::Int), BinaryOp::Lt, int_lit(min_v), Type::Bool);
                 let cond = if let Some(max_v) = max_v_opt {
-                    TypedExpr {
-                        kind: TypedExprKind::Binary {
-                            left: Box::new(low_check),
-                            op: BinaryOp::Or,
-                            right: Box::new(TypedExpr {
-                                kind: TypedExprKind::Binary {
-                                    left: Box::new(var_expr("n", Type::Int)),
-                                    op: BinaryOp::Gt,
-                                    right: Box::new(int_lit(max_v)),
-                                },
-                                ty: Type::Bool,
-                            }),
-                        },
-                        ty: Type::Bool,
-                    }
+                    let hi_check = bin_op(var_expr("n", Type::Int), BinaryOp::Gt, int_lit(max_v), Type::Bool);
+                    bin_op(low_check, BinaryOp::Or, hi_check, Type::Bool)
                 } else {
                     low_check
                 };
@@ -691,28 +635,20 @@ impl<'a> MonoCtx<'a> {
                                 body: vec![
                                     TypedStmt::If {
                                         cond,
-                                        then_body: vec![TypedStmt::Return {
-                                            value: Some(mk_err(&range_msg)),
-                                        }],
+                                        then_body: vec![ret(mk_err(&range_msg))],
                                         else_body: None,
                                     },
-                                    TypedStmt::Return {
-                                        value: Some(mk_ok(cast_expr)),
-                                    },
+                                    ret(mk_ok(cast_expr)),
                                 ],
                             },
                             TypedMatchArm {
                                 pattern: TypedPattern::Wildcard,
                                 guard: None,
-                                body: vec![TypedStmt::Return {
-                                    value: Some(mk_err(&type_msg)),
-                                }],
+                                body: vec![ret(mk_err(&type_msg))],
                             },
                         ],
                     },
-                    TypedStmt::Return {
-                        value: Some(mk_err(&type_msg)),
-                    },
+                    ret(mk_err(&type_msg)),
                 ])
             }
 
@@ -749,9 +685,7 @@ impl<'a> MonoCtx<'a> {
                                     }],
                                 },
                                 guard: None,
-                                body: vec![TypedStmt::Return {
-                                    value: Some(mk_ok(from_float)),
-                                }],
+                                body: vec![ret(mk_ok(from_float))],
                             },
                             TypedMatchArm {
                                 pattern: TypedPattern::Variant {
@@ -763,22 +697,16 @@ impl<'a> MonoCtx<'a> {
                                     }],
                                 },
                                 guard: None,
-                                body: vec![TypedStmt::Return {
-                                    value: Some(mk_ok(from_int)),
-                                }],
+                                body: vec![ret(mk_ok(from_int))],
                             },
                             TypedMatchArm {
                                 pattern: TypedPattern::Wildcard,
                                 guard: None,
-                                body: vec![TypedStmt::Return {
-                                    value: Some(mk_err("expected JSON number for Float")),
-                                }],
+                                body: vec![ret(mk_err("expected JSON number for Float"))],
                             },
                         ],
                     },
-                    TypedStmt::Return {
-                        value: Some(mk_err("expected JSON number for Float")),
-                    },
+                    ret(mk_err("expected JSON number for Float")),
                 ])
             }
 
@@ -796,27 +724,21 @@ impl<'a> MonoCtx<'a> {
                                 }],
                             },
                             guard: Some(bool_lit(true)),
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_ok(TypedExpr {
+                            body: vec![ret(mk_ok(TypedExpr {
                                     kind: TypedExprKind::Clone {
                                         expr: Box::new(var_expr("s", Type::String)),
                                     },
                                     ty: Type::String,
-                                })),
-                            }],
+                                }))],
                         },
                         TypedMatchArm {
                             pattern: TypedPattern::Wildcard,
                             guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_err("expected JSON String")),
-                            }],
+                            body: vec![ret(mk_err("expected JSON String"))],
                         },
                     ],
                 },
-                TypedStmt::Return {
-                    value: Some(mk_err("expected JSON String")),
-                },
+                ret(mk_err("expected JSON String")),
             ]),
 
             Type::List(lid) => {
@@ -865,10 +787,10 @@ impl<'a> MonoCtx<'a> {
                                             ty,
                                         },
                                     },
-                                    TypedStmt::Let {
-                                        name: "n".to_string(),
-                                        ty: Type::Int,
-                                        value: TypedExpr {
+                                    let_stmt(
+                                        "n",
+                                        Type::Int,
+                                        TypedExpr {
                                             kind: TypedExprKind::ListLen {
                                                 expr: Box::new(var_expr(
                                                     "items",
@@ -877,7 +799,7 @@ impl<'a> MonoCtx<'a> {
                                             },
                                             ty: Type::Int,
                                         },
-                                    },
+                                    ),
                                     TypedStmt::ForRange {
                                         mutable: false,
                                         var_name: "i".to_string(),
@@ -891,23 +813,17 @@ impl<'a> MonoCtx<'a> {
                                             ty: Type::Void,
                                         })],
                                     },
-                                    TypedStmt::Return {
-                                        value: Some(mk_ok(var_expr("out", ty))),
-                                    },
+                                    ret(mk_ok(var_expr("out", ty))),
                                 ],
                             },
                             TypedMatchArm {
                                 pattern: TypedPattern::Wildcard,
                                 guard: None,
-                                body: vec![TypedStmt::Return {
-                                    value: Some(mk_err("expected JSON Array")),
-                                }],
+                                body: vec![ret(mk_err("expected JSON Array"))],
                             },
                         ],
                     },
-                    TypedStmt::Return {
-                        value: Some(mk_err("expected JSON Array")),
-                    },
+                    ret(mk_err("expected JSON Array")),
                 ])
             }
 
@@ -916,16 +832,16 @@ impl<'a> MonoCtx<'a> {
                 let fields = self.mono_structs[sid.0].fields.clone();
                 let expected_obj_msg = format!("expected JSON Object for struct '{struct_name}'");
 
-                let mut arm_body = vec![TypedStmt::Let {
-                    name: "flen".to_string(),
-                    ty: Type::Int,
-                    value: TypedExpr {
+                let mut arm_body = vec![let_stmt(
+                    "flen",
+                    Type::Int,
+                    TypedExpr {
                         kind: TypedExprKind::ListLen {
                             expr: Box::new(var_expr("fields", layout.object_list_ty)),
                         },
                         ty: Type::Int,
                     },
-                }];
+                )];
 
                 let mut field_inits = Vec::with_capacity(fields.len());
 
@@ -1011,28 +927,14 @@ impl<'a> MonoCtx<'a> {
                     if let Type::Enum(opt_eid) = *fty
                         && self.option_inner_type(opt_eid).is_some()
                     {
-                        let none_expr = TypedExpr {
-                            kind: TypedExprKind::EnumLit {
-                                enum_id: opt_eid,
-                                variant_idx: 1,
-                                fields: Vec::new(),
-                            },
-                            ty: *fty,
-                        };
+                        let none_expr = enum_lit(opt_eid, 1, Vec::new(), *fty);
                         arm_body.push(TypedStmt::Let {
                             name: val_var.clone(),
                             ty: *fty,
                             value: none_expr,
                         });
                         arm_body.push(TypedStmt::If {
-                            cond: TypedExpr {
-                                kind: TypedExprKind::Binary {
-                                    left: Box::new(var_expr(idx_var, Type::Int)),
-                                    op: BinaryOp::Gte,
-                                    right: Box::new(int_lit(0)),
-                                },
-                                ty: Type::Bool,
-                            },
+                            cond: bin_op(var_expr(idx_var, Type::Int), BinaryOp::Gte, int_lit(0), Type::Bool),
                             then_body: vec![TypedStmt::Assign {
                                 target: var_expr(val_var.clone(), *fty),
                                 op: AssignOp::Assign,
@@ -1044,17 +946,8 @@ impl<'a> MonoCtx<'a> {
                         let missing_msg =
                             format!("missing required field '{fname}' for struct '{struct_name}'");
                         arm_body.push(TypedStmt::If {
-                            cond: TypedExpr {
-                                kind: TypedExprKind::Binary {
-                                    left: Box::new(var_expr(idx_var, Type::Int)),
-                                    op: BinaryOp::Lt,
-                                    right: Box::new(int_lit(0)),
-                                },
-                                ty: Type::Bool,
-                            },
-                            then_body: vec![TypedStmt::Return {
-                                value: Some(mk_err(&missing_msg)),
-                            }],
+                            cond: bin_op(var_expr(idx_var, Type::Int), BinaryOp::Lt, int_lit(0), Type::Bool),
+                            then_body: vec![ret(mk_err(&missing_msg))],
                             else_body: None,
                         });
                         arm_body.push(TypedStmt::Let {
@@ -1070,70 +963,41 @@ impl<'a> MonoCtx<'a> {
                     });
                 }
 
-                arm_body.push(TypedStmt::Return {
-                    value: Some(mk_ok(TypedExpr {
+                arm_body.push(ret(mk_ok(TypedExpr {
                         kind: TypedExprKind::StructLit {
                             struct_id: sid,
                             fields: field_inits,
                         },
                         ty,
-                    })),
-                });
+                    })));
 
-                Ok(vec![
-                    TypedStmt::Match {
-                        expr: jv_var,
-                        arms: vec![
-                            TypedMatchArm {
-                                pattern: TypedPattern::Variant {
-                                    enum_id: layout.enum_id,
-                                    variant_idx: layout.object_idx,
-                                    bindings: vec![TypedPattern::Binding {
-                                        name: "fields".to_string(),
-                                        ty: layout.object_list_ty,
-                                    }],
-                                },
-                                guard: Some(bool_lit(true)),
-                                body: arm_body,
-                            },
-                            TypedMatchArm {
-                                pattern: TypedPattern::Wildcard,
-                                guard: None,
-                                body: vec![TypedStmt::Return {
-                                    value: Some(mk_err(&expected_obj_msg)),
-                                }],
-                            },
-                        ],
-                    },
-                    TypedStmt::Return {
-                        value: Some(mk_err(&expected_obj_msg)),
-                    },
-                ])
+                Ok(match_guarded_variant_or_err(
+                    jv_var,
+                    layout.enum_id,
+                    layout.object_idx,
+                    vec![TypedPattern::Binding {
+                        name: "fields".to_string(),
+                        ty: layout.object_list_ty,
+                    }],
+                    arm_body,
+                    mk_err(&expected_obj_msg),
+                ))
             }
 
             Type::Enum(eid) => {
                 if eid == layout.enum_id {
-                    return Ok(vec![TypedStmt::Return {
-                        value: Some(mk_ok(TypedExpr {
+                    return Ok(vec![ret(mk_ok(TypedExpr {
                             kind: TypedExprKind::Clone {
                                 expr: Box::new(jv_var),
                             },
                             ty,
-                        })),
-                    }]);
+                        }))]);
                 }
 
                 if let Some(inner_ty) = self.option_inner_type(eid) {
                     let (inner_dec, inner_res_eid) =
                         self.ensure_json_decoder(inner_ty, json_val_eid, span)?;
-                    let none_expr = TypedExpr {
-                        kind: TypedExprKind::EnumLit {
-                            enum_id: eid,
-                            variant_idx: 1,
-                            fields: Vec::new(),
-                        },
-                        ty,
-                    };
+                    let none_expr = enum_lit(eid, 1, Vec::new(), ty);
                     let dec_call = call_in1(inner_dec, jv_var.clone(), Type::Enum(inner_res_eid));
                     let try_inner = TypedExpr {
                         kind: TypedExprKind::TryResult {
@@ -1145,14 +1009,7 @@ impl<'a> MonoCtx<'a> {
                         },
                         ty: inner_ty,
                     };
-                    let some_expr = TypedExpr {
-                        kind: TypedExprKind::EnumLit {
-                            enum_id: eid,
-                            variant_idx: 0,
-                            fields: vec![var_expr("val", inner_ty)],
-                        },
-                        ty,
-                    };
+                    let some_expr = enum_lit(eid, 0, vec![var_expr("val", inner_ty)], ty);
                     return Ok(vec![
                         TypedStmt::Match {
                             expr: jv_var,
@@ -1164,29 +1021,19 @@ impl<'a> MonoCtx<'a> {
                                         bindings: Vec::new(),
                                     },
                                     guard: None,
-                                    body: vec![TypedStmt::Return {
-                                        value: Some(mk_ok(none_expr)),
-                                    }],
+                                    body: vec![ret(mk_ok(none_expr))],
                                 },
                                 TypedMatchArm {
                                     pattern: TypedPattern::Wildcard,
                                     guard: None,
                                     body: vec![
-                                        TypedStmt::Let {
-                                            name: "val".to_string(),
-                                            ty: inner_ty,
-                                            value: try_inner,
-                                        },
-                                        TypedStmt::Return {
-                                            value: Some(mk_ok(some_expr)),
-                                        },
+                                        let_stmt("val", inner_ty, try_inner),
+                                        ret(mk_ok(some_expr)),
                                     ],
                                 },
                             ],
                         },
-                        TypedStmt::Return {
-                            value: Some(mk_err("unexpected JSON value")),
-                        },
+                        ret(mk_err("unexpected JSON value")),
                     ]);
                 }
 
@@ -1201,58 +1048,29 @@ impl<'a> MonoCtx<'a> {
                         str_arms.push(TypedMatchArm {
                             pattern: TypedPattern::String(var.name.clone()),
                             guard: None,
-                            body: vec![TypedStmt::Return {
-                                value: Some(mk_ok(TypedExpr {
-                                    kind: TypedExprKind::EnumLit {
-                                        enum_id: eid,
-                                        variant_idx: v_idx,
-                                        fields: Vec::new(),
-                                    },
-                                    ty,
-                                })),
-                            }],
+                            body: vec![ret(mk_ok(enum_lit(eid, v_idx, Vec::new(), ty)))],
                         });
                     }
                     str_arms.push(TypedMatchArm {
                         pattern: TypedPattern::Wildcard,
                         guard: None,
-                        body: vec![TypedStmt::Return {
-                            value: Some(mk_err(&unknown_msg)),
-                        }],
+                        body: vec![ret(mk_err(&unknown_msg))],
                     });
 
-                    return Ok(vec![
-                        TypedStmt::Match {
-                            expr: jv_var,
-                            arms: vec![
-                                TypedMatchArm {
-                                    pattern: TypedPattern::Variant {
-                                        enum_id: layout.enum_id,
-                                        variant_idx: layout.str_idx,
-                                        bindings: vec![TypedPattern::Binding {
-                                            name: "s".to_string(),
-                                            ty: Type::String,
-                                        }],
-                                    },
-                                    guard: Some(bool_lit(true)),
-                                    body: vec![TypedStmt::Match {
-                                        expr: var_expr("s", Type::String),
-                                        arms: str_arms,
-                                    }],
-                                },
-                                TypedMatchArm {
-                                    pattern: TypedPattern::Wildcard,
-                                    guard: None,
-                                    body: vec![TypedStmt::Return {
-                                        value: Some(mk_err(&expected_str_msg)),
-                                    }],
-                                },
-                            ],
-                        },
-                        TypedStmt::Return {
-                            value: Some(mk_err(&expected_str_msg)),
-                        },
-                    ]);
+                    return Ok(match_guarded_variant_or_err(
+                        jv_var,
+                        layout.enum_id,
+                        layout.str_idx,
+                        vec![TypedPattern::Binding {
+                            name: "s".to_string(),
+                            ty: Type::String,
+                        }],
+                        vec![TypedStmt::Match {
+                            expr: var_expr("s", Type::String),
+                            arms: str_arms,
+                        }],
+                        mk_err(&expected_str_msg),
+                    ));
                 }
 
                 Err(err(

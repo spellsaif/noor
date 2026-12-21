@@ -49,6 +49,12 @@ pub struct ReceiverId(pub usize);
 pub struct FutureId(pub usize);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DynTraitId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BoxClosureId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     Int,
     Int32,
@@ -85,6 +91,9 @@ pub enum Type {
     Sender(SenderId),
     Receiver(ReceiverId),
     Future(FutureId),
+    DynTrait(DynTraitId),
+    BoxDynTrait(DynTraitId),
+    BoxClosure(BoxClosureId),
 }
 
 impl Type {
@@ -121,6 +130,7 @@ impl Type {
                     | Type::ArenaRef(_)
                     | Type::Handle(_)
                     | Type::Void
+                    | Type::DynTrait(_)
             )
     }
 }
@@ -169,6 +179,43 @@ pub enum TypeDecl {
     Sender(SenderId),
     Receiver(ReceiverId),
     Future(FutureId),
+    DynTrait(DynTraitId),
+    BoxClosure(BoxClosureId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonoDynMethod {
+    pub name: String,
+    pub self_mode: ParamMode,
+    pub params: Vec<(ParamMode, Type)>,
+    pub return_type: Type,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonoDynTraitDef {
+    pub id: DynTraitId,
+    pub trait_name: String,
+    pub type_args: Vec<Type>,
+    pub display_name: String,
+    pub c_name: String,
+    pub methods: Vec<MonoDynMethod>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonoVTableDef {
+    pub id: usize,
+    pub dyn_id: DynTraitId,
+    pub concrete_ty: Type,
+    pub c_name: String,
+    pub method_c_names: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonoBoxClosureDef {
+    pub id: BoxClosureId,
+    pub display_name: String,
+    pub c_name: String,
+    pub sig: CallbackSig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -346,9 +393,13 @@ pub struct TypedProgram {
     pub senders: Vec<MonoSenderDef>,
     pub receivers: Vec<MonoReceiverDef>,
     pub futures: Vec<MonoFutureDef>,
+    pub dyn_traits: Vec<MonoDynTraitDef>,
+    pub vtables: Vec<MonoVTableDef>,
+    pub box_closures: Vec<MonoBoxClosureDef>,
     pub decl_order: Vec<TypeDecl>,
     pub functions: Vec<TypedFunction>,
     pub warnings: Vec<String>,
+    pub module_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -362,13 +413,13 @@ pub struct TypedFunction {
     pub body: Vec<TypedStmt>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallbackParamSig {
     pub mode: ParamMode,
     pub ty: Type,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CallbackSig {
     pub params: Vec<CallbackParamSig>,
     pub return_type: Type,
@@ -545,6 +596,177 @@ pub struct TypedExpr {
     pub ty: Type,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuiltinOp {
+    // Span
+    SpanNew,
+    SpanStart,
+    SpanLen,
+    // String
+    StringConcat,
+    StringLen,
+    StringSlice,
+    StringTrySlice,
+    StringContains,
+    StringStartsWith,
+    StringCompare,
+    StringEndsWith,
+    StringTrim,
+    StringSplit,
+    StringByteAt,
+    StringFromByte,
+    StringFromBytes,
+    // Primitive to_string
+    IntToString,
+    UIntToString,
+    FloatToString,
+    BoolToString,
+    // Arena (non-typed-element)
+    ArenaNew,
+    ArenaAllocStr,
+    ArenaSlice,
+    ArenaBytesUsed,
+    // Ptr
+    PtrNull,
+    PtrIsNull,
+    PtrOffset,
+    PtrReadByte,
+    PtrWriteByte,
+    PtrReadInt,
+    PtrWriteInt,
+    PtrToString,
+    PtrToStringLen,
+    // File & IO
+    FileOpen,
+    FileReadAll,
+    FileReadLine,
+    FileWriteStr,
+    FileFlush,
+    FileClose,
+    ReadFile,
+    WriteFile,
+    StdinReadLine,
+    ProgramArgs,
+    // Atomics
+    AtomicIntNew,
+    AtomicIntLoad,
+    AtomicIntStore,
+    AtomicIntSwap,
+    AtomicIntFetchAdd,
+    AtomicIntFetchSub,
+    AtomicIntCmpExch,
+    AtomicBoolNew,
+    AtomicBoolLoad,
+    AtomicBoolStore,
+    AtomicBoolSwap,
+    AtomicBoolCmpExch,
+}
+
+impl BuiltinOp {
+    pub fn returns_owned(self) -> bool {
+        matches!(
+            self,
+            Self::StringConcat
+                | Self::StringSlice
+                | Self::StringTrySlice
+                | Self::StringTrim
+                | Self::StringSplit
+                | Self::StringFromByte
+                | Self::StringFromBytes
+                | Self::IntToString
+                | Self::UIntToString
+                | Self::FloatToString
+                | Self::BoolToString
+                | Self::ArenaSlice
+                | Self::PtrToString
+                | Self::PtrToStringLen
+                | Self::FileOpen
+                | Self::FileReadAll
+                | Self::FileReadLine
+                | Self::FileWriteStr
+                | Self::ReadFile
+                | Self::WriteFile
+                | Self::StdinReadLine
+                | Self::ProgramArgs
+                | Self::AtomicIntNew
+                | Self::AtomicBoolNew
+        )
+    }
+
+    pub fn is_atomic(self) -> bool {
+        matches!(
+            self,
+            Self::AtomicIntNew
+                | Self::AtomicIntLoad
+                | Self::AtomicIntStore
+                | Self::AtomicIntSwap
+                | Self::AtomicIntFetchAdd
+                | Self::AtomicIntFetchSub
+                | Self::AtomicIntCmpExch
+                | Self::AtomicBoolNew
+                | Self::AtomicBoolLoad
+                | Self::AtomicBoolStore
+                | Self::AtomicBoolSwap
+                | Self::AtomicBoolCmpExch
+        )
+    }
+
+    pub fn is_file_io(self) -> bool {
+        matches!(
+            self,
+            Self::FileOpen
+                | Self::FileReadAll
+                | Self::FileReadLine
+                | Self::FileWriteStr
+                | Self::FileFlush
+                | Self::FileClose
+                | Self::ReadFile
+                | Self::WriteFile
+                | Self::StdinReadLine
+        )
+    }
+
+    pub fn is_ptr_runtime(self) -> bool {
+        matches!(
+            self,
+            Self::PtrOffset
+                | Self::PtrReadByte
+                | Self::PtrWriteByte
+                | Self::PtrReadInt
+                | Self::PtrWriteInt
+                | Self::PtrToString
+                | Self::PtrToStringLen
+        )
+    }
+
+    pub fn uses_span_runtime(self) -> bool {
+        matches!(
+            self,
+            Self::SpanNew
+                | Self::StringSlice
+                | Self::StringTrySlice
+                | Self::ArenaAllocStr
+                | Self::ArenaSlice
+        )
+    }
+
+    pub fn is_to_string(self) -> bool {
+        matches!(
+            self,
+            Self::IntToString | Self::UIntToString | Self::FloatToString | Self::BoolToString
+        )
+    }
+}
+
+impl TypedExpr {
+    pub(crate) fn builtin(op: BuiltinOp, args: Vec<TypedExpr>, ty: Type) -> Self {
+        Self {
+            ty,
+            kind: TypedExprKind::BuiltinCall { op, args },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TypedExprKind {
     Int(i64),
@@ -565,13 +787,6 @@ pub enum TypedExprKind {
     Index {
         base: Box<TypedExpr>,
         index: Box<TypedExpr>,
-    },
-    StringConcat {
-        left: Box<TypedExpr>,
-        right: Box<TypedExpr>,
-    },
-    StringLen {
-        expr: Box<TypedExpr>,
     },
     ListLen {
         expr: Box<TypedExpr>,
@@ -670,61 +885,6 @@ pub enum TypedExprKind {
         mid: Box<TypedExpr>,
         list_ty: Type,
         callback: Box<TypedExpr>,
-    },
-    SpanNew {
-        start: Box<TypedExpr>,
-        len: Box<TypedExpr>,
-    },
-    SpanStart {
-        expr: Box<TypedExpr>,
-    },
-    SpanLen {
-        expr: Box<TypedExpr>,
-    },
-    StringSlice {
-        s: Box<TypedExpr>,
-        span: Box<TypedExpr>,
-    },
-    StringTrySlice {
-        s: Box<TypedExpr>,
-        span: Box<TypedExpr>,
-        option_enum: EnumId,
-    },
-    StringContains {
-        s: Box<TypedExpr>,
-        arg: Box<TypedExpr>,
-    },
-    StringStartsWith {
-        s: Box<TypedExpr>,
-        arg: Box<TypedExpr>,
-    },
-    StringCompare {
-        s: Box<TypedExpr>,
-        arg: Box<TypedExpr>,
-    },
-    StringEndsWith {
-        s: Box<TypedExpr>,
-        arg: Box<TypedExpr>,
-    },
-    StringTrim {
-        s: Box<TypedExpr>,
-    },
-    StringSplit {
-        s: Box<TypedExpr>,
-        arg: Box<TypedExpr>,
-        list_id: ListId,
-    },
-    ArenaNew,
-    ArenaAllocStr {
-        arena: Box<TypedExpr>,
-        s: Box<TypedExpr>,
-    },
-    ArenaSlice {
-        arena: Box<TypedExpr>,
-        span: Box<TypedExpr>,
-    },
-    ArenaBytesUsed {
-        arena: Box<TypedExpr>,
     },
     ArenaAlloc {
         arena: Box<TypedExpr>,
@@ -956,101 +1116,15 @@ pub enum TypedExprKind {
         cond: Box<TypedExpr>,
         msg: String,
     },
-    StringByteAt {
-        s: Box<TypedExpr>,
-        index: Box<TypedExpr>,
-    },
     StringWithCstr {
         s: Box<TypedExpr>,
         callback: Box<TypedExpr>,
-    },
-    PtrNull,
-    PtrIsNull {
-        ptr: Box<TypedExpr>,
-    },
-    PtrOffset {
-        ptr: Box<TypedExpr>,
-        bytes: Box<TypedExpr>,
-    },
-    PtrReadByte {
-        ptr: Box<TypedExpr>,
-    },
-    PtrWriteByte {
-        ptr: Box<TypedExpr>,
-        byte: Box<TypedExpr>,
-    },
-    PtrReadInt {
-        ptr: Box<TypedExpr>,
-    },
-    PtrWriteInt {
-        ptr: Box<TypedExpr>,
-        val: Box<TypedExpr>,
-    },
-    PtrToString {
-        ptr: Box<TypedExpr>,
-    },
-    PtrToStringLen {
-        ptr: Box<TypedExpr>,
-        len: Box<TypedExpr>,
-    },
-    IntToString {
-        expr: Box<TypedExpr>,
-    },
-    UIntToString {
-        expr: Box<TypedExpr>,
-    },
-    FloatToString {
-        expr: Box<TypedExpr>,
-    },
-    BoolToString {
-        expr: Box<TypedExpr>,
-    },
-    StringFromByte {
-        byte: Box<TypedExpr>,
     },
     ExternCall {
         name: String,
         args: Vec<TypedExpr>,
         arg_abis: Vec<ExternAbiType>,
         ret_abi: ExternAbiType,
-    },
-    FileOpen {
-        path: Box<TypedExpr>,
-        mode: Box<TypedExpr>,
-        result_enum: EnumId,
-    },
-    FileReadAll {
-        file: Box<TypedExpr>,
-    },
-    FileReadLine {
-        file: Box<TypedExpr>,
-        option_enum: EnumId,
-    },
-    FileWriteStr {
-        file: Box<TypedExpr>,
-        s: Box<TypedExpr>,
-        result_enum: EnumId,
-    },
-    FileFlush {
-        file: Box<TypedExpr>,
-    },
-    FileClose {
-        file: Box<TypedExpr>,
-    },
-    ReadFile {
-        path: Box<TypedExpr>,
-        result_enum: EnumId,
-    },
-    WriteFile {
-        path: Box<TypedExpr>,
-        contents: Box<TypedExpr>,
-        result_enum: EnumId,
-    },
-    StdinReadLine {
-        option_enum: EnumId,
-    },
-    ProgramArgs {
-        list_id: ListId,
     },
     TryResult {
         expr: Box<TypedExpr>,
@@ -1098,50 +1172,36 @@ pub enum TypedExprKind {
         future: Box<TypedExpr>,
         future_id: FutureId,
     },
-    AtomicIntNew {
-        val: Box<TypedExpr>,
+    BuiltinCall {
+        op: BuiltinOp,
+        args: Vec<TypedExpr>,
     },
-    AtomicIntLoad {
-        atom: Box<TypedExpr>,
+    DynCoerce {
+        dyn_id: DynTraitId,
+        vtable_idx: usize,
+        expr: Box<TypedExpr>,
     },
-    AtomicIntStore {
-        atom: Box<TypedExpr>,
-        val: Box<TypedExpr>,
+    BoxDynNew {
+        dyn_id: DynTraitId,
+        vtable_idx: usize,
+        expr: Box<TypedExpr>,
     },
-    AtomicIntSwap {
-        atom: Box<TypedExpr>,
-        val: Box<TypedExpr>,
+    DynMethodCall {
+        dyn_id: DynTraitId,
+        method_idx: usize,
+        receiver: Box<TypedExpr>,
+        args: Vec<TypedCallArg>,
     },
-    AtomicIntFetchAdd {
-        atom: Box<TypedExpr>,
-        delta: Box<TypedExpr>,
+    ClosureNew {
+        closure_id: BoxClosureId,
+        params: Vec<TypedCallbackParam>,
+        captures: Vec<CaptureSpec>,
+        body: Vec<TypedStmt>,
+        return_type: Type,
     },
-    AtomicIntFetchSub {
-        atom: Box<TypedExpr>,
-        delta: Box<TypedExpr>,
-    },
-    AtomicIntCmpExch {
-        atom: Box<TypedExpr>,
-        expected: Box<TypedExpr>,
-        desired: Box<TypedExpr>,
-    },
-    AtomicBoolNew {
-        val: Box<TypedExpr>,
-    },
-    AtomicBoolLoad {
-        atom: Box<TypedExpr>,
-    },
-    AtomicBoolStore {
-        atom: Box<TypedExpr>,
-        val: Box<TypedExpr>,
-    },
-    AtomicBoolSwap {
-        atom: Box<TypedExpr>,
-        val: Box<TypedExpr>,
-    },
-    AtomicBoolCmpExch {
-        atom: Box<TypedExpr>,
-        expected: Box<TypedExpr>,
-        desired: Box<TypedExpr>,
+    ClosureCall {
+        callee: Box<TypedExpr>,
+        closure_id: BoxClosureId,
+        args: Vec<TypedCallArg>,
     },
 }
