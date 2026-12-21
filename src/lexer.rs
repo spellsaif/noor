@@ -28,6 +28,7 @@ pub enum TokenKind {
     Struct,
     Enum,
     Trait,
+    Dyn,
     Impl,
     Const,
     Let,
@@ -101,6 +102,101 @@ pub enum TokenKind {
     Eof,
 }
 
+impl std::fmt::Display for TokenKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.display_name())
+    }
+}
+
+impl TokenKind {
+    /// Human-readable token description for user-facing parser diagnostics.
+    pub fn display_name(&self) -> String {
+        match self {
+            TokenKind::Int(n) => format!("integer '{n}'"),
+            TokenKind::Float(f) => format!("float '{f}'"),
+            TokenKind::String(_) => "string literal".to_string(),
+            TokenKind::FString(_) => "interpolated string".to_string(),
+            TokenKind::Ident(name) => format!("'{name}'"),
+            TokenKind::Fun => "'fun'".to_string(),
+            TokenKind::Task => "'task'".to_string(),
+            TokenKind::Wait => "'wait'".to_string(),
+            TokenKind::Scope => "'scope'".to_string(),
+            TokenKind::Spawn => "'spawn'".to_string(),
+            TokenKind::Struct => "'struct'".to_string(),
+            TokenKind::Enum => "'enum'".to_string(),
+            TokenKind::Trait => "'trait'".to_string(),
+            TokenKind::Dyn => "'dyn'".to_string(),
+            TokenKind::Impl => "'impl'".to_string(),
+            TokenKind::Const => "'const'".to_string(),
+            TokenKind::Let => "'let'".to_string(),
+            TokenKind::Mut => "'mut'".to_string(),
+            TokenKind::In => "'in'".to_string(),
+            TokenKind::Move => "'move'".to_string(),
+            TokenKind::SelfKw => "'self'".to_string(),
+            TokenKind::Return => "'return'".to_string(),
+            TokenKind::If => "'if'".to_string(),
+            TokenKind::Else => "'else'".to_string(),
+            TokenKind::While => "'while'".to_string(),
+            TokenKind::For => "'for'".to_string(),
+            TokenKind::Match => "'match'".to_string(),
+            TokenKind::Case => "'case'".to_string(),
+            TokenKind::With => "'with'".to_string(),
+            TokenKind::As => "'as'".to_string(),
+            TokenKind::Unsafe => "'unsafe'".to_string(),
+            TokenKind::Extern => "'extern'".to_string(),
+            TokenKind::Import => "'import'".to_string(),
+            TokenKind::Break => "'break'".to_string(),
+            TokenKind::Continue => "'continue'".to_string(),
+            TokenKind::True => "'true'".to_string(),
+            TokenKind::False => "'false'".to_string(),
+            TokenKind::Plus => "'+'".to_string(),
+            TokenKind::PlusEqual => "'+='".to_string(),
+            TokenKind::Minus => "'-'".to_string(),
+            TokenKind::MinusEqual => "'-='".to_string(),
+            TokenKind::Star => "'*'".to_string(),
+            TokenKind::StarEqual => "'*='".to_string(),
+            TokenKind::Slash => "'/'".to_string(),
+            TokenKind::SlashEqual => "'/='".to_string(),
+            TokenKind::Percent => "'%'".to_string(),
+            TokenKind::PercentEqual => "'%='".to_string(),
+            TokenKind::Equal => "'='".to_string(),
+            TokenKind::EqualEqual => "'=='".to_string(),
+            TokenKind::FatArrow => "'=>'".to_string(),
+            TokenKind::Bang => "'!'".to_string(),
+            TokenKind::BangEqual => "'!='".to_string(),
+            TokenKind::Less => "'<'".to_string(),
+            TokenKind::LessEqual => "'<='".to_string(),
+            TokenKind::Greater => "'>'".to_string(),
+            TokenKind::GreaterEqual => "'>='".to_string(),
+            TokenKind::AndAnd => "'&&'".to_string(),
+            TokenKind::OrOr => "'||'".to_string(),
+            TokenKind::Amp => "'&'".to_string(),
+            TokenKind::AmpEqual => "'&='".to_string(),
+            TokenKind::Pipe => "'|'".to_string(),
+            TokenKind::PipeEqual => "'|='".to_string(),
+            TokenKind::Caret => "'^'".to_string(),
+            TokenKind::CaretEqual => "'^='".to_string(),
+            TokenKind::Tilde => "'~'".to_string(),
+            TokenKind::LessLess => "'<<'".to_string(),
+            TokenKind::LessLessEqual => "'<<='".to_string(),
+            TokenKind::LParen => "'('".to_string(),
+            TokenKind::RParen => "')'".to_string(),
+            TokenKind::LBrace => "'{'".to_string(),
+            TokenKind::RBrace => "'}'".to_string(),
+            TokenKind::LBracket => "'['".to_string(),
+            TokenKind::RBracket => "']'".to_string(),
+            TokenKind::Dot => "'.'".to_string(),
+            TokenKind::DotDot => "'..'".to_string(),
+            TokenKind::Comma => "','".to_string(),
+            TokenKind::Colon => "':'".to_string(),
+            TokenKind::Semicolon => "';'".to_string(),
+            TokenKind::Question => "'?'".to_string(),
+            TokenKind::QuestionQuestion => "'??'".to_string(),
+            TokenKind::Eof => "end of file".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -165,7 +261,7 @@ impl Lexer {
         while self.peek().is_some() {
             let start_line = self.line;
             let start_col = self.col;
-            let ch = self.advance().unwrap();
+            let Some(ch) = self.advance() else { break; };
 
             let kind = match ch {
                 ' ' | '\t' | '\r' | '\n' => continue,
@@ -535,11 +631,13 @@ impl Lexer {
             }
         }
 
-        if matches!(self.peek(), Some('e' | 'E')) {
+        if let Some(exp @ ('e' | 'E')) = self.peek() {
             is_float = true;
-            text.push(self.advance().unwrap());
-            if matches!(self.peek(), Some('+' | '-')) {
-                text.push(self.advance().unwrap());
+            self.advance();
+            text.push(exp);
+            if let Some(sign @ ('+' | '-')) = self.peek() {
+                self.advance();
+                text.push(sign);
             }
             let mut exp_digits = 0usize;
             while let Some(c) = self.peek() {
@@ -595,6 +693,7 @@ impl Lexer {
             "struct" => TokenKind::Struct,
             "enum" => TokenKind::Enum,
             "trait" => TokenKind::Trait,
+                "dyn" => TokenKind::Dyn,
             "impl" => TokenKind::Impl,
             "const" => TokenKind::Const,
             "let" => TokenKind::Let,

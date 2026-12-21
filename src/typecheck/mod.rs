@@ -459,7 +459,57 @@ pub(super) struct ImplEntry<'a> {
     method: &'a Function,
 }
 
+const MULTI_ERR_SEP: &str = "\n__NOOR_MULTI_ERR__\n";
+
+/// Typecheck a program and return all collected errors across functions and impl methods.
+pub fn check_all(program: &Program) -> Result<TypedProgram, Vec<String>> {
+    check_inner(program).map_err(|raw| {
+        raw.split(MULTI_ERR_SEP)
+            .map(str::to_string)
+            .collect()
+    })
+}
+
+/// Typecheck a program including all `test "..." { ... }` blocks (used by `noor check` and LSP).
+/// Test-only files (with at least one `test` block and no `fun main()`) are accepted without
+/// emitting a spurious missing-entry-point error.
+pub fn check_all_with_tests(program: &Program) -> Result<TypedProgram, Vec<String>> {
+    if program.tests.is_empty() {
+        return check_all(program);
+    }
+    let mut augmented = program.clone();
+    let has_main = augmented.functions.iter().any(|f| f.name == "main");
+    if !has_main {
+        let sp = Span { line: 0, col: 0 };
+        augmented.functions.push(Function {
+            name: "main".to_string(),
+            is_async: false,
+            generic_params: Vec::new(),
+            params: Vec::new(),
+            return_type: None,
+            body: crate::ast::Block { statements: Vec::new() },
+            span: sp,
+        });
+    }
+    for (i, tb) in program.tests.iter().enumerate() {
+        augmented.functions.push(Function {
+            name: format!("__noor_test_{i}"),
+            is_async: false,
+            generic_params: Vec::new(),
+            params: Vec::new(),
+            return_type: None,
+            body: tb.body.clone(),
+            span: tb.span,
+        });
+    }
+    check_all(&augmented)
+}
+
 pub fn check(program: &Program) -> Result<TypedProgram, String> {
+    check_all(program).map_err(|mut errs| errs.remove(0))
+}
+
+fn check_inner(program: &Program) -> Result<TypedProgram, String> {
     if let Some(first) = program.imports.first() {
         return Err(err(
             first.span,
@@ -712,15 +762,34 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         validate_generic_bounds_exist(&f.generic_params, &trait_defs)?;
     }
 
-    let main_fn = func_defs
-        .get("main")
-        .copied()
-        .ok_or_else(|| "missing entry point: expected `fun main() { ... }`".to_string())?;
-    if !main_fn.generic_params.is_empty() {
-        return Err(err(main_fn.span, "'main' cannot have generic parameters"));
-    }
-    if !main_fn.params.is_empty() {
-        return Err(err(main_fn.span, "'main' must take 0 parameters"));
+    let mut collected_errors: Vec<String> = Vec::new();
+    let mut push_error = |e: String| {
+        if !collected_errors.contains(&e) {
+            collected_errors.push(e);
+        }
+    };
+    let attach_module_file = |sym_name: &str, e: String| -> String {
+        if e.starts_with("line ")
+            && let Some(rest) = sym_name.strip_prefix("__noor_m")
+            && let Some((idx_str, _)) = rest.split_once('_')
+            && let Ok(mod_idx) = idx_str.parse::<usize>()
+            && let Some(file_label) = program.module_files.get(mod_idx)
+        {
+            return format!("{file_label}: {e}");
+        }
+        e
+    };
+
+    let main_fn = func_defs.get("main").copied();
+    if let Some(m) = main_fn {
+        if !m.generic_params.is_empty() {
+            push_error(err(m.span, "'main' cannot have generic parameters"));
+        }
+        if !m.params.is_empty() {
+            push_error(err(m.span, "'main' must take 0 parameters"));
+        }
+    } else {
+        push_error("missing entry point: expected `fun main() { ... }`".to_string());
     }
 
     let mut const_defs: HashMap<String, &crate::ast::ConstDef> = HashMap::new();
@@ -740,6 +809,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
     }
 
     let mut mono = MonoCtx {
+        trait_defs: &trait_defs,
         trait_impls: &trait_impls,
         struct_defs: &struct_defs,
         enum_defs: &enum_defs,
@@ -747,6 +817,7 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         extern_funcs: &extern_funcs,
         const_values: &const_values,
         impl_entries: &impl_entries,
+        module_files: &program.module_files,
         mono_structs: Vec::new(),
         mono_enums: Vec::new(),
         mono_lists: Vec::new(),
@@ -763,6 +834,9 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         mono_senders: Vec::new(),
         mono_receivers: Vec::new(),
         mono_futures: Vec::new(),
+        mono_dyn_traits: Vec::new(),
+        mono_vtables: Vec::new(),
+        mono_box_closures: Vec::new(),
         mono_functions: Vec::new(),
         struct_cache: HashMap::new(),
         enum_cache: HashMap::new(),
@@ -779,6 +853,9 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         channel_cache: HashMap::new(),
         sender_cache: HashMap::new(),
         receiver_cache: HashMap::new(),
+        dyn_trait_cache: HashMap::new(),
+        vtable_cache: HashMap::new(),
+        box_closure_cache: HashMap::new(),
         func_cache: HashMap::new(),
         method_cache: HashMap::new(),
         json_encode_cache: HashMap::new(),
@@ -786,29 +863,55 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         depth: 0,
     };
 
-    let main_sig = mono.instantiate_function("main", &[], main_fn.span)?;
-    if !matches!(main_sig.return_type, Type::Void | Type::Int) {
-        return Err(format!(
-            "'main' must return Void or Int, found {}",
-            mono.format_type(main_sig.return_type)
-        ));
+    if let Some(m) = main_fn
+        && m.generic_params.is_empty()
+        && m.params.is_empty()
+    {
+        match mono.instantiate_function("main", &[], m.span) {
+            Ok(main_sig) => {
+                if !matches!(main_sig.return_type, Type::Void | Type::Int) {
+                    push_error(format!(
+                        "'main' must return Void or Int, found {}",
+                        mono.format_type(main_sig.return_type)
+                    ));
+                }
+            }
+            Err(e) => push_error(e),
+        }
     }
 
-    // Eagerly typecheck all non-generic functions and concrete `impl` methods even if uncalled by `main`.
+    // Eagerly typecheck all non-generic functions and concrete `impl` methods even if uncalled by `main`,
+    // collecting errors across every function/method instead of stopping at the first failure.
     for f in &program.functions {
-        if f.generic_params.is_empty() && f.name != "main" {
-            mono.instantiate_function(&f.name, &[], f.span)?;
+        if f.generic_params.is_empty() && f.name != "main"
+            && let Err(e) = mono.instantiate_function(&f.name, &[], f.span)
+        {
+            push_error(attach_module_file(&f.name, e));
         }
     }
     for imp in &program.impls {
         if imp.generic_params.is_empty() {
-            let target_ty = mono.resolve_type_ref(&imp.target, &HashMap::new())?;
-            for m in &imp.methods {
-                if m.generic_params.is_empty() {
-                    mono.find_impl_method(target_ty, &m.name, &[], m.span)?;
+            let imp_name = match &imp.target.kind {
+                TypeRefKind::Named { name, .. } => name.as_str(),
+                _ => "",
+            };
+            match mono.resolve_type_ref(&imp.target, &HashMap::new()) {
+                Ok(target_ty) => {
+                    for m in &imp.methods {
+                        if m.generic_params.is_empty()
+                            && let Err(e) = mono.find_impl_method(target_ty, &m.name, &[], m.span)
+                        {
+                            push_error(attach_module_file(imp_name, e));
+                        }
+                    }
                 }
+                Err(e) => push_error(attach_module_file(imp_name, e)),
             }
         }
+    }
+
+    if !collected_errors.is_empty() {
+        return Err(collected_errors.join("\n__NOOR_MULTI_ERR__\n"));
     }
 
     // Instantiate `drop(mut self)` destructors for all monomorphized structs and enums.
@@ -888,7 +991,9 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
             | TypeDecl::Channel(_)
             | TypeDecl::Sender(_)
             | TypeDecl::Receiver(_)
-            | TypeDecl::Future(_) => {}
+            | TypeDecl::Future(_)
+            | TypeDecl::DynTrait(_)
+            | TypeDecl::BoxClosure(_) => {}
         }
     }
 
@@ -912,9 +1017,13 @@ pub fn check(program: &Program) -> Result<TypedProgram, String> {
         senders: mono.mono_senders,
         receivers: mono.mono_receivers,
         futures: mono.mono_futures,
+        dyn_traits: mono.mono_dyn_traits,
+        vtables: mono.mono_vtables,
+        box_closures: mono.mono_box_closures,
         decl_order,
         functions: mono.mono_functions,
         warnings,
+        module_files: program.module_files.clone(),
     })
 }
 
@@ -936,7 +1045,9 @@ fn type_needs_drop(ty: Type, structs: &[MonoStructDef], enums: &[MonoEnumDef]) -
         | Type::Arena
         | Type::File
         | Type::AtomicInt
-        | Type::AtomicBool => true,
+        | Type::AtomicBool
+        | Type::BoxDynTrait(_)
+        | Type::BoxClosure(_) => true,
         Type::Struct(sid) => structs[sid.0].needs_drop,
         Type::Enum(eid) => enums[eid.0].needs_drop,
         _ => false,
@@ -1224,6 +1335,9 @@ pub(super) fn resolve_extern_abi_type(ty_ref: &TypeRef, allow_void: bool) -> Res
         TypeRefKind::Callback { .. } => {
             return Err(err(ty_ref.span, "extern functions cannot take callback parameters"));
         }
+        TypeRefKind::DynTrait { .. } => {
+            return Err(err(ty_ref.span, "extern functions cannot take `dyn Trait` parameters"));
+        }
     };
     if !args.is_empty() {
         return Err(err(
@@ -1327,12 +1441,25 @@ pub(super) fn reject_non_field_type_ref(ty_ref: &TypeRef) -> Result<(), String> 
             ty_ref.span,
             "callback types (`fun(...)`) cannot be stored, returned, or used as value types; they are only allowed as function parameters",
         )),
+        TypeRefKind::DynTrait { .. } => Err(err(
+            ty_ref.span,
+            "non-escaping trait object (`dyn Trait`) cannot be stored, returned, or used as a field; wrap it in `Box<dyn Trait>`",
+        )),
         TypeRefKind::Named { name, args } => {
             if name == "Arena" {
                 return Err(err(
                     ty_ref.span,
                     "scoped `Arena` cannot be stored in structs, enums, or containers",
                 ));
+            }
+            if name == "Box"
+                && args.len() == 1
+                && matches!(
+                    args[0].kind,
+                    TypeRefKind::DynTrait { .. } | TypeRefKind::Callback { .. }
+                )
+            {
+                return Ok(());
             }
             for a in args {
                 reject_non_field_type_ref(a)?;

@@ -164,7 +164,7 @@ impl<'a> MonoCtx<'a> {
                 let imp_args: Vec<Type> = imp
                     .generic_params
                     .iter()
-                    .map(|gp| *env.get(&gp.name).unwrap())
+                    .map(|gp| *env.get(&gp.name).expect("matched impl generic param"))
                     .collect();
                 if self.check_generic_bounds(&imp.generic_params, &imp_args, span).is_ok() {
                     return Ok(true);
@@ -250,6 +250,18 @@ impl<'a> MonoCtx<'a> {
         Ok(id)
     }
 
+    pub(in crate::typecheck) fn attach_module_file(&self, sym_name: &str, e: String) -> String {
+        if e.starts_with("line ")
+            && let Some(rest) = sym_name.strip_prefix("__noor_m")
+            && let Some((idx_str, _)) = rest.split_once('_')
+            && let Ok(mod_idx) = idx_str.parse::<usize>()
+            && let Some(file_label) = self.module_files.get(mod_idx)
+        {
+            return format!("{file_label}: {e}");
+        }
+        e
+    }
+
     pub(in crate::typecheck) fn instantiate_function(
         &mut self,
         name: &str,
@@ -294,8 +306,9 @@ impl<'a> MonoCtx<'a> {
         self.func_cache.insert(key, sig.clone());
 
         self.depth += 1;
-        let body = FuncChecker::check_function(self, func, &sig, &type_env)?;
+        let body_res = FuncChecker::check_function(self, func, &sig, &type_env);
         self.depth -= 1;
+        let body = body_res.map_err(|e| self.attach_module_file(&func.name, e))?;
 
         self.mono_functions.push(TypedFunction {
             name: func.name.clone(),
@@ -412,7 +425,7 @@ impl<'a> MonoCtx<'a> {
         let imp_args: Vec<Type> = imp
             .generic_params
             .iter()
-            .map(|gp| *type_env.get(&gp.name).unwrap())
+            .map(|gp| *type_env.get(&gp.name).expect("bound impl generic param"))
             .collect();
         self.check_generic_bounds(&imp.generic_params, &imp_args, span)?;
 
@@ -591,6 +604,20 @@ impl<'a> MonoCtx<'a> {
                                 params: cb_params,
                                 return_type: cb_ret,
                             },
+                        });
+                    }
+                    TypeRefKind::DynTrait { name, args } => {
+                        if p.mode == ParamMode::Move {
+                            return Err(err(
+                                p.span,
+                                "non-escaping `dyn` trait parameters only support `in` or `mut`; use `Box<dyn ...>` for `move`",
+                            ));
+                        }
+                        let dyn_id = self.instantiate_dyn_trait(name, args, ty_ref.span)?;
+                        params.push(FuncParamSig::Value {
+                            mode: p.mode,
+                            name: p.name.clone(),
+                            ty: Type::DynTrait(dyn_id),
                         });
                     }
                     TypeRefKind::Named { .. } => {

@@ -1,0 +1,190 @@
+import "std/csv";
+import "std/string" as str;
+
+struct EndpointStats {
+    endpoint: String,
+    count: Int,
+    errors: Int,
+    total_ms: Int,
+    max_ms: Int,
+    avg_ms: Int,
+}
+
+struct AnalysisReport {
+    total_requests: Int,
+    error_count: Int,
+    slow_count: Int,
+    min_ms: Int,
+    max_ms: Int,
+    avg_ms: Int,
+    endpoints: List<EndpointStats>,
+}
+
+struct EndpointAcc {
+    count: Int,
+    errors: Int,
+    total_ms: Int,
+    max_ms: Int,
+}
+
+fun analyze_csv(in csv_text: String, slow_threshold_ms: Int, in method_filter: String) Result<AnalysisReport, String> {
+    let records = csv.parse_records(csv_text)?;
+    let filter_lower = str.to_lower(method_filter);
+
+    mut total_requests = 0;
+    mut error_count = 0;
+    mut slow_count = 0;
+    mut min_ms = 0;
+    mut max_ms = 0;
+    mut total_ms = 0;
+    mut has_any = false;
+
+    mut by_endpoint: Map<String, EndpointAcc> = Map.new();
+    mut endpoint_order: List<String> = List.new();
+
+    for r in records {
+        let method = r.get_cloned("method") ?? "".clone();
+        if filter_lower.len() > 0 && str.to_lower(method) != filter_lower {
+            continue;
+        }
+
+        let endpoint = r.get_cloned("endpoint") ?? "/".clone();
+        let status_s = r.get_cloned("status") ?? "200".clone();
+        let latency_s = r.get_cloned("latency_ms") ?? "0".clone();
+
+        let status = str.parse_int(status_s)?;
+        let latency = str.parse_int(latency_s)?;
+
+        total_requests += 1;
+        total_ms += latency;
+        let is_err = status >= 400;
+        if is_err {
+            error_count += 1;
+        }
+        if latency >= slow_threshold_ms {
+            slow_count += 1;
+        }
+        if !has_any || latency < min_ms {
+            min_ms = latency;
+        }
+        if !has_any || latency > max_ms {
+            max_ms = latency;
+        }
+        has_any = true;
+
+        if !by_endpoint.contains(endpoint) {
+            endpoint_order.push(endpoint.clone());
+            by_endpoint.insert(
+                endpoint.clone(),
+                EndpointAcc {
+                    count: 1,
+                    errors: if is_err { 1 } else { 0 },
+                    total_ms: latency,
+                    max_ms: latency,
+                },
+            );
+        } else {
+            let err_inc = if is_err { 1 } else { 0 };
+            by_endpoint.with_mut(endpoint, fun(mut acc) {
+                acc.count += 1;
+                acc.errors += err_inc;
+                acc.total_ms += latency;
+                if latency > acc.max_ms {
+                    acc.max_ms = latency;
+                }
+            });
+        }
+    }
+
+    mut endpoints: List<EndpointStats> = List.new();
+    for ep in endpoint_order {
+        mut ep_count = 0;
+        mut ep_errors = 0;
+        mut ep_total = 0;
+        mut ep_max = 0;
+        mut found = false;
+        by_endpoint.with(ep, fun(acc) {
+            ep_count = acc.count;
+            ep_errors = acc.errors;
+            ep_total = acc.total_ms;
+            ep_max = acc.max_ms;
+            found = true;
+        });
+        if found {
+            let ep_avg = if ep_count > 0 { ep_total / ep_count } else { 0 };
+            endpoints.push(EndpointStats {
+                endpoint: ep.clone(),
+                count: ep_count,
+                errors: ep_errors,
+                total_ms: ep_total,
+                max_ms: ep_max,
+                avg_ms: ep_avg,
+            });
+        }
+    }
+
+    let avg_ms = if total_requests > 0 { total_ms / total_requests } else { 0 };
+    return Ok(AnalysisReport {
+        total_requests: total_requests,
+        error_count: error_count,
+        slow_count: slow_count,
+        min_ms: min_ms,
+        max_ms: max_ms,
+        avg_ms: avg_ms,
+        endpoints: move endpoints,
+    });
+}
+
+fun format_summary_csv(in report: AnalysisReport) String {
+    mut rows: List<List<String>> = List.new();
+    mut header: List<String> = List.new();
+    header.push("endpoint".clone());
+    header.push("count".clone());
+    header.push("errors".clone());
+    header.push("avg_ms".clone());
+    header.push("max_ms".clone());
+    rows.push(move header);
+
+    for ep in report.endpoints {
+        mut row: List<String> = List.new();
+        row.push(ep.endpoint.clone());
+        row.push(ep.count.to_string());
+        row.push(ep.errors.to_string());
+        row.push(ep.avg_ms.to_string());
+        row.push(ep.max_ms.to_string());
+        rows.push(move row);
+    }
+    return csv.stringify(rows);
+}
+
+fun format_text_report(in report: AnalysisReport) String {
+    mut sb = str.StringBuilder.new();
+    sb.push_str("Requests: ");
+    sb.push_str(report.total_requests.to_string());
+    sb.push_str(" | Errors: ");
+    sb.push_str(report.error_count.to_string());
+    sb.push_str(" | Slow: ");
+    sb.push_str(report.slow_count.to_string());
+    sb.push_str(" | Latency(ms): min=");
+    sb.push_str(report.min_ms.to_string());
+    sb.push_str(" avg=");
+    sb.push_str(report.avg_ms.to_string());
+    sb.push_str(" max=");
+    sb.push_str(report.max_ms.to_string());
+    sb.push_str("\n");
+
+    for ep in report.endpoints {
+        sb.push_str("  ");
+        sb.push_str(ep.endpoint);
+        sb.push_str(": count=");
+        sb.push_str(ep.count.to_string());
+        sb.push_str(" errors=");
+        sb.push_str(ep.errors.to_string());
+        sb.push_str(" avg=");
+        sb.push_str(ep.avg_ms.to_string());
+        sb.push_str("ms max=");
+        sb.push_str(ep.max_ms.to_string());
+        sb.push_str("ms\n");
+    }
+    return sb.to_string();
+}

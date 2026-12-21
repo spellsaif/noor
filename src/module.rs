@@ -30,8 +30,12 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("math", include_str!("../std/math.noor")),
     ("rand", include_str!("../std/rand.noor")),
     ("bytes", include_str!("../std/bytes.noor")),
+    ("string", include_str!("../std/string.noor")),
     ("cli", include_str!("../std/cli.noor")),
     ("crypto", include_str!("../std/crypto.noor")),
+    ("csv", include_str!("../std/csv.noor")),
+    ("log", include_str!("../std/log.noor")),
+    ("tls", include_str!("../std/tls.noor")),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -279,7 +283,13 @@ fn parse_and_recurse(
         } else if let Some(pkg_path) = resolve_package_import(&imp.path, opts) {
             load_disk_module(&pkg_path, opts, stack, index_by_id, modules)
         } else if let Some(base) = &base_dir {
-            let dep_path = base.join(&imp.path);
+            let mut dep_path = base.join(&imp.path);
+            if !dep_path.is_file() && dep_path.extension().is_none() {
+                let with_ext = dep_path.with_extension("noor");
+                if with_ext.is_file() {
+                    dep_path = with_ext;
+                }
+            }
             load_disk_module(&dep_path, opts, stack, index_by_id, modules)
         } else {
             Err(format!(
@@ -620,6 +630,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
         impls: Vec::new(),
         functions: Vec::new(),
         tests: Vec::new(),
+        module_files: modules.iter().map(|m| m.label.clone()).collect(),
     };
     let mut seen_externs: HashMap<String, ExternFunc> = HashMap::new();
 
@@ -921,6 +932,13 @@ impl<'a> ModuleScope<'a> {
                     Some(rt) => Some(Box::new(self.rewrite_type_ref(rt, generics, label)?)),
                     None => None,
                 },
+            },
+            TypeRefKind::DynTrait { name, args } => TypeRefKind::DynTrait {
+                name: self.resolve_trait_name(name, ty_ref.span, label)?,
+                args: args
+                    .iter()
+                    .map(|a| self.rewrite_type_ref(a, generics, label))
+                    .collect::<Result<Vec<_>, String>>()?,
             },
         };
         Ok(TypeRef {
@@ -1391,14 +1409,65 @@ impl<'a> ModuleScope<'a> {
                 start: Box::new(self.rewrite_expr(start, generics, locals, label)?),
                 end: Box::new(self.rewrite_expr(end, generics, locals, label)?),
             },
-            ExprKind::Callback { params, body } => {
+            ExprKind::Callback {
+                params,
+                body,
+                arrow_expr,
+            } => {
                 let mut cb_locals = locals.clone();
+                let mut new_params = Vec::with_capacity(params.len());
                 for p in params {
                     cb_locals.insert(p.name.clone());
+                    new_params.push(crate::ast::CallbackParam {
+                        mode: p.mode,
+                        name: p.name.clone(),
+                        ty: match &p.ty {
+                            Some(t) => Some(self.rewrite_type_ref(t, generics, label)?),
+                            None => None,
+                        },
+                        span: p.span,
+                    });
                 }
                 ExprKind::Callback {
-                    params: params.clone(),
+                    params: new_params,
                     body: self.rewrite_block(body, generics, &cb_locals, label)?,
+                    arrow_expr: match arrow_expr {
+                        Some(e) => Some(Box::new(self.rewrite_expr(e, generics, &cb_locals, label)?)),
+                        None => None,
+                    },
+                }
+            }
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+                arrow_expr,
+            } => {
+                let mut cb_locals = locals.clone();
+                let mut new_params = Vec::with_capacity(params.len());
+                for p in params {
+                    cb_locals.insert(p.name.clone());
+                    new_params.push(crate::ast::CallbackParam {
+                        mode: p.mode,
+                        name: p.name.clone(),
+                        ty: match &p.ty {
+                            Some(t) => Some(self.rewrite_type_ref(t, generics, label)?),
+                            None => None,
+                        },
+                        span: p.span,
+                    });
+                }
+                ExprKind::Closure {
+                    params: new_params,
+                    return_type: match return_type {
+                        Some(rt) => Some(Box::new(self.rewrite_type_ref(rt, generics, label)?)),
+                        None => None,
+                    },
+                    body: self.rewrite_block(body, generics, &cb_locals, label)?,
+                    arrow_expr: match arrow_expr {
+                        Some(e) => Some(Box::new(self.rewrite_expr(e, generics, &cb_locals, label)?)),
+                        None => None,
+                    },
                 }
             }
             ExprKind::Call {
@@ -1504,9 +1573,19 @@ impl<'a> ModuleScope<'a> {
                                     span,
                                 });
                             }
-                            return Err(format!(
-                                "{label}:{}:{}: module '{ns}' has no function '{method}'",
-                                span.line, span.col
+                            let hint = crate::diag::closest_match(
+                                method,
+                                dep.funcs
+                                    .keys()
+                                    .chain(dep.externs.keys())
+                                    .map(|s| s.as_str()),
+                            );
+                            return Err(crate::diag::with_suggestion(
+                                format!(
+                                    "{label}:{}:{}: module '{ns}' has no function '{method}'",
+                                    span.line, span.col
+                                ),
+                                hint,
                             ));
                         } else if let Some(internal) = self.direct_types.get(ns) {
                             return Ok(Expr {

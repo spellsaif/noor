@@ -1,12 +1,16 @@
 # Noor Standard Library Reference (`std/`)
 
-Noor ships **14 embedded standard library modules** written in Noor and bundled into the compiler binary (override with `--stdlib <dir>` or `NOOR_STDLIB`).
+Noor ships **18 embedded standard library modules** written in Noor and bundled into the compiler binary (override with `--stdlib <dir>` or `NOOR_STDLIB`).
 
 | Module | Purpose |
 | :--- | :--- |
 | `std/net` | Blocking & async POSIX TCP sockets (`TcpListener`, `TcpStream`, `AsyncTcpListener`, `AsyncTcpStream`) |
-| `std/http` | HTTP/1.1 server (`Server`, `Request`, `Response`, `Header`, `http.listen`) |
+| `std/tls` | TLS/HTTPS client streams via dynamically loaded system OpenSSL (`TlsStream`, `is_available`) |
+| `std/http` | Blocking & async HTTP/1.1 client & server (`Server`, `AsyncServer`, `Request`, `Response`, `Header`, `Url`, `get`/`post`/`put`/`delete`, `async_get`/`async_post`) |
 | `std/json` | Dynamic `JsonValue` parser/serializer + compile-time `json.encode(val)` / `json.decode<T>(text)` |
+| `std/csv` | RFC-4180 CSV parser & serializer (`parse`, `parse_records`, `stringify`, `stringify_row`, custom delimiters) |
+| `std/string` | `StringBuilder`, case conversion, trimming, searching, replacing, splitting `lines`, padding, and `parse_int` |
+| `std/log` | Structured text & JSON logger with `Level` filtering (`Logger`, `Level`) |
 | `std/bytes` | Mutable `ByteBuf`, cursor `ByteReader`, endian codecs, hex/base64, CRC32 |
 | `std/crypto` | SHA-256, HMAC-SHA256, constant-time equality, OS CSPRNG tokens |
 | `std/cli` | Flag, option, integer, and positional CLI argument parser (`Parser`, `Matches`) |
@@ -30,13 +34,30 @@ Blocking and non-blocking TCP networking (`AF_INET` / `SOCK_STREAM`).
 
 ---
 
+## `import "std/tls";`
+
+TLS client streams using dynamically loaded system OpenSSL (no link-time OpenSSL requirement).
+
+- `tls.is_available() -> Bool`
+- `TlsStream.connect(host, port)`, `TlsStream.connect_with_ca(host, port, ca_file)`, `TlsStream.connect_insecure(host, port)`
+- `.read_bytes(max)`, `.write_all(data)`, `.close()`
+
+---
+
 ## `import "std/http";`
 
-HTTP/1.1 server built on `std/net`.
+Blocking and async HTTP/1.1 client and server built on `std/net` and `std/tls`.
 
-- **`Request`**: fields `method`, `target`, `path`, `query`, `version`, `headers: List<Header>`, `body`; methods `.header(name) -> Option<String>`, `.has_header(name) -> Bool`.
-- **`Response`**: `Response.new(status, content_type, body)`, `.text(...)`, `.html(...)`, `.json(...)`, `.no_content()`, `.redirect(status, location)`, `.with_header(name, value)`.
-- **`Server`**: `Server.bind(host, port)`, `.local_port()`, `.accept_once(handler)`, `.serve(handler)`, `.close()`, plus `http.listen(host, port, handler)`.
+- **Core Types**:
+  - `Request`: `method`, `target`, `path`, `query`, `version`, `headers: List<Header>`, `body`; `.header(name)`, `.has_header(name)`, `.query_params()`.
+  - `Response`: `Response.new(status, content_type, body)`, `.text(...)`, `.html(...)`, `.json(...)`, `.no_content()`, `.redirect(status, location)`, `.with_header(name, value)`, `.header(name)`, `.has_header(name)`.
+  - URL helpers: `http.parse_url(raw)`, `http.parse_query(raw_query)`, `http.url_encode(s)`, `http.url_decode(s)`.
+- **Blocking Server & Client**:
+  - `Server.bind(host, port)`, `.local_port()`, `.accept_once(handler)`, `.serve(handler)`, `.close()`, `http.listen(host, port, handler)`.
+  - `http.get(url)`, `http.post(url, content_type, body)`, `http.put(...)`, `http.delete(url)`, `http.request(method, url, headers, body)`, `http.request_with_ca(...)` (supports `http://` and `https://`).
+- **Async (`task fun`)**:
+  - `AsyncServer.bind(host, port)`, `.local_port()`, `.fd()`, `.close()`.
+  - `wait http.async_read_request(fd)`, `wait http.async_write_response(fd, move resp)`, `wait http.async_get(url)`, `wait http.async_post(...)`, `wait http.async_put(...)`, `wait http.async_delete(...)`, `wait http.async_request(...)`.
 
 ---
 
@@ -49,6 +70,14 @@ HTTP/1.1 server built on `std/net`.
   - `json.parse(in input: String) -> Result<JsonValue, String>`
   - `json.stringify(in val: JsonValue) -> String`
   - Helpers: `.is_null()`, `.as_bool()`, `.as_int()`, `.as_str()`, `.has_field(k)`, `.with_field(k, cb)`, `.with_array(cb)`.
+
+---
+
+## `import "std/csv";`, `import "std/string";` & `import "std/log";`
+
+- **`std/csv`**: `csv.parse(text)`, `csv.parse_with_delimiter(text, delim)`, `csv.parse_records(text) -> Result<List<Map<String, String>>, String>`, `csv.parse_records_with_delimiter(text, delim)`, `csv.stringify(rows)`, `csv.stringify_with_delimiter(rows, delim)`, `csv.stringify_row(row)`.
+- **`std/string`**: `StringBuilder` (`.new()`, `.push_str(s)`, `.push_byte(b)`, `.len()`, `.to_string()`), `to_lower`, `to_upper`, `trim_start`, `trim_end`, `index_of`, `index_of_from`, `last_index_of`, `strip_prefix`, `strip_suffix`, `count`, `replace`, `replace_n`, `join`, `repeat`, `lines`, `pad_left`, `pad_right`, `parse_int`.
+- **`std/log`**: `Level` (`Trace`, `Debug`, `Info`, `Warn`, `Error`), `log.parse_level(s)`, `Logger.new(target)`, `Logger.with_level(target, level)`, `Logger.json(target, level)`, `.set_level(level)`, `.trace/debug/info/warn/error(msg)`.
 
 ---
 

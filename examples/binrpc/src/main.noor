@@ -1,0 +1,334 @@
+// Concurrent binary RPC frame processor combining std/bytes, C FFI RAII handles,
+// and Channel<T> multi-worker pipelines.
+import "std/bytes" { ByteBuf, BytesView };
+import "./ffi" { CodecStats };
+import "./frame";
+import "./frame" { EncodedFrame, Frame };
+
+struct JobResult {
+    seq: Int,
+    ok: Bool,
+    compressed: Bool,
+    wire_len: Int,
+    decoded_len: Int,
+    error: String,
+}
+
+fun make_compressible_payload(tag: Int) ByteBuf {
+    mut b = ByteBuf.new();
+    b.push_str("RPC-ITEM-");
+    b.push_str(tag.to_string());
+    b.push(0); // embedded NUL byte to verify binary safety across FFI
+    let pad = ByteBuf.repeat(65 + (tag % 26), 96);
+    b.push_buf(pad);
+    b.push(0);
+    b.push_u32_be(tag * 17);
+    return b;
+}
+
+fun make_literal_payload(tag: Int) ByteBuf {
+    mut b = ByteBuf.new();
+    mut i = 0;
+    while i < 24 {
+        b.push((i * 13 + tag) % 256);
+        i += 1;
+    }
+    return b;
+}
+
+fun run_pipeline() Int {
+    let stats_res = CodecStats.new();
+    mut stats = match stats_res {
+        case Ok(s) { s }
+        case Err(e) {
+            println("fatal: " + e);
+            return -1;
+        }
+    };
+
+    let in_ch = Channel<ByteBuf>.bounded(8);
+    let out_ch = Channel<JobResult>.bounded(16);
+
+    let in_tx = in_ch.sender();
+    let in_rx1 = in_ch.receiver();
+    let in_rx2 = in_ch.receiver();
+    let in_rx3 = in_ch.receiver();
+
+    let out_tx1 = out_ch.sender();
+    let out_tx2 = out_ch.sender();
+    let out_tx3 = out_ch.sender();
+    let out_rx = out_ch.receiver();
+
+    let w1 = spawn_thread(fun() {
+        mut running = true;
+        while running {
+            match in_rx1.recv() {
+                case Some(wire) {
+                    let wire_len = wire.len();
+                    match frame.decode_frame(wire, 4096) {
+                        case Ok(f) {
+                            out_tx1.send(JobResult {
+                                seq: f.seq,
+                                ok: true,
+                                compressed: f.compressed,
+                                wire_len: wire_len,
+                                decoded_len: f.payload.len(),
+                                error: "",
+                            });
+                        }
+                        case Err(e) {
+                            out_tx1.send(JobResult {
+                                seq: -1,
+                                ok: false,
+                                compressed: false,
+                                wire_len: wire_len,
+                                decoded_len: 0,
+                                error: e,
+                            });
+                        }
+                    }
+                }
+                case None {
+                    running = false;
+                }
+            }
+        }
+        return 1;
+    });
+
+    let w2 = spawn_thread(fun() {
+        mut running = true;
+        while running {
+            match in_rx2.recv() {
+                case Some(wire) {
+                    let wire_len = wire.len();
+                    match frame.decode_frame(wire, 4096) {
+                        case Ok(f) {
+                            out_tx2.send(JobResult {
+                                seq: f.seq,
+                                ok: true,
+                                compressed: f.compressed,
+                                wire_len: wire_len,
+                                decoded_len: f.payload.len(),
+                                error: "",
+                            });
+                        }
+                        case Err(e) {
+                            out_tx2.send(JobResult {
+                                seq: -1,
+                                ok: false,
+                                compressed: false,
+                                wire_len: wire_len,
+                                decoded_len: 0,
+                                error: e,
+                            });
+                        }
+                    }
+                }
+                case None {
+                    running = false;
+                }
+            }
+        }
+        return 1;
+    });
+
+    let w3 = spawn_thread(fun() {
+        mut running = true;
+        while running {
+            match in_rx3.recv() {
+                case Some(wire) {
+                    let wire_len = wire.len();
+                    match frame.decode_frame(wire, 4096) {
+                        case Ok(f) {
+                            out_tx3.send(JobResult {
+                                seq: f.seq,
+                                ok: true,
+                                compressed: f.compressed,
+                                wire_len: wire_len,
+                                decoded_len: f.payload.len(),
+                                error: "",
+                            });
+                        }
+                        case Err(e) {
+                            out_tx3.send(JobResult {
+                                seq: -1,
+                                ok: false,
+                                compressed: false,
+                                wire_len: wire_len,
+                                decoded_len: 0,
+                                error: e,
+                            });
+                        }
+                    }
+                }
+                case None {
+                    running = false;
+                }
+            }
+        }
+        return 1;
+    });
+
+    // Producer sends 10 valid frames (5 compressible, 4 literal, 1 empty) + 1 corrupted frame.
+    let producer = spawn_thread(fun() {
+        mut i = 0;
+        while i < 5 {
+            let p = make_compressible_payload(i);
+            match frame.encode_frame(i + 1, p) {
+                case Ok(enc) {
+                    in_tx.send(move enc.wire);
+                }
+                case Err(_) {
+                }
+            }
+            i += 1;
+        }
+        mut j = 0;
+        while j < 4 {
+            let p = make_literal_payload(j);
+            match frame.encode_frame(100 + j, p) {
+                case Ok(enc) {
+                    in_tx.send(move enc.wire);
+                }
+                case Err(_) {
+                }
+            }
+            j += 1;
+        }
+        let empty = ByteBuf.new();
+        match frame.encode_frame(200, empty) {
+            case Ok(enc) {
+                in_tx.send(move enc.wire);
+            }
+            case Err(_) {
+            }
+        }
+        // Send a corrupted frame (flip a payload byte after CRC).
+        let p_bad = make_literal_payload(99);
+        match frame.encode_frame(999, p_bad) {
+            case Ok(mut enc) {
+                let _ = enc.wire.set(15, 255);
+                in_tx.send(move enc.wire);
+            }
+            case Err(_) {
+            }
+        }
+        return 11;
+    });
+
+    mut ok_count = 0;
+    mut err_count = 0;
+    mut comp_count = 0;
+    mut open = true;
+    while open {
+        match out_rx.recv() {
+            case Some(res) {
+                if res.ok {
+                    ok_count += 1;
+                    if res.compressed {
+                        comp_count += 1;
+                    }
+                    stats.record(res.wire_len, res.decoded_len, res.compressed);
+                } else {
+                    err_count += 1;
+                }
+            }
+            case None {
+                open = false;
+            }
+        }
+    }
+
+    let _ = producer.join();
+    let _ = w1.join();
+    let _ = w2.join();
+    let _ = w3.join();
+
+    if ok_count != 10 || err_count != 1 || comp_count != 5 || stats.frames() != 10 || stats.compressed_frames() != 5 {
+        return -1;
+    }
+    return ok_count;
+}
+
+fun main() {
+    let n = run_pipeline();
+    println("binrpc processed " + n.to_string() + " valid frames");
+}
+
+test "binrpc binary protocol, C FFI RLE codec, and concurrent worker pool under ASan" {
+    // 1. Compressible payload with embedded NUL bytes round-trips identically.
+    let p1 = make_compressible_payload(7);
+    let enc1 = match frame.encode_frame(42, p1) {
+        case Ok(e) { e }
+        case Err(msg) {
+            assert(false);
+            return;
+        }
+    };
+    assert(enc1.compressed);
+    assert(enc1.wire_payload_len < enc1.raw_len);
+
+    // Hex and Base64 wire encoding round-trips.
+    let hex_wire = enc1.wire.to_hex();
+    let from_hex = match ByteBuf.from_hex(hex_wire) {
+        case Ok(b) { b }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    assert(from_hex.equals(enc1.wire));
+
+    let b64_wire = enc1.wire.to_base64();
+    let from_b64 = match ByteBuf.from_base64(b64_wire) {
+        case Ok(b) { b }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    assert(from_b64.equals(enc1.wire));
+
+    // Zero-copy BytesView header inspection.
+    let view = BytesView.from_buf(move from_b64);
+    let magic_view = view.slice(0, 4);
+    assert_eq(magic_view.to_string(), "NRPC");
+
+    let dec1 = match frame.decode_frame(enc1.wire, 4096) {
+        case Ok(f) { f }
+        case Err(_) {
+            assert(false);
+            return;
+        }
+    };
+    assert_eq(dec1.seq, 42);
+    assert(dec1.compressed);
+    assert(dec1.payload.equals(p1));
+
+    // 2. Corrupt CRC-32 is rejected cleanly.
+    mut bad_crc = enc1.wire.clone_buf();
+    let _ = bad_crc.set(6, 99);
+    match frame.decode_frame(bad_crc, 4096) {
+        case Ok(_) {
+            assert(false);
+        }
+        case Err(msg) {
+            assert_eq(msg, "CRC-32 mismatch");
+        }
+    }
+
+    // 3. Truncated frame is rejected cleanly.
+    let short_buf = ByteBuf.from_string("NRPC");
+    match frame.decode_frame(short_buf, 4096) {
+        case Ok(_) {
+            assert(false);
+        }
+        case Err(msg) {
+            assert_eq(msg, "frame too short");
+        }
+    }
+
+    // 4. Concurrent 3-worker Channel + RAII C FFI pipeline.
+    assert_eq(run_pipeline(), 10);
+}

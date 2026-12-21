@@ -1,0 +1,179 @@
+// Binary framed RPC wire protocol over std/bytes + C FFI RLE compression.
+// Wire layout (big-endian):
+//   [0..4)    Magic "NRPC" (0x4E 0x52 0x50 0x43)
+//   [4]       Version (1)
+//   [5]       Flags (bit 0: RLE compressed)
+//   [6..10)   Sequence ID (u32 BE)
+//   [10..14)  Wire payload length (u32 BE)
+//   [14..14+N) Payload bytes (raw or RLE compressed)
+//   [14+N..18+N) IEEE 802.3 CRC-32 over [0..14+N) (u32 BE)
+import "std/bytes" { ByteBuf, ByteReader };
+import "./ffi";
+
+struct Frame {
+    seq: Int,
+    compressed: Bool,
+    payload: ByteBuf,
+}
+
+struct EncodedFrame {
+    wire: ByteBuf,
+    compressed: Bool,
+    raw_len: Int,
+    wire_payload_len: Int,
+}
+
+fun encode_frame(seq: Int, in payload: ByteBuf) Result<EncodedFrame, String> {
+    let raw_len = payload.len();
+    mut wire_payload = payload.clone_buf();
+    mut flags = 0;
+    mut compressed = false;
+
+    if raw_len > 0 {
+        match ffi.compress(payload) {
+            case Ok(comp) {
+                if comp.len() < raw_len {
+                    wire_payload = move comp;
+                    flags = 1;
+                    compressed = true;
+                }
+            }
+            case Err(e) {
+                return Err(e);
+            }
+        }
+    }
+
+    let wire_payload_len = wire_payload.len();
+    mut buf = ByteBuf.new();
+    buf.push_str("NRPC");
+    buf.push(1);
+    buf.push(flags);
+    buf.push_u32_be(seq);
+    buf.push_u32_be(wire_payload_len);
+    buf.push_buf(wire_payload);
+
+    let checksum = buf.crc32();
+    buf.push_u32_be(checksum);
+
+    return Ok(EncodedFrame {
+        wire: move buf,
+        compressed: compressed,
+        raw_len: raw_len,
+        wire_payload_len: wire_payload_len,
+    });
+}
+
+fun decode_frame(in wire: ByteBuf, max_payload: Int) Result<Frame, String> {
+    let total = wire.len();
+    if total < 18 {
+        return Err("frame too short");
+    }
+
+    let body = wire.slice(0, total - 4);
+    let expected_crc = body.crc32();
+    mut stored_crc = 0;
+    match wire.read_u32_be(total - 4) {
+        case Some(c) {
+            stored_crc = c;
+        }
+        case None {
+            return Err("missing trailing CRC-32");
+        }
+    }
+    if stored_crc != expected_crc {
+        return Err("CRC-32 mismatch");
+    }
+
+    mut reader = ByteReader.from_buf(wire.clone_buf());
+    mut magic = ByteBuf.new();
+    match reader.read_bytes(4) {
+        case Some(m) {
+            magic = move m;
+        }
+        case None {
+            return Err("truncated magic");
+        }
+    }
+    if magic.to_string() != "NRPC" {
+        return Err("invalid magic header");
+    }
+
+    mut version = 0;
+    match reader.read_u8() {
+        case Some(v) {
+            version = v;
+        }
+        case None {
+            return Err("truncated version");
+        }
+    }
+    if version != 1 {
+        return Err("unsupported protocol version " + version.to_string());
+    }
+
+    mut flags = 0;
+    match reader.read_u8() {
+        case Some(f) {
+            flags = f;
+        }
+        case None {
+            return Err("truncated flags");
+        }
+    }
+
+    mut seq = 0;
+    match reader.read_u32_be() {
+        case Some(s) {
+            seq = s;
+        }
+        case None {
+            return Err("truncated sequence id");
+        }
+    }
+
+    mut wire_len = 0;
+    match reader.read_u32_be() {
+        case Some(n) {
+            wire_len = n;
+        }
+        case None {
+            return Err("truncated payload length");
+        }
+    }
+
+    if wire_len != (total - 18) {
+        return Err("payload length header mismatch");
+    }
+
+    mut wire_payload = ByteBuf.new();
+    match reader.read_bytes(wire_len) {
+        case Some(p) {
+            wire_payload = move p;
+        }
+        case None {
+            return Err("truncated payload");
+        }
+    }
+
+    let is_compressed = (flags % 2) == 1;
+    mut payload = ByteBuf.new();
+    if is_compressed {
+        match ffi.decompress(wire_payload, max_payload) {
+            case Ok(raw) {
+                payload = move raw;
+            }
+            case Err(e) {
+                return Err(e);
+            }
+        }
+    } else {
+        payload = move wire_payload;
+    }
+
+    return Ok(Frame {
+        seq: seq,
+        compressed: is_compressed,
+        payload: move payload,
+    });
+}

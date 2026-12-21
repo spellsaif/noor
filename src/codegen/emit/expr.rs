@@ -176,8 +176,20 @@ pub(in crate::codegen) fn emit_lvalue(expr: &IrExpr, program: &IrProgram) -> Str
                 unreachable!("index base must be List");
             };
             let lc = &program.lists[lid.0].c_name;
-            let ptr_c = emit_place_or_temp_addr(base, program);
             let idx_c = emit_expr(index, program);
+            if let IrExprKind::Var {
+                c_name,
+                is_mut_param,
+            } = &base.kind
+            {
+                if let Some(fast_ptr) = super::opt::fast_list_ptr(c_name) {
+                    return format!("({fast_ptr}[{idx_c}])");
+                }
+                if *is_mut_param && super::opt::is_cached_slice(c_name) {
+                    return format!("(*noor_slice_at_{lc}({c_name}__data, {c_name}__len, {idx_c}))");
+                }
+            }
+            let ptr_c = emit_place_or_temp_addr(base, program);
             format!("(*noor_list_at_{lc}({ptr_c}, {idx_c}))")
         }
         _ => unreachable!("typecheck guarantees assignment/mut target is a place expression"),
@@ -191,19 +203,25 @@ pub(in crate::codegen) fn emit_place_addr(expr: &IrExpr, program: &IrProgram) ->
             is_mut_param: true,
         } => c_name.clone(),
         IrExprKind::Index { base, index } => {
-            let Type::List(lid) = base.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
-            let ptr_c = emit_place_or_temp_addr(base, program);
+            let lc = container_c_name(base, program);
             let idx_c = emit_expr(index, program);
+            if let IrExprKind::Var {
+                c_name,
+                is_mut_param,
+            } = &base.kind
+            {
+                if let Some(fast_ptr) = super::opt::fast_list_ptr(c_name) {
+                    return format!("(&{fast_ptr}[{idx_c}])");
+                }
+                if *is_mut_param && super::opt::is_cached_slice(c_name) {
+                    return format!("noor_slice_at_{lc}({c_name}__data, {c_name}__len, {idx_c})");
+                }
+            }
+            let ptr_c = emit_place_or_temp_addr(base, program);
             format!("noor_list_at_{lc}({ptr_c}, {idx_c})")
         }
         IrExprKind::PoolGet { pool, handle } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr_c = emit_place_or_temp_addr(pool, program);
             let h_c = emit_expr(handle, program);
             format!("noor_pool_ptr_{pc}({ptr_c}, {h_c})")
@@ -236,12 +254,28 @@ pub(in crate::codegen) fn emit_c_string_literal(s: &str) -> String {
             b'\t' => out.push_str("\\t"),
             0x20..=0x7e => out.push(b as char),
             other => {
-                write!(out, "\\x{other:02x}").unwrap();
+                emit!(out, "\\x{other:02x}");
             }
         }
     }
     out.push('"');
     out
+}
+
+fn container_c_name<'a>(expr: &IrExpr, program: &'a IrProgram) -> &'a str {
+    match expr.ty {
+        Type::List(id) => &program.lists[id.0].c_name,
+        Type::Map(id) => &program.maps[id.0].c_name,
+        Type::Pool(id) => &program.pools[id.0].c_name,
+        Type::Shared(id) => &program.shares[id.0].c_name,
+        Type::Weak(id) => &program.weaks[id.0].c_name,
+        Type::Channel(id) => &program.channels[id.0].c_name,
+        Type::Mutex(id) => &program.mutexes[id.0].c_name,
+        Type::RwLock(id) => &program.rwlocks[id.0].c_name,
+        Type::ArenaRef(id) => &program.arena_refs[id.0].c_name,
+        Type::Thread(id) => &program.threads[id.0].c_name,
+        _ => unreachable!("expected container/handle type"),
+    }
 }
 
 pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> String {
@@ -312,46 +346,43 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
                 lc = l.c_name
             )
         }
-        IrExprKind::StringConcat { left, right } => {
-            format!(
-                "noor_str_concat({}, {})",
-                emit_expr(left, program),
-                emit_expr(right, program)
-            )
-        }
-        IrExprKind::StringLen { expr: inner } => {
-            let ptr = emit_place_or_temp_addr(inner, program);
-            format!("noor_str_len({ptr})")
-        }
+        IrExprKind::BuiltinCall { op, args } => emit_builtin_call(*op, args, expr.ty, program),
         IrExprKind::ListLen { expr: inner } => {
+            if let IrExprKind::Var {
+                c_name,
+                is_mut_param: true,
+            } = &inner.kind
+                && super::opt::is_cached_slice(c_name)
+            {
+                return format!("{c_name}__len");
+            }
             let inner_c = emit_expr(inner, program);
             format!("({inner_c}).len")
         }
         IrExprKind::ListPush { list, item } => {
-            let Type::List(lid) = list.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
+            let lc = container_c_name(list, program);
             let ptr = emit_place_addr(list, program);
             let item_c = emit_expr(item, program);
             format!("noor_list_push_{lc}({ptr}, {item_c})")
         }
         IrExprKind::ListPop { list, .. } => {
-            let Type::List(lid) = list.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
+            let lc = container_c_name(list, program);
             let ptr = emit_place_addr(list, program);
             format!("noor_list_pop_{lc}({ptr})")
         }
         IrExprKind::ListSwap { list, i, j } => {
-            let Type::List(lid) = list.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
-            let ptr = emit_place_addr(list, program);
+            let lc = container_c_name(list, program);
             let i_c = emit_expr(i, program);
             let j_c = emit_expr(j, program);
+            if let IrExprKind::Var {
+                c_name,
+                is_mut_param: true,
+            } = &list.kind
+                && super::opt::is_cached_slice(c_name)
+            {
+                return format!("noor_slice_swap_{lc}({c_name}__data, {c_name}__len, {i_c}, {j_c})");
+            }
+            let ptr = emit_place_addr(list, program);
             format!("noor_list_swap_{lc}({ptr}, {i_c}, {j_c})")
         }
         IrExprKind::ListWithPairMut {
@@ -361,10 +392,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             callback,
             ..
         } => {
-            let Type::List(lid) = list.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
+            let lc = container_c_name(list, program);
             let ptr = emit_place_addr(list, program);
             let i_c = emit_expr(i, program);
             let j_c = emit_expr(j, program);
@@ -377,81 +405,11 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             callback,
             ..
         } => {
-            let Type::List(lid) = list.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
+            let lc = container_c_name(list, program);
             let ptr = emit_place_addr(list, program);
             let mid_c = emit_expr(mid, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_list_with_split_mut_{lc}({ptr}, {mid_c}, {cb_c})")
-        }
-        IrExprKind::SpanNew { start, len } => {
-            format!(
-                "noor_span_new({}, {})",
-                emit_expr(start, program),
-                emit_expr(len, program)
-            )
-        }
-        IrExprKind::SpanStart { expr } => {
-            format!("((long long)({}).start)", emit_expr(expr, program))
-        }
-        IrExprKind::SpanLen { expr } => {
-            format!("((long long)({}).len)", emit_expr(expr, program))
-        }
-        IrExprKind::StringSlice { s, span } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let sp_c = emit_expr(span, program);
-            format!("noor_str_slice({ptr}, {sp_c})")
-        }
-        IrExprKind::StringTrySlice { s, span, .. } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let sp_c = emit_expr(span, program);
-            format!("noor_str_try_slice({ptr}, {sp_c})")
-        }
-        IrExprKind::StringContains { s, arg } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let arg_ptr = emit_place_or_temp_addr(arg, program);
-            format!("noor_str_contains({ptr}, {arg_ptr})")
-        }
-        IrExprKind::StringStartsWith { s, arg } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let arg_ptr = emit_place_or_temp_addr(arg, program);
-            format!("noor_str_starts_with({ptr}, {arg_ptr})")
-        }
-        IrExprKind::StringCompare { s, arg } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let arg_ptr = emit_place_or_temp_addr(arg, program);
-            format!("noor_str_compare({ptr}, {arg_ptr})")
-        }
-        IrExprKind::StringEndsWith { s, arg } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let arg_ptr = emit_place_or_temp_addr(arg, program);
-            format!("noor_str_ends_with({ptr}, {arg_ptr})")
-        }
-        IrExprKind::StringTrim { s } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            format!("noor_str_trim({ptr})")
-        }
-        IrExprKind::StringSplit { s, arg, list_id } => {
-            let ptr = emit_place_or_temp_addr(s, program);
-            let arg_ptr = emit_place_or_temp_addr(arg, program);
-            let lc = &program.lists[list_id.0].c_name;
-            format!("noor_str_split_{lc}({ptr}, {arg_ptr})")
-        }
-        IrExprKind::ArenaNew => "noor_arena_new()".to_string(),
-        IrExprKind::ArenaAllocStr { arena, s } => {
-            let a_c = emit_expr(arena, program);
-            let ptr = emit_place_or_temp_addr(s, program);
-            format!("noor_arena_alloc_str({a_c}, {ptr})")
-        }
-        IrExprKind::ArenaSlice { arena, span } => {
-            let a_c = emit_expr(arena, program);
-            let sp_c = emit_expr(span, program);
-            format!("noor_arena_slice({a_c}, {sp_c})")
-        }
-        IrExprKind::ArenaBytesUsed { arena } => {
-            format!("noor_arena_bytes_used({})", emit_expr(arena, program))
         }
         IrExprKind::ArenaAlloc {
             arena,
@@ -465,19 +423,13 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("noor_arena_alloc_{rc}({a_c}, {val_c})")
         }
         IrExprKind::ArenaGet { arena, r, .. } => {
-            let Type::ArenaRef(rid) = r.ty else {
-                unreachable!();
-            };
-            let rc = &program.arena_refs[rid.0].c_name;
+            let rc = container_c_name(r, program);
             let a_c = emit_expr(arena, program);
             let r_c = emit_expr(r, program);
             format!("(*noor_arena_ptr_{rc}({a_c}, {r_c}))")
         }
         IrExprKind::ArenaSet { arena, r, val, .. } => {
-            let Type::ArenaRef(rid) = r.ty else {
-                unreachable!();
-            };
-            let rc = &program.arena_refs[rid.0].c_name;
+            let rc = container_c_name(r, program);
             let a_c = emit_expr(arena, program);
             let r_c = emit_expr(r, program);
             let val_c = emit_expr(val, program);
@@ -486,10 +438,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
         IrExprKind::ArenaWithMut {
             arena, r, callback, ..
         } => {
-            let Type::ArenaRef(rid) = r.ty else {
-                unreachable!();
-            };
-            let rc = &program.arena_refs[rid.0].c_name;
+            let rc = container_c_name(r, program);
             let a_c = emit_expr(arena, program);
             let r_c = emit_expr(r, program);
             let cb_c = emit_call_arg_c(callback, program);
@@ -508,48 +457,33 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("({}).len", emit_expr(expr, program))
         }
         IrExprKind::MapContains { map, key } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_or_temp_addr(map, program);
             let key_c = emit_expr(key, program);
             format!("noor_map_contains_{mc}({ptr}, {key_c})")
         }
         IrExprKind::MapInsert { map, key, val } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_addr(map, program);
             let key_c = emit_expr(key, program);
             let val_c = emit_expr(val, program);
             format!("noor_map_insert_{mc}({ptr}, {key_c}, {val_c})")
         }
         IrExprKind::MapRemove { map, key, .. } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_addr(map, program);
             let key_c = emit_expr(key, program);
             format!("noor_map_remove_{mc}({ptr}, {key_c})")
         }
         IrExprKind::MapWith { map, key, callback } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_or_temp_addr(map, program);
             let key_c = emit_expr(key, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_map_with_{mc}({ptr}, {key_c}, {cb_c})")
         }
         IrExprKind::MapWithMut { map, key, callback } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_addr(map, program);
             let key_c = emit_expr(key, program);
             let cb_c = emit_call_arg_c(callback, program);
@@ -561,10 +495,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             default_val,
             callback,
         } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_addr(map, program);
             let key_c = emit_expr(key, program);
             let def_c = emit_expr(default_val, program);
@@ -579,64 +510,43 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("({}).len", emit_expr(expr, program))
         }
         IrExprKind::PoolInsert { pool, val, .. } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_addr(pool, program);
             let val_c = emit_expr(val, program);
             format!("noor_pool_insert_{pc}({ptr}, {val_c})")
         }
         IrExprKind::PoolContains { pool, handle } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_or_temp_addr(pool, program);
             let h_c = emit_expr(handle, program);
             format!("noor_pool_contains_{pc}({ptr}, {h_c})")
         }
         IrExprKind::PoolRemove { pool, handle, .. } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_addr(pool, program);
             let h_c = emit_expr(handle, program);
             format!("noor_pool_remove_{pc}({ptr}, {h_c})")
         }
         IrExprKind::PoolGet { pool, handle } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_or_temp_addr(pool, program);
             let h_c = emit_expr(handle, program);
             format!("(*noor_pool_ptr_{pc}({ptr}, {h_c}))")
         }
         IrExprKind::PoolTryGet { pool, handle, .. } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_or_temp_addr(pool, program);
             let h_c = emit_expr(handle, program);
             format!("noor_pool_try_get_{pc}({ptr}, {h_c})")
         }
         IrExprKind::ListTryGet { list, index, .. } => {
-            let Type::List(lid) = list.ty else {
-                unreachable!();
-            };
-            let lc = &program.lists[lid.0].c_name;
+            let lc = container_c_name(list, program);
             let ptr = emit_place_or_temp_addr(list, program);
             let idx_c = emit_expr(index, program);
             format!("noor_list_try_get_{lc}({ptr}, {idx_c})")
         }
         IrExprKind::MapTryGet { map, key, .. } => {
-            let Type::Map(mid) = map.ty else {
-                unreachable!();
-            };
-            let mc = &program.maps[mid.0].c_name;
+            let mc = container_c_name(map, program);
             let ptr = emit_place_or_temp_addr(map, program);
             let k_c = emit_expr(key, program);
             format!("noor_map_try_get_{mc}({ptr}, {k_c})")
@@ -646,10 +556,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             handle,
             callback,
         } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_or_temp_addr(pool, program);
             let h_c = emit_expr(handle, program);
             let cb_c = emit_call_arg_c(callback, program);
@@ -660,10 +567,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             handle,
             callback,
         } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_addr(pool, program);
             let h_c = emit_expr(handle, program);
             let cb_c = emit_call_arg_c(callback, program);
@@ -675,10 +579,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             h2,
             callback,
         } => {
-            let Type::Pool(pid) = pool.ty else {
-                unreachable!();
-            };
-            let pc = &program.pools[pid.0].c_name;
+            let pc = container_c_name(pool, program);
             let ptr = emit_place_addr(pool, program);
             let h1_c = emit_expr(h1, program);
             let h2_c = emit_expr(h2, program);
@@ -691,67 +592,43 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("noor_shared_new_{sc}({val_c})")
         }
         IrExprKind::SharedWith { shared, callback } => {
-            let Type::Shared(sid) = shared.ty else {
-                unreachable!();
-            };
-            let sc = &program.shares[sid.0].c_name;
+            let sc = container_c_name(shared, program);
             let s_c = emit_expr(shared, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_shared_with_{sc}({s_c}, {cb_c})")
         }
         IrExprKind::SharedGet { expr } => {
-            let Type::Shared(sid) = expr.ty else {
-                unreachable!();
-            };
-            let sc = &program.shares[sid.0].c_name;
+            let sc = container_c_name(expr, program);
             let s_c = emit_expr(expr, program);
             format!("noor_shared_get_{sc}({s_c})")
         }
         IrExprKind::SharedDowngrade { expr, .. } => {
-            let Type::Shared(sid) = expr.ty else {
-                unreachable!();
-            };
-            let sc = &program.shares[sid.0].c_name;
+            let sc = container_c_name(expr, program);
             let s_c = emit_expr(expr, program);
             format!("noor_shared_downgrade_{sc}({s_c})")
         }
         IrExprKind::SharedStrongCount { expr } => {
-            let Type::Shared(sid) = expr.ty else {
-                unreachable!();
-            };
-            let sc = &program.shares[sid.0].c_name;
+            let sc = container_c_name(expr, program);
             let s_c = emit_expr(expr, program);
             format!("noor_shared_strong_count_{sc}({s_c})")
         }
         IrExprKind::SharedWeakCount { expr } => {
-            let Type::Shared(sid) = expr.ty else {
-                unreachable!();
-            };
-            let sc = &program.shares[sid.0].c_name;
+            let sc = container_c_name(expr, program);
             let s_c = emit_expr(expr, program);
             format!("noor_shared_weak_count_{sc}({s_c})")
         }
         IrExprKind::WeakUpgrade { weak, .. } => {
-            let Type::Weak(wid) = weak.ty else {
-                unreachable!();
-            };
-            let wc = &program.weaks[wid.0].c_name;
+            let wc = container_c_name(weak, program);
             let w_c = emit_expr(weak, program);
             format!("noor_weak_upgrade_{wc}({w_c})")
         }
         IrExprKind::WeakStrongCount { expr } => {
-            let Type::Weak(wid) = expr.ty else {
-                unreachable!();
-            };
-            let wc = &program.weaks[wid.0].c_name;
+            let wc = container_c_name(expr, program);
             let w_c = emit_expr(expr, program);
             format!("noor_weak_strong_count_{wc}({w_c})")
         }
         IrExprKind::WeakWeakCount { expr } => {
-            let Type::Weak(wid) = expr.ty else {
-                unreachable!();
-            };
-            let wc = &program.weaks[wid.0].c_name;
+            let wc = container_c_name(expr, program);
             let w_c = emit_expr(expr, program);
             format!("noor_weak_weak_count_{wc}({w_c})")
         }
@@ -864,7 +741,24 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
         IrExprKind::Call { c_callee, args } => {
             let args_c = args
                 .iter()
-                .map(|arg| emit_call_arg_c(arg, program))
+                .enumerate()
+                .map(|(idx, arg)| {
+                    if super::opt::is_slice_abi_param(c_callee, idx)
+                        && let IrCallArg::Value { expr: a_expr, .. } = arg
+                    {
+                        if let IrExprKind::Var {
+                            c_name,
+                            is_mut_param: true,
+                        } = &a_expr.kind
+                            && super::opt::is_cached_slice(c_name)
+                        {
+                            return format!("{c_name}__data, {c_name}__len");
+                        }
+                        let ptr = emit_place_or_temp_addr(a_expr, program);
+                        return format!("({ptr})->data, ({ptr})->len");
+                    }
+                    emit_call_arg_c(arg, program)
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("{c_callee}({args_c})")
@@ -891,19 +785,13 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("noor_mutex_new_{mc}({val_c})")
         }
         IrExprKind::MutexLock { mutex, callback } => {
-            let Type::Mutex(mid) = mutex.ty else {
-                unreachable!();
-            };
-            let mc = &program.mutexes[mid.0].c_name;
+            let mc = container_c_name(mutex, program);
             let m_c = emit_expr(mutex, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_mutex_lock_{mc}({m_c}, {cb_c})")
         }
         IrExprKind::MutexGet { expr } => {
-            let Type::Mutex(mid) = expr.ty else {
-                unreachable!();
-            };
-            let mc = &program.mutexes[mid.0].c_name;
+            let mc = container_c_name(expr, program);
             let m_c = emit_expr(expr, program);
             format!("noor_mutex_get_{mc}({m_c})")
         }
@@ -913,28 +801,19 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("noor_rwlock_new_{rc}({val_c})")
         }
         IrExprKind::RwLockRead { rwlock, callback } => {
-            let Type::RwLock(rid) = rwlock.ty else {
-                unreachable!();
-            };
-            let rc = &program.rwlocks[rid.0].c_name;
+            let rc = container_c_name(rwlock, program);
             let rw_c = emit_expr(rwlock, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_rwlock_read_{rc}({rw_c}, {cb_c})")
         }
         IrExprKind::RwLockWrite { rwlock, callback } => {
-            let Type::RwLock(rid) = rwlock.ty else {
-                unreachable!();
-            };
-            let rc = &program.rwlocks[rid.0].c_name;
+            let rc = container_c_name(rwlock, program);
             let rw_c = emit_expr(rwlock, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_rwlock_write_{rc}({rw_c}, {cb_c})")
         }
         IrExprKind::RwLockGet { expr } => {
-            let Type::RwLock(rid) = expr.ty else {
-                unreachable!();
-            };
-            let rc = &program.rwlocks[rid.0].c_name;
+            let rc = container_c_name(expr, program);
             let rw_c = emit_expr(expr, program);
             format!("noor_rwlock_get_{rc}({rw_c})")
         }
@@ -951,10 +830,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("noor_spawn_helper_{lifted_id}({args_c})")
         }
         IrExprKind::ThreadJoin { thread } => {
-            let Type::Thread(tid) = thread.ty else {
-                unreachable!();
-            };
-            let tc = &program.threads[tid.0].c_name;
+            let tc = container_c_name(thread, program);
             let t_c = emit_expr(thread, program);
             format!("noor_thread_join_{tc}({t_c})")
         }
@@ -968,26 +844,17 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             format!("noor_chan_new_{cc}({cap_c})")
         }
         IrExprKind::ChannelSender { channel, .. } => {
-            let Type::Channel(cid) = channel.ty else {
-                unreachable!();
-            };
-            let cc = &program.channels[cid.0].c_name;
+            let cc = container_c_name(channel, program);
             let ch_c = emit_expr(channel, program);
             format!("noor_chan_sender_{cc}({ch_c})")
         }
         IrExprKind::ChannelReceiver { channel, .. } => {
-            let Type::Channel(cid) = channel.ty else {
-                unreachable!();
-            };
-            let cc = &program.channels[cid.0].c_name;
+            let cc = container_c_name(channel, program);
             let ch_c = emit_expr(channel, program);
             format!("noor_chan_receiver_{cc}({ch_c})")
         }
         IrExprKind::ChannelSend { channel, val } => {
-            let Type::Channel(cid) = channel.ty else {
-                unreachable!();
-            };
-            let cc = &program.channels[cid.0].c_name;
+            let cc = container_c_name(channel, program);
             let ch_c = emit_expr(channel, program);
             let val_c = emit_expr(val, program);
             format!("noor_chan_send_{cc}(({ch_c}).state, {val_c})")
@@ -997,19 +864,13 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             non_blocking,
             ..
         } => {
-            let Type::Channel(cid) = channel.ty else {
-                unreachable!();
-            };
-            let cc = &program.channels[cid.0].c_name;
+            let cc = container_c_name(channel, program);
             let ch_c = emit_expr(channel, program);
             let func = if *non_blocking { "noor_chan_try_recv" } else { "noor_chan_recv" };
             format!("{func}_{cc}(({ch_c}).state)")
         }
         IrExprKind::ChannelClose { channel } => {
-            let Type::Channel(cid) = channel.ty else {
-                unreachable!();
-            };
-            let cc = &program.channels[cid.0].c_name;
+            let cc = container_c_name(channel, program);
             let ch_c = emit_expr(channel, program);
             format!("noor_chan_close_{cc}(({ch_c}).state)")
         }
@@ -1092,7 +953,10 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
                 | Type::Sender(_)
                 | Type::Receiver(_)
                 | Type::Future(_)
-                | Type::ArenaRef(_) => {
+                | Type::ArenaRef(_)
+                | Type::DynTrait(_)
+                | Type::BoxDynTrait(_)
+                | Type::BoxClosure(_) => {
                     unreachable!("typecheck rejects unsupported types in println")
                 }
             }
@@ -1102,72 +966,10 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let msg_lit = emit_c_string_literal(msg);
             format!("(__extension__ ({{ if (NOOR_UNLIKELY(!({cond_c}))) noor_panic({msg_lit}); }}))")
         }
-        IrExprKind::StringByteAt { s, index } => {
-            let s_ptr = emit_place_or_temp_addr(s, program);
-            let idx_c = emit_expr(index, program);
-            format!("noor_str_byte_at({s_ptr}, {idx_c})")
-        }
         IrExprKind::StringWithCstr { s, callback } => {
             let s_c = emit_expr(s, program);
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_str_with_cstr({s_c}, {cb_c})")
-        }
-        IrExprKind::PtrNull => "((void *)0)".to_string(),
-        IrExprKind::PtrIsNull { ptr } => {
-            let p_c = emit_expr(ptr, program);
-            format!("(({p_c}) == (void *)0)")
-        }
-        IrExprKind::PtrOffset { ptr, bytes } => {
-            let p_c = emit_expr(ptr, program);
-            let b_c = emit_expr(bytes, program);
-            format!("noor_ptr_offset({p_c}, {b_c})")
-        }
-        IrExprKind::PtrReadByte { ptr } => {
-            let p_c = emit_expr(ptr, program);
-            format!("noor_ptr_read_byte({p_c})")
-        }
-        IrExprKind::PtrWriteByte { ptr, byte } => {
-            let p_c = emit_expr(ptr, program);
-            let b_c = emit_expr(byte, program);
-            format!("noor_ptr_write_byte({p_c}, {b_c})")
-        }
-        IrExprKind::PtrReadInt { ptr } => {
-            let p_c = emit_expr(ptr, program);
-            format!("noor_ptr_read_int({p_c})")
-        }
-        IrExprKind::PtrWriteInt { ptr, val } => {
-            let p_c = emit_expr(ptr, program);
-            let v_c = emit_expr(val, program);
-            format!("noor_ptr_write_int({p_c}, {v_c})")
-        }
-        IrExprKind::PtrToString { ptr } => {
-            let p_c = emit_expr(ptr, program);
-            format!("noor_ptr_to_string({p_c})")
-        }
-        IrExprKind::PtrToStringLen { ptr, len } => {
-            let p_c = emit_expr(ptr, program);
-            let len_c = emit_expr(len, program);
-            format!("noor_ptr_to_string_len({p_c}, {len_c})")
-        }
-        IrExprKind::IntToString { expr } => {
-            let e_c = emit_expr(expr, program);
-            format!("noor_int_to_string({e_c})")
-        }
-        IrExprKind::UIntToString { expr } => {
-            let e_c = emit_expr(expr, program);
-            format!("noor_uint_to_string({e_c})")
-        }
-        IrExprKind::FloatToString { expr } => {
-            let e_c = emit_expr(expr, program);
-            format!("noor_float_to_string({e_c})")
-        }
-        IrExprKind::BoolToString { expr } => {
-            let e_c = emit_expr(expr, program);
-            format!("noor_bool_to_string({e_c})")
-        }
-        IrExprKind::StringFromByte { byte } => {
-            let b_c = emit_expr(byte, program);
-            format!("noor_str_from_byte({b_c})")
         }
         IrExprKind::ExternCall {
             name,
@@ -1194,66 +996,6 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
                 ExternAbiType::CStr => format!("((void *)({call}))"),
                 _ => call,
             }
-        }
-        IrExprKind::FileOpen {
-            path,
-            mode,
-            result_enum,
-        } => {
-            let ec = &program.enums[result_enum.0].c_name;
-            let p_c = emit_expr(path, program);
-            let m_c = emit_expr(mode, program);
-            format!("noor_file_open_{ec}({p_c}, {m_c})")
-        }
-        IrExprKind::FileReadAll { file } => {
-            let f_c = emit_expr(file, program);
-            format!("noor_file_read_all({f_c})")
-        }
-        IrExprKind::FileReadLine { file, option_enum } => {
-            let ec = &program.enums[option_enum.0].c_name;
-            let f_ptr = emit_place_addr(file, program);
-            format!("noor_file_read_line_{ec}({f_ptr})")
-        }
-        IrExprKind::FileWriteStr {
-            file,
-            s,
-            result_enum,
-        } => {
-            let ec = &program.enums[result_enum.0].c_name;
-            let f_ptr = emit_place_addr(file, program);
-            let s_c = emit_expr(s, program);
-            format!("noor_file_write_str_{ec}({f_ptr}, {s_c})")
-        }
-        IrExprKind::FileFlush { file } => {
-            let f_c = emit_expr(file, program);
-            format!("noor_file_flush({f_c})")
-        }
-        IrExprKind::FileClose { file } => {
-            let f_ptr = emit_place_addr(file, program);
-            format!("noor_drop_File({f_ptr})")
-        }
-        IrExprKind::ReadFile { path, result_enum } => {
-            let ec = &program.enums[result_enum.0].c_name;
-            let p_c = emit_expr(path, program);
-            format!("noor_read_file_{ec}({p_c})")
-        }
-        IrExprKind::WriteFile {
-            path,
-            contents,
-            result_enum,
-        } => {
-            let ec = &program.enums[result_enum.0].c_name;
-            let p_c = emit_expr(path, program);
-            let c_c = emit_expr(contents, program);
-            format!("noor_write_file_{ec}({p_c}, {c_c})")
-        }
-        IrExprKind::StdinReadLine { option_enum } => {
-            let ec = &program.enums[option_enum.0].c_name;
-            format!("noor_stdin_read_line_{ec}()")
-        }
-        IrExprKind::ProgramArgs { list_id } => {
-            let lc = &program.lists[list_id.0].c_name;
-            format!("noor_program_args_{lc}()")
         }
         IrExprKind::EnumVariantTagIs { expr, tag } => {
             let Type::Enum(eid) = expr.ty else {
@@ -1302,12 +1044,12 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let fc = &fut.c_name;
             if fut.out_ty == Type::Void {
                 format!(
-                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); __noor_next_wake_ms = -1LL; while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf)) break; __noor_reactor_wait(); }} __noor_reactor_drain_tasks(); }}))"
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); __NoorReactorFrame __rf; __noor_reactor_enter(&__rf); while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf)) break; __noor_reactor_wait(); }} __noor_reactor_leave(&__rf); }}))"
                 )
             } else {
                 let out_c = c_type(fut.out_ty, program);
                 format!(
-                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); {out_c} __bout; __noor_next_wake_ms = -1LL; while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf, &__bout)) break; __noor_reactor_wait(); }} __noor_reactor_drain_tasks(); __bout; }}))"
+                    "(__extension__ ({{ noor_{fc} __bf = ({fut_c}); {out_c} __bout = {{0}}; __NoorReactorFrame __rf; __noor_reactor_enter(&__rf); while (1) {{ __noor_reactor_poll_tasks(); if (noor_poll_{fc}(&__bf, &__bout)) break; __noor_reactor_wait(); }} __noor_reactor_leave(&__rf); __bout; }}))"
                 )
             }
         }
@@ -1351,71 +1093,73 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let fut_c = emit_expr(future, program);
             format!("__noor_spawn_{fc}({fut_c})")
         }
-        IrExprKind::AtomicIntNew { val } => {
-            let v_c = emit_expr(val, program);
-            format!("noor_atomic_int_new({v_c})")
-        }
-        IrExprKind::AtomicIntLoad { atom } => {
-            let a_c = emit_expr(atom, program);
-            format!("noor_atomic_int_load({a_c})")
-        }
-        IrExprKind::AtomicIntStore { atom, val } => {
-            let a_c = emit_expr(atom, program);
-            let v_c = emit_expr(val, program);
-            format!("noor_atomic_int_store({a_c}, {v_c})")
-        }
-        IrExprKind::AtomicIntSwap { atom, val } => {
-            let a_c = emit_expr(atom, program);
-            let v_c = emit_expr(val, program);
-            format!("noor_atomic_int_swap({a_c}, {v_c})")
-        }
-        IrExprKind::AtomicIntFetchAdd { atom, delta } => {
-            let a_c = emit_expr(atom, program);
-            let d_c = emit_expr(delta, program);
-            format!("noor_atomic_int_fetch_add({a_c}, {d_c})")
-        }
-        IrExprKind::AtomicIntFetchSub { atom, delta } => {
-            let a_c = emit_expr(atom, program);
-            let d_c = emit_expr(delta, program);
-            format!("noor_atomic_int_fetch_sub({a_c}, {d_c})")
-        }
-        IrExprKind::AtomicIntCmpExch {
-            atom,
-            expected,
-            desired,
+        IrExprKind::DynCoerce {
+            dyn_id,
+            vtable_idx,
+            expr,
         } => {
-            let a_c = emit_expr(atom, program);
-            let e_c = emit_expr(expected, program);
-            let d_c = emit_expr(desired, program);
-            format!("noor_atomic_int_cas({a_c}, {e_c}, {d_c})")
+            if *vtable_idx == usize::MAX {
+                emit_expr(expr, program)
+            } else {
+                let dyn_c = &program.dyn_traits[dyn_id.0].c_name;
+                let vt_c = &program.vtables[*vtable_idx].c_name;
+                let addr = emit_place_or_temp_addr(expr, program);
+                format!("(({dyn_c}){{ .data = (void *)({addr}), .vtable = &{vt_c} }})")
+            }
         }
-        IrExprKind::AtomicBoolNew { val } => {
-            let v_c = emit_expr(val, program);
-            format!("noor_atomic_bool_new({v_c})")
-        }
-        IrExprKind::AtomicBoolLoad { atom } => {
-            let a_c = emit_expr(atom, program);
-            format!("noor_atomic_bool_load({a_c})")
-        }
-        IrExprKind::AtomicBoolStore { atom, val } => {
-            let a_c = emit_expr(atom, program);
-            let v_c = emit_expr(val, program);
-            format!("noor_atomic_bool_store({a_c}, {v_c})")
-        }
-        IrExprKind::AtomicBoolSwap { atom, val } => {
-            let a_c = emit_expr(atom, program);
-            let v_c = emit_expr(val, program);
-            format!("noor_atomic_bool_swap({a_c}, {v_c})")
-        }
-        IrExprKind::AtomicBoolCmpExch {
-            atom,
-            expected,
-            desired,
+        IrExprKind::BoxDynNew {
+            vtable_idx, expr, ..
         } => {
-            let a_c = emit_expr(atom, program);
-            let e_c = emit_expr(expected, program);
-            let d_c = emit_expr(desired, program);
-            format!("noor_atomic_bool_cas({a_c}, {e_c}, {d_c})")
+            let vt_c = &program.vtables[*vtable_idx].c_name;
+            let val_c = emit_expr(expr, program);
+            format!("noor_box_new_{vt_c}({val_c})")
+        }
+        IrExprKind::DynMethodCall {
+            dyn_id,
+            method_idx,
+            receiver,
+            args,
+        } => {
+            let dt = &program.dyn_traits[dyn_id.0];
+            let dyn_c = &dt.c_name;
+            let mname = &dt.methods[*method_idx].name;
+            let recv_c = emit_expr(receiver, program);
+            let mut call_args = vec!["__d.data".to_string()];
+            for a in args {
+                call_args.push(emit_call_arg_c(a, program));
+            }
+            format!(
+                "(__extension__ ({{ {dyn_c} __d = {recv_c}; __d.vtable->m_{mname}({}); }}))",
+                call_args.join(", ")
+            )
+        }
+        IrExprKind::ClosureNew {
+            lifted_id,
+            captures,
+            ..
+        } => {
+            let args_c = captures
+                .iter()
+                .map(|c| emit_expr(&c.value, program))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("noor_clos_new_{lifted_id}({args_c})")
+        }
+        IrExprKind::ClosureCall {
+            callee,
+            closure_id,
+            args,
+        } => {
+            let bc_c = &program.box_closures[closure_id.0].c_name;
+            let cal_c = emit_expr(callee, program);
+            let mut call_args = vec!["__cl.env".to_string()];
+            for a in args {
+                call_args.push(emit_call_arg_c(a, program));
+            }
+            format!(
+                "(__extension__ ({{ {bc_c} __cl = {cal_c}; __cl.call_fn({}); }}))",
+                call_args.join(", ")
+            )
         }
     }
 }
@@ -1464,5 +1208,95 @@ pub(in crate::codegen) fn emit_call_arg_c(arg: &IrCallArg, program: &IrProgram) 
         IrCallArg::CallbackParam { c_name } => {
             format!("{c_name}__env, {c_name}__fn")
         }
+    }
+}
+
+fn emit_builtin_call(op: BuiltinOp, args: &[IrExpr], ret_ty: Type, program: &IrProgram) -> String {
+    let val = |i: usize| emit_expr(&args[i], program);
+    let addr = |i: usize| emit_place_or_temp_addr(&args[i], program);
+    let place = |i: usize| emit_place_addr(&args[i], program);
+    let enum_c = || match ret_ty {
+        Type::Enum(eid) => program.enums[eid.0].c_name.as_str(),
+        _ => unreachable!("expected Enum return type for builtin {op:?}"),
+    };
+    let list_c = || match ret_ty {
+        Type::List(lid) => program.lists[lid.0].c_name.as_str(),
+        _ => unreachable!("expected List return type for builtin {op:?}"),
+    };
+
+    // Pure by-value C runtime functions: c_fn(val(0), val(1), ...)
+    let simple_fn = match op {
+        BuiltinOp::SpanNew => Some("noor_span_new"),
+        BuiltinOp::StringConcat => Some("noor_str_concat"),
+        BuiltinOp::ArenaNew => Some("noor_arena_new"),
+        BuiltinOp::ArenaSlice => Some("noor_arena_slice"),
+        BuiltinOp::ArenaBytesUsed => Some("noor_arena_bytes_used"),
+        BuiltinOp::PtrOffset => Some("noor_ptr_offset"),
+        BuiltinOp::PtrReadByte => Some("noor_ptr_read_byte"),
+        BuiltinOp::PtrWriteByte => Some("noor_ptr_write_byte"),
+        BuiltinOp::PtrReadInt => Some("noor_ptr_read_int"),
+        BuiltinOp::PtrWriteInt => Some("noor_ptr_write_int"),
+        BuiltinOp::PtrToString => Some("noor_ptr_to_string"),
+        BuiltinOp::PtrToStringLen => Some("noor_ptr_to_string_len"),
+        BuiltinOp::IntToString => Some("noor_int_to_string"),
+        BuiltinOp::UIntToString => Some("noor_uint_to_string"),
+        BuiltinOp::FloatToString => Some("noor_float_to_string"),
+        BuiltinOp::BoolToString => Some("noor_bool_to_string"),
+        BuiltinOp::StringFromByte => Some("noor_str_from_byte"),
+        BuiltinOp::FileReadAll => Some("noor_file_read_all"),
+        BuiltinOp::FileFlush => Some("noor_file_flush"),
+        BuiltinOp::AtomicIntNew => Some("noor_atomic_int_new"),
+        BuiltinOp::AtomicIntLoad => Some("noor_atomic_int_load"),
+        BuiltinOp::AtomicIntStore => Some("noor_atomic_int_store"),
+        BuiltinOp::AtomicIntSwap => Some("noor_atomic_int_swap"),
+        BuiltinOp::AtomicIntFetchAdd => Some("noor_atomic_int_fetch_add"),
+        BuiltinOp::AtomicIntFetchSub => Some("noor_atomic_int_fetch_sub"),
+        BuiltinOp::AtomicIntCmpExch => Some("noor_atomic_int_cas"),
+        BuiltinOp::AtomicBoolNew => Some("noor_atomic_bool_new"),
+        BuiltinOp::AtomicBoolLoad => Some("noor_atomic_bool_load"),
+        BuiltinOp::AtomicBoolStore => Some("noor_atomic_bool_store"),
+        BuiltinOp::AtomicBoolSwap => Some("noor_atomic_bool_swap"),
+        BuiltinOp::AtomicBoolCmpExch => Some("noor_atomic_bool_cas"),
+        _ => None,
+    };
+    if let Some(c_fn) = simple_fn {
+        let rendered: Vec<String> = args.iter().map(|a| emit_expr(a, program)).collect();
+        return format!("{c_fn}({})", rendered.join(", "));
+    }
+
+    match op {
+        BuiltinOp::SpanStart => format!("((long long)({}).start)", val(0)),
+        BuiltinOp::SpanLen => format!("((long long)({}).len)", val(0)),
+        BuiltinOp::PtrNull => "((void *)0)".to_string(),
+        BuiltinOp::PtrIsNull => format!("(({}) == (void *)0)", val(0)),
+        BuiltinOp::StringLen => format!("noor_str_len({})", addr(0)),
+        BuiltinOp::StringTrim => format!("noor_str_trim({})", addr(0)),
+        BuiltinOp::StringSlice => format!("noor_str_slice({}, {})", addr(0), val(1)),
+        BuiltinOp::StringTrySlice => format!("noor_str_try_slice({}, {})", addr(0), val(1)),
+        BuiltinOp::StringByteAt => format!("noor_str_byte_at({}, {})", addr(0), val(1)),
+        BuiltinOp::StringContains => format!("noor_str_contains({}, {})", addr(0), addr(1)),
+        BuiltinOp::StringStartsWith => format!("noor_str_starts_with({}, {})", addr(0), addr(1)),
+        BuiltinOp::StringCompare => format!("noor_str_compare({}, {})", addr(0), addr(1)),
+        BuiltinOp::StringEndsWith => format!("noor_str_ends_with({}, {})", addr(0), addr(1)),
+        BuiltinOp::StringSplit => format!("noor_str_split_{}({}, {})", list_c(), addr(0), addr(1)),
+        BuiltinOp::StringFromBytes => {
+            let lc = c_type(args[0].ty, program);
+            let ptr = addr(0);
+            format!(
+                "(__extension__ ({{ const {lc} *__sb = {ptr}; __sb->len > 0LL ? noor_str_from_bytes((const char *)__sb->data, (unsigned long long)__sb->len) : noor_str_from_bytes(\"\", 0ULL); }}))"
+            )
+        }
+        BuiltinOp::ArenaAllocStr => format!("noor_arena_alloc_str({}, {})", val(0), addr(1)),
+        BuiltinOp::FileOpen => format!("noor_file_open_{}({}, {})", enum_c(), val(0), val(1)),
+        BuiltinOp::FileReadLine => format!("noor_file_read_line_{}({})", enum_c(), place(0)),
+        BuiltinOp::FileWriteStr => {
+            format!("noor_file_write_str_{}({}, {})", enum_c(), place(0), val(1))
+        }
+        BuiltinOp::FileClose => format!("noor_drop_File({})", place(0)),
+        BuiltinOp::ReadFile => format!("noor_read_file_{}({})", enum_c(), val(0)),
+        BuiltinOp::WriteFile => format!("noor_write_file_{}({}, {})", enum_c(), val(0), val(1)),
+        BuiltinOp::StdinReadLine => format!("noor_stdin_read_line_{}()", enum_c()),
+        BuiltinOp::ProgramArgs => format!("noor_program_args_{}()", list_c()),
+        _ => unreachable!("handled by simple_fn above"),
     }
 }

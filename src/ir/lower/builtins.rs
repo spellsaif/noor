@@ -10,134 +10,27 @@ impl<'a> LowerCtx<'a> {
         temp_drops: &mut Vec<IrStmt>,
         is_owned_rvalue: &mut bool,
     ) -> Result<IrExprKind, String> {
+        macro_rules! lb {
+            ($e:expr) => {
+                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
+            };
+            (move $e:expr) => {
+                Box::new(self.lower_expr($e, true, pre, post_writes, temp_drops)?)
+            };
+        }
         let ty = expr.ty;
         let kind = match &expr.kind {
-            TypedExprKind::SpanNew { start, len } => {
-                let ir_start = self.lower_expr(start, false, pre, post_writes, temp_drops)?;
-                let ir_len = self.lower_expr(len, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SpanNew {
-                    start: Box::new(ir_start),
-                    len: Box::new(ir_len),
+            TypedExprKind::BuiltinCall { op, args } => {
+                if op.returns_owned() {
+                    *is_owned_rvalue = true;
                 }
-            }
-
-            TypedExprKind::SpanStart { expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SpanStart {
-                    expr: Box::new(ir_inner),
+                let mut ir_args = Vec::with_capacity(args.len());
+                for a in args {
+                    ir_args.push(self.lower_expr(a, false, pre, post_writes, temp_drops)?);
                 }
-            }
-
-            TypedExprKind::SpanLen { expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SpanLen {
-                    expr: Box::new(ir_inner),
-                }
-            }
-
-            TypedExprKind::StringSlice { s, span } => {
-                *is_owned_rvalue = true;
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_span = self.lower_expr(span, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringSlice {
-                    s: Box::new(ir_s),
-                    span: Box::new(ir_span),
-                }
-            }
-
-            TypedExprKind::StringTrySlice {
-                s,
-                span,
-                option_enum,
-            } => {
-                *is_owned_rvalue = true;
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_span = self.lower_expr(span, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringTrySlice {
-                    s: Box::new(ir_s),
-                    span: Box::new(ir_span),
-                    option_enum: *option_enum,
-                }
-            }
-
-            TypedExprKind::StringContains { s, arg } => {
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringContains {
-                    s: Box::new(ir_s),
-                    arg: Box::new(ir_arg),
-                }
-            }
-
-            TypedExprKind::StringStartsWith { s, arg } => {
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringStartsWith {
-                    s: Box::new(ir_s),
-                    arg: Box::new(ir_arg),
-                }
-            }
-
-            TypedExprKind::StringCompare { s, arg } => {
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringCompare {
-                    s: Box::new(ir_s),
-                    arg: Box::new(ir_arg),
-                }
-            }
-
-            TypedExprKind::StringEndsWith { s, arg } => {
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringEndsWith {
-                    s: Box::new(ir_s),
-                    arg: Box::new(ir_arg),
-                }
-            }
-
-            TypedExprKind::StringTrim { s } => {
-                *is_owned_rvalue = true;
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringTrim { s: Box::new(ir_s) }
-            }
-
-            TypedExprKind::StringSplit { s, arg, list_id } => {
-                *is_owned_rvalue = true;
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringSplit {
-                    s: Box::new(ir_s),
-                    arg: Box::new(ir_arg),
-                    list_id: *list_id,
-                }
-            }
-
-            TypedExprKind::ArenaNew => IrExprKind::ArenaNew,
-
-            TypedExprKind::ArenaAllocStr { arena, s } => {
-                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                IrExprKind::ArenaAllocStr {
-                    arena: Box::new(ir_arena),
-                    s: Box::new(ir_s),
-                }
-            }
-
-            TypedExprKind::ArenaSlice { arena, span } => {
-                *is_owned_rvalue = true;
-                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
-                let ir_span = self.lower_expr(span, false, pre, post_writes, temp_drops)?;
-                IrExprKind::ArenaSlice {
-                    arena: Box::new(ir_arena),
-                    span: Box::new(ir_span),
-                }
-            }
-
-            TypedExprKind::ArenaBytesUsed { arena } => {
-                let ir_arena = self.lower_expr(arena, false, pre, post_writes, temp_drops)?;
-                IrExprKind::ArenaBytesUsed {
-                    arena: Box::new(ir_arena),
+                IrExprKind::BuiltinCall {
+                    op: *op,
+                    args: ir_args,
                 }
             }
 
@@ -206,12 +99,7 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::MapNew { map_id: *map_id }
             }
 
-            TypedExprKind::MapLen { expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
-                IrExprKind::MapLen {
-                    expr: Box::new(ir_inner),
-                }
-            }
+            TypedExprKind::MapLen { expr: inner } => IrExprKind::MapLen { expr: lb!(inner) },
 
             TypedExprKind::MapKeys {
                 map,
@@ -227,14 +115,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::MapContains { map, key } => {
-                let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
-                let ir_key = self.lower_expr(key, false, pre, post_writes, temp_drops)?;
-                IrExprKind::MapContains {
-                    map: Box::new(ir_map),
-                    key: Box::new(ir_key),
-                }
-            }
+            TypedExprKind::MapContains { map, key } => IrExprKind::MapContains { map: lb!(map), key: lb!(key) },
 
             TypedExprKind::MapInsert { map, key, val } => {
                 let ir_map = self.lower_expr(map, false, pre, post_writes, temp_drops)?;
@@ -316,12 +197,7 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::PoolNew { pool_id: *pool_id }
             }
 
-            TypedExprKind::PoolLen { expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PoolLen {
-                    expr: Box::new(ir_inner),
-                }
-            }
+            TypedExprKind::PoolLen { expr: inner } => IrExprKind::PoolLen { expr: lb!(inner) },
 
             TypedExprKind::PoolInsert {
                 pool,
@@ -345,14 +221,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::PoolContains { pool, handle } => {
-                let ir_pool = self.lower_expr(pool, false, pre, post_writes, temp_drops)?;
-                let ir_h = self.lower_expr(handle, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PoolContains {
-                    pool: Box::new(ir_pool),
-                    handle: Box::new(ir_h),
-                }
-            }
+            TypedExprKind::PoolContains { pool, handle } => IrExprKind::PoolContains { pool: lb!(pool), handle: lb!(handle) },
 
             TypedExprKind::PoolRemove {
                 pool,
@@ -513,12 +382,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::SharedGet { expr } => {
-                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SharedGet {
-                    expr: Box::new(ir_expr),
-                }
-            }
+            TypedExprKind::SharedGet { expr } => IrExprKind::SharedGet { expr: lb!(expr) },
 
             TypedExprKind::SharedDowngrade { expr, weak_id } => {
                 let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
@@ -529,19 +393,9 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::SharedStrongCount { expr } => {
-                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SharedStrongCount {
-                    expr: Box::new(ir_expr),
-                }
-            }
+            TypedExprKind::SharedStrongCount { expr } => IrExprKind::SharedStrongCount { expr: lb!(expr) },
 
-            TypedExprKind::SharedWeakCount { expr } => {
-                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SharedWeakCount {
-                    expr: Box::new(ir_expr),
-                }
-            }
+            TypedExprKind::SharedWeakCount { expr } => IrExprKind::SharedWeakCount { expr: lb!(expr) },
 
             TypedExprKind::WeakUpgrade {
                 weak,
@@ -557,19 +411,9 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::WeakStrongCount { expr } => {
-                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::WeakStrongCount {
-                    expr: Box::new(ir_expr),
-                }
-            }
+            TypedExprKind::WeakStrongCount { expr } => IrExprKind::WeakStrongCount { expr: lb!(expr) },
 
-            TypedExprKind::WeakWeakCount { expr } => {
-                let ir_expr = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::WeakWeakCount {
-                    expr: Box::new(ir_expr),
-                }
-            }
+            TypedExprKind::WeakWeakCount { expr } => IrExprKind::WeakWeakCount { expr: lb!(expr) },
 
             TypedExprKind::MutexNew { mutex_id, val } => {
                 let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
@@ -589,12 +433,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::MutexGet { expr } => {
-                let ir_mtx = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::MutexGet {
-                    expr: Box::new(ir_mtx),
-                }
-            }
+            TypedExprKind::MutexGet { expr } => IrExprKind::MutexGet { expr: lb!(expr) },
 
             TypedExprKind::RwLockNew { rwlock_id, val } => {
                 let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
@@ -623,12 +462,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::RwLockGet { expr } => {
-                let ir_rw = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::RwLockGet {
-                    expr: Box::new(ir_rw),
-                }
-            }
+            TypedExprKind::RwLockGet { expr } => IrExprKind::RwLockGet { expr: lb!(expr) },
 
             TypedExprKind::SpawnThread {
                 thread_id,
@@ -803,12 +637,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::ChannelClose { channel } => {
-                let ir_ch = self.lower_expr(channel, false, pre, post_writes, temp_drops)?;
-                IrExprKind::ChannelClose {
-                    channel: Box::new(ir_ch),
-                }
-            }
+            TypedExprKind::ChannelClose { channel } => IrExprKind::ChannelClose { channel: lb!(channel) },
 
             TypedExprKind::SenderSend { sender, val } => {
                 let ir_tx = self.lower_expr(sender, false, pre, post_writes, temp_drops)?;
@@ -819,12 +648,7 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::SenderClose { sender } => {
-                let ir_tx = self.lower_expr(sender, false, pre, post_writes, temp_drops)?;
-                IrExprKind::SenderClose {
-                    sender: Box::new(ir_tx),
-                }
-            }
+            TypedExprKind::SenderClose { sender } => IrExprKind::SenderClose { sender: lb!(sender) },
 
             TypedExprKind::ReceiverRecv {
                 receiver,
@@ -840,33 +664,14 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::Print { arg } => {
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::Print {
-                    arg: Box::new(ir_arg),
-                }
-            }
+            TypedExprKind::Print { arg } => IrExprKind::Print { arg: lb!(arg) },
 
-            TypedExprKind::Println { arg } => {
-                let ir_arg = self.lower_expr(arg, false, pre, post_writes, temp_drops)?;
-                IrExprKind::Println {
-                    arg: Box::new(ir_arg),
-                }
-            }
+            TypedExprKind::Println { arg } => IrExprKind::Println { arg: lb!(arg) },
             TypedExprKind::Assert { cond, msg } => {
                 let ir_cond = self.lower_expr(cond, false, pre, post_writes, temp_drops)?;
                 IrExprKind::Assert {
                     cond: Box::new(ir_cond),
                     msg: msg.clone(),
-                }
-            }
-
-            TypedExprKind::StringByteAt { s, index } => {
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                let ir_idx = self.lower_expr(index, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringByteAt {
-                    s: Box::new(ir_s),
-                    index: Box::new(ir_idx),
                 }
             }
 
@@ -876,106 +681,6 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::StringWithCstr {
                     s: Box::new(ir_s),
                     callback: Box::new(ir_cb),
-                }
-            }
-
-            TypedExprKind::PtrNull => IrExprKind::PtrNull,
-
-            TypedExprKind::PtrIsNull { ptr } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PtrIsNull { ptr: Box::new(ir_p) }
-            }
-
-            TypedExprKind::PtrOffset { ptr, bytes } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                let ir_b = self.lower_expr(bytes, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PtrOffset {
-                    ptr: Box::new(ir_p),
-                    bytes: Box::new(ir_b),
-                }
-            }
-
-            TypedExprKind::PtrReadByte { ptr } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PtrReadByte { ptr: Box::new(ir_p) }
-            }
-
-            TypedExprKind::PtrWriteByte { ptr, byte } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                let ir_b = self.lower_expr(byte, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PtrWriteByte {
-                    ptr: Box::new(ir_p),
-                    byte: Box::new(ir_b),
-                }
-            }
-
-            TypedExprKind::PtrReadInt { ptr } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PtrReadInt { ptr: Box::new(ir_p) }
-            }
-
-            TypedExprKind::PtrWriteInt { ptr, val } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                let ir_v = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::PtrWriteInt {
-                    ptr: Box::new(ir_p),
-                    val: Box::new(ir_v),
-                }
-            }
-
-            TypedExprKind::PtrToString { ptr } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::PtrToString { ptr: Box::new(ir_p) }
-            }
-
-            TypedExprKind::PtrToStringLen { ptr, len } => {
-                let ir_p = self.lower_expr(ptr, false, pre, post_writes, temp_drops)?;
-                let ir_len = self.lower_expr(len, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::PtrToStringLen {
-                    ptr: Box::new(ir_p),
-                    len: Box::new(ir_len),
-                }
-            }
-
-            TypedExprKind::IntToString { expr } => {
-                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::IntToString {
-                    expr: Box::new(ir_e),
-                }
-            }
-
-            TypedExprKind::UIntToString { expr } => {
-                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::UIntToString {
-                    expr: Box::new(ir_e),
-                }
-            }
-
-            TypedExprKind::FloatToString { expr } => {
-                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::FloatToString {
-                    expr: Box::new(ir_e),
-                }
-            }
-
-            TypedExprKind::BoolToString { expr } => {
-                let ir_e = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::BoolToString {
-                    expr: Box::new(ir_e),
-                }
-            }
-
-            TypedExprKind::StringFromByte { byte } => {
-                let ir_b = self.lower_expr(byte, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::StringFromByte {
-                    byte: Box::new(ir_b),
                 }
             }
 
@@ -995,99 +700,6 @@ impl<'a> LowerCtx<'a> {
                     arg_abis: arg_abis.clone(),
                     ret_abi: *ret_abi,
                 }
-            }
-
-            TypedExprKind::FileOpen {
-                path,
-                mode,
-                result_enum,
-            } => {
-                let ir_path = self.lower_expr(path, false, pre, post_writes, temp_drops)?;
-                let ir_mode = self.lower_expr(mode, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::FileOpen {
-                    path: Box::new(ir_path),
-                    mode: Box::new(ir_mode),
-                    result_enum: *result_enum,
-                }
-            }
-
-            TypedExprKind::FileReadAll { file } => {
-                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::FileReadAll {
-                    file: Box::new(ir_f),
-                }
-            }
-
-            TypedExprKind::FileReadLine { file, option_enum } => {
-                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::FileReadLine {
-                    file: Box::new(ir_f),
-                    option_enum: *option_enum,
-                }
-            }
-
-            TypedExprKind::FileWriteStr { file, s, result_enum } => {
-                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
-                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::FileWriteStr {
-                    file: Box::new(ir_f),
-                    s: Box::new(ir_s),
-                    result_enum: *result_enum,
-                }
-            }
-
-            TypedExprKind::FileFlush { file } => {
-                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
-                IrExprKind::FileFlush {
-                    file: Box::new(ir_f),
-                }
-            }
-
-            TypedExprKind::FileClose { file } => {
-                let ir_f = self.lower_expr(file, false, pre, post_writes, temp_drops)?;
-                IrExprKind::FileClose {
-                    file: Box::new(ir_f),
-                }
-            }
-
-            TypedExprKind::ReadFile { path, result_enum } => {
-                let ir_p = self.lower_expr(path, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::ReadFile {
-                    path: Box::new(ir_p),
-                    result_enum: *result_enum,
-                }
-            }
-
-            TypedExprKind::WriteFile {
-                path,
-                contents,
-                result_enum,
-            } => {
-                let ir_p = self.lower_expr(path, false, pre, post_writes, temp_drops)?;
-                let ir_c = self.lower_expr(contents, false, pre, post_writes, temp_drops)?;
-                *is_owned_rvalue = true;
-                IrExprKind::WriteFile {
-                    path: Box::new(ir_p),
-                    contents: Box::new(ir_c),
-                    result_enum: *result_enum,
-                }
-            }
-
-            TypedExprKind::StdinReadLine { option_enum } => {
-                *is_owned_rvalue = true;
-                IrExprKind::StdinReadLine {
-                    option_enum: *option_enum,
-                }
-            }
-
-            TypedExprKind::ProgramArgs { list_id } => {
-                *is_owned_rvalue = true;
-                IrExprKind::ProgramArgs { list_id: *list_id }
             }
 
             TypedExprKind::Await { future, future_id } => {
@@ -1169,109 +781,6 @@ impl<'a> LowerCtx<'a> {
                     future_id: *future_id,
                 }
             }
-            TypedExprKind::AtomicIntNew { val } => {
-                *is_owned_rvalue = true;
-                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntNew {
-                    val: Box::new(ir_val),
-                }
-            }
-            TypedExprKind::AtomicIntLoad { atom } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntLoad {
-                    atom: Box::new(ir_atom),
-                }
-            }
-            TypedExprKind::AtomicIntStore { atom, val } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntStore {
-                    atom: Box::new(ir_atom),
-                    val: Box::new(ir_val),
-                }
-            }
-            TypedExprKind::AtomicIntSwap { atom, val } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntSwap {
-                    atom: Box::new(ir_atom),
-                    val: Box::new(ir_val),
-                }
-            }
-            TypedExprKind::AtomicIntFetchAdd { atom, delta } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_delta = self.lower_expr(delta, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntFetchAdd {
-                    atom: Box::new(ir_atom),
-                    delta: Box::new(ir_delta),
-                }
-            }
-            TypedExprKind::AtomicIntFetchSub { atom, delta } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_delta = self.lower_expr(delta, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntFetchSub {
-                    atom: Box::new(ir_atom),
-                    delta: Box::new(ir_delta),
-                }
-            }
-            TypedExprKind::AtomicIntCmpExch {
-                atom,
-                expected,
-                desired,
-            } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_exp = self.lower_expr(expected, false, pre, post_writes, temp_drops)?;
-                let ir_des = self.lower_expr(desired, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicIntCmpExch {
-                    atom: Box::new(ir_atom),
-                    expected: Box::new(ir_exp),
-                    desired: Box::new(ir_des),
-                }
-            }
-            TypedExprKind::AtomicBoolNew { val } => {
-                *is_owned_rvalue = true;
-                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicBoolNew {
-                    val: Box::new(ir_val),
-                }
-            }
-            TypedExprKind::AtomicBoolLoad { atom } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicBoolLoad {
-                    atom: Box::new(ir_atom),
-                }
-            }
-            TypedExprKind::AtomicBoolStore { atom, val } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicBoolStore {
-                    atom: Box::new(ir_atom),
-                    val: Box::new(ir_val),
-                }
-            }
-            TypedExprKind::AtomicBoolSwap { atom, val } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_val = self.lower_expr(val, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicBoolSwap {
-                    atom: Box::new(ir_atom),
-                    val: Box::new(ir_val),
-                }
-            }
-            TypedExprKind::AtomicBoolCmpExch {
-                atom,
-                expected,
-                desired,
-            } => {
-                let ir_atom = self.lower_expr(atom, false, pre, post_writes, temp_drops)?;
-                let ir_exp = self.lower_expr(expected, false, pre, post_writes, temp_drops)?;
-                let ir_des = self.lower_expr(desired, false, pre, post_writes, temp_drops)?;
-                IrExprKind::AtomicBoolCmpExch {
-                    atom: Box::new(ir_atom),
-                    expected: Box::new(ir_exp),
-                    desired: Box::new(ir_des),
-                }
-            }
-
             TypedExprKind::TryResult {
                 expr: inner,
                 src_enum,
@@ -1388,6 +897,217 @@ impl<'a> LowerCtx<'a> {
                     expr: Box::new(tmp_var),
                     variant_idx: 0,
                     field_idx: 0,
+                }
+            }
+            TypedExprKind::DynCoerce {
+                dyn_id,
+                vtable_idx,
+                expr,
+            } => {
+                let mut ir_inner = self.lower_expr(expr, false, pre, post_writes, temp_drops)?;
+                if *vtable_idx != usize::MAX
+                    && !matches!(
+                        ir_inner.kind,
+                        IrExprKind::Var { .. }
+                            | IrExprKind::FieldAccess { .. }
+                            | IrExprKind::Index { .. }
+                    )
+                {
+                    let tmp = self.next_temp_name("__noor_dyn_val");
+                    pre.push(IrStmt::Let {
+                        local: LocalId(usize::MAX),
+                        c_name: tmp.clone(),
+                        ty: ir_inner.ty,
+                        value: ir_inner,
+                        drop_flags: Vec::new(),
+                    });
+                    ir_inner = IrExpr {
+                        kind: IrExprKind::Var {
+                            c_name: tmp,
+                            is_mut_param: false,
+                        },
+                        ty: expr.ty,
+                    };
+                }
+                IrExprKind::DynCoerce {
+                    dyn_id: *dyn_id,
+                    vtable_idx: *vtable_idx,
+                    expr: Box::new(ir_inner),
+                }
+            }
+            TypedExprKind::BoxDynNew {
+                dyn_id,
+                vtable_idx,
+                expr,
+            } => {
+                let ir_inner = self.lower_expr(
+                    expr,
+                    !expr.ty.is_copy(),
+                    pre,
+                    post_writes,
+                    temp_drops,
+                )?;
+                *is_owned_rvalue = true;
+                IrExprKind::BoxDynNew {
+                    dyn_id: *dyn_id,
+                    vtable_idx: *vtable_idx,
+                    expr: Box::new(ir_inner),
+                }
+            }
+            TypedExprKind::DynMethodCall {
+                dyn_id,
+                method_idx,
+                receiver,
+                args,
+            } => {
+                let ir_recv = self.lower_expr(receiver, false, pre, post_writes, temp_drops)?;
+                let ir_args = self.lower_call_args(args, pre, post_writes, temp_drops)?;
+                *is_owned_rvalue = self.type_needs_drop(ty);
+                IrExprKind::DynMethodCall {
+                    dyn_id: *dyn_id,
+                    method_idx: *method_idx,
+                    receiver: Box::new(ir_recv),
+                    args: ir_args,
+                }
+            }
+            TypedExprKind::ClosureNew {
+                closure_id,
+                params,
+                captures,
+                body,
+                return_type,
+            } => {
+                let lifted_id = *self.next_closure_id;
+                *self.next_closure_id += 1;
+
+                let mut cap_args = Vec::with_capacity(captures.len());
+                let mut lifted_caps = Vec::with_capacity(captures.len());
+                for (cap_idx, c) in captures.iter().enumerate() {
+                    let c_ty = c.ty.expect("closure capture has concrete value type");
+                    let outer_local = self
+                        .lookup_local(&c.name)
+                        .expect("captured variable in scope");
+                    if self.active_for_borrows.get(&outer_local).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "{}: cannot capture '{}' in `move fun` while it is borrowed by a `for` loop",
+                            self.err_prefix(),
+                            c.name
+                        ));
+                    }
+                    let meta_mut_param = self.locals[outer_local.0].is_mut_param;
+                    let syn_var = TypedExpr {
+                        kind: TypedExprKind::Var {
+                            name: c.name.clone(),
+                            is_mut_param: meta_mut_param,
+                        },
+                        ty: c_ty,
+                    };
+                    let ir_cap_val = self.lower_expr(
+                        &syn_var,
+                        !c_ty.is_copy(),
+                        pre,
+                        post_writes,
+                        temp_drops,
+                    )?;
+                    let field_name = format!("c_{}_{}", c.name, cap_idx);
+                    cap_args.push(IrThreadCaptureArg {
+                        field_name: field_name.clone(),
+                        value: ir_cap_val,
+                        ty: c_ty,
+                    });
+                    lifted_caps.push((c.name.clone(), field_name, c_ty));
+                }
+
+                let fn_c_name = format!("__noor_clos_fn_{lifted_id}");
+                let drop_c_name = format!("__noor_clos_drop_{lifted_id}");
+                let env_c_type = format!("__noor_clos_env_t_{lifted_id}");
+
+                let mut cl_body;
+                let mut cl_params = Vec::with_capacity(params.len());
+                let mut cl_param_drop_flags = Vec::new();
+                let mut cl_capture_specs = Vec::with_capacity(lifted_caps.len());
+                {
+                    let mut cl_ctx = self.child();
+                    let mut move_param_ids = Vec::new();
+                    for p in params {
+                        let is_borrowed = p.mode != ParamMode::Move;
+                        let is_mut_param = p.mode == ParamMode::Mut;
+                        let id = cl_ctx.alloc_local(p.name.clone(), p.ty, is_borrowed, is_mut_param);
+                        let c_name = cl_ctx.locals[id.0].c_name.clone();
+                        if !is_borrowed {
+                            cl_ctx.states.insert(id, InitState::Owned);
+                            move_param_ids.push(id);
+                        }
+                        cl_params.push(IrParam::Value {
+                            local: id,
+                            mode: p.mode,
+                            c_name,
+                            ty: p.ty,
+                        });
+                    }
+                    for (orig_name, field_name, c_ty) in &lifted_caps {
+                        // Captured values live in the heap env across multiple calls,
+                        // so inside the call body they are borrowed `in` bindings and
+                        // dropped only once in `drop_fn(env)`.
+                        let id = cl_ctx.alloc_local(orig_name.clone(), *c_ty, true, false);
+                        let local_c_name = cl_ctx.locals[id.0].c_name.clone();
+                        cl_capture_specs.push((local_c_name, field_name.clone(), *c_ty));
+                    }
+
+                    let (lowered_body, terminated) = cl_ctx.lower_block(body, false)?;
+                    cl_body = lowered_body;
+                    if !terminated {
+                        let root_scope = cl_ctx.scopes[0].clone();
+                        let drops = cl_ctx.emit_drops_for_locals(&root_scope);
+                        cl_body.extend(drops);
+                    }
+
+                    let mut active_flags: HashSet<String> = HashSet::new();
+                    collect_active_flags(&cl_body, &mut active_flags);
+                    prune_unused_flags(&mut cl_body, &active_flags);
+
+                    for id in move_param_ids {
+                        for (fk, fname) in cl_ctx.all_flag_decls_for_local(id) {
+                            if active_flags.contains(&fname) {
+                                cl_param_drop_flags.push((fk, fname));
+                            }
+                        }
+                    }
+                    attach_let_and_arm_flags(&mut cl_body, &cl_ctx, &active_flags);
+                }
+
+                self.lifted_closures_out.push(IrLiftedClosure {
+                    id: lifted_id,
+                    closure_id: *closure_id,
+                    fn_c_name,
+                    drop_c_name,
+                    env_c_type,
+                    params: cl_params,
+                    return_type: *return_type,
+                    captures: cl_capture_specs,
+                    body: cl_body,
+                    param_drop_flags: cl_param_drop_flags,
+                });
+
+                *is_owned_rvalue = true;
+                IrExprKind::ClosureNew {
+                    lifted_id,
+                    closure_id: *closure_id,
+                    captures: cap_args,
+                }
+            }
+            TypedExprKind::ClosureCall {
+                callee,
+                closure_id,
+                args,
+            } => {
+                let ir_callee = self.lower_expr(callee, false, pre, post_writes, temp_drops)?;
+                let ir_args = self.lower_call_args(args, pre, post_writes, temp_drops)?;
+                *is_owned_rvalue = self.type_needs_drop(ty);
+                IrExprKind::ClosureCall {
+                    callee: Box::new(ir_callee),
+                    closure_id: *closure_id,
+                    args: ir_args,
                 }
             }
             _ => unreachable!("lower_builtin_expr called on core expr"),

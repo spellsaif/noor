@@ -567,7 +567,7 @@ fn diagnostics_debug_line_ir_verify_and_deterministic_builds() {
     assert!(err.starts_with("line 5, col 5:"), "unexpected err: {err}");
     let diag = noor::diag::Diagnostic::from_compiler_message(&err, Some("demo.noor"));
     let rendered = diag.render(Some(bad_src));
-    assert!(rendered.contains("error[demo.noor:5:5]:"), "rendered:\n{rendered}");
+    assert!(rendered.contains("error[E0301][demo.noor:5:5]:"), "rendered:\n{rendered}");
     assert!(rendered.contains("5 |     println(s);"), "rendered:\n{rendered}");
     assert!(rendered.contains("^"), "rendered:\n{rendered}");
     let json = diag.render_json();
@@ -934,7 +934,6 @@ fn asan_std_path_time_and_fs() {
 #[test]
 fn asan_std_io() {
     use std::io::Write;
-    use std::process::Stdio;
 
     let dir = std::env::temp_dir().join(format!("noor_std_io_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -971,9 +970,9 @@ fn asan_std_io() {
     compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
 
     let mut child = Command::new(&bin_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn io binary");
     {
@@ -2771,5 +2770,1394 @@ fn asan_std_bytes_zero_copy_bytes_view_and_str_view() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
         "3\ntrue\ntrue\n/api/v1/status\nHTTP/1.1\n3\nHEADER\npayload\ntrue\noob-view-none\n"
+    );
+}
+
+#[test]
+fn asan_std_string_builder_and_from_bytes() {
+    let src = r#"
+        import "std/string" { StringBuilder };
+        import "std/bytes" { ByteBuf };
+
+        fun make_temp_bytes() List<UInt8> {
+            mut v = List<UInt8>.new();
+            v.push(116 as UInt8);
+            v.push(101 as UInt8);
+            v.push(109 as UInt8);
+            v.push(112 as UInt8);
+            return v;
+        }
+
+        fun early_return_drop(flag: Bool) Int {
+            mut sb = StringBuilder.from_string("allocated-and-dropped-without-finish-over-23-bytes");
+            sb.push_repeat("!", 32);
+            if flag {
+                return sb.len();
+            }
+            return sb.finish().len();
+        }
+
+        fun main() {
+            // 1. String.from_bytes on empty, SSO, heap, and rvalue temporary
+            let empty = List<UInt8>.new();
+            assert(String.from_bytes(empty) == "");
+            assert(String.from_bytes(make_temp_bytes()) == "temp");
+
+            // 2. StringBuilder methods
+            mut sb = StringBuilder.new();
+            assert(sb.is_empty());
+            sb.push_str("noor:");
+            sb.push_int(42);
+            sb.push_byte(32);
+            sb.push_bool(true);
+            sb.push_u8(47 as UInt8);
+            sb.push_bool(false);
+            sb.push_str(" ");
+            sb.push_float(3.5);
+            sb.push_line("!");
+            let snap = sb.to_string();
+            assert(snap == "noor:42 true/false 3.5!\n");
+            assert(!sb.is_empty());
+
+            sb.clear();
+            assert(sb.is_empty());
+            sb.push_bytes(make_temp_bytes());
+            sb.push_repeat("ab", 15);
+            let built = sb.finish();
+            assert(built.len() == 34);
+            assert(built.starts_with("tempabab"));
+
+            // 3. Early return RAII drop (must not leak under ASan)
+            assert(early_return_drop(true) == 82);
+
+            // 4. Large O(N) build + ByteBuf O(N) to_string / to_hex / to_base64
+            mut big = StringBuilder.new();
+            big.push_repeat("0123456789abcdef", 1024);
+            let big_s = big.finish();
+            assert(big_s.len() == 16384);
+            let bb = ByteBuf.from_string(big_s);
+            assert(bb.to_string().len() == 16384);
+            assert(bb.to_hex().len() == 32768);
+
+            println("sb-ok");
+        }
+    "#;
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_sb_test_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write sb test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile StringBuilder test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run StringBuilder binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "StringBuilder ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "sb-ok\n");
+}
+
+#[test]
+fn asan_async_nested_block_on_and_worker_thread_reactor() {
+    let src = r#"
+        task fun inner_bg(move acc: Shared<AtomicInt>) {
+            wait Task.yield_now();
+            acc.with(fun(a) { a.fetch_add(10); });
+        }
+
+        task fun inner_main(move acc: Shared<AtomicInt>) Int {
+            Task.spawn(inner_bg(acc.clone()));
+            wait Task.yield_now();
+            wait Task.yield_now();
+            return 7;
+        }
+
+        fun run_inner_sync(move acc: Shared<AtomicInt>) Int {
+            return Task.run(inner_main(move acc));
+        }
+
+        task fun outer_bg(move acc: Shared<AtomicInt>) {
+            wait Task.yield_now();
+            wait Task.yield_now();
+            wait Task.yield_now();
+            acc.with(fun(a) { a.fetch_add(100); });
+        }
+
+        task fun outer_main(move acc: Shared<AtomicInt>) Int {
+            Task.spawn(outer_bg(acc.clone()));
+            wait Task.yield_now();
+            let v = run_inner_sync(acc.clone());
+            // Outer spawned task must STILL be alive and run after nested Task.run returns!
+            wait Task.yield_now();
+            wait Task.yield_now();
+            wait Task.yield_now();
+            return v;
+        }
+
+        fun main() {
+            let acc = Shared<AtomicInt>.new(AtomicInt.new(0));
+            let r = Task.run(outer_main(acc.clone()));
+            assert(r == 7);
+            mut total = 0;
+            acc.with(fun(a) { total = a.load(); });
+            assert(total == 110);
+
+            // Also run nested reactors across spawned OS threads to verify zero TLS leaks.
+            let t_acc = Shared<AtomicInt>.new(AtomicInt.new(0));
+            let a1 = t_acc.clone();
+            let t1 = spawn_thread(fun() {
+                let _ = Task.run(outer_main(move a1));
+            });
+            let a2 = t_acc.clone();
+            let t2 = spawn_thread(fun() {
+                let _ = Task.run(outer_main(move a2));
+            });
+            t1.join();
+            t2.join();
+            mut t_total = 0;
+            t_acc.with(fun(a) { t_total = a.load(); });
+            assert(t_total == 220);
+
+            println("nested-reactor-ok");
+        }
+    "#;
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_nested_reactor_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write nested reactor test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile nested reactor test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run nested reactor binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "nested reactor ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "nested-reactor-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_http_client_url_query_and_chunked() {
+    let src = r#"
+        import "std/http";
+
+        fun main() {
+            // 1. URL, query, percent-encoding, and chunked decoding
+            match http.parse_url("http://localhost:8080/api/items?q=hello+world&n=2#top") {
+                case Ok(u) {
+                    assert(u.scheme == "http");
+                    assert(u.host == "localhost");
+                    assert(u.port == 8080);
+                    assert(u.path == "/api/items");
+                    assert(u.query == "q=hello+world&n=2");
+                    let qp = http.parse_query(u.query);
+                    with v = qp["q"] { assert(v == "hello world"); }
+                    with v = qp["n"] { assert(v == "2"); }
+                }
+                case Err(_) { assert(false); }
+            }
+            match http.parse_url("https://[::1]:8443/v2") {
+                case Ok(u) {
+                    assert(u.scheme == "https");
+                    assert(u.host == "::1");
+                    assert(u.port == 8443);
+                    assert(u.path == "/v2");
+                }
+                case Err(_) { assert(false); }
+            }
+            assert(http.url_encode("a b+c/d") == "a%20b%2Bc%2Fd");
+            match http.url_decode("a%20b%2Bc%2Fd") {
+                case Ok(s) { assert(s == "a b+c/d"); }
+                case Err(_) { assert(false); }
+            }
+            match http.decode_chunked_body("5\r\nHello\r\n7;ext=1\r\n, Noor!\r\n0\r\n\r\n") {
+                case Ok(b) { assert(b == "Hello, Noor!"); }
+                case Err(_) { assert(false); }
+            }
+
+            // 2. End-to-end loopback HTTP Server + Client (including DNS "localhost")
+            match http.Server.bind("127.0.0.1", 0) {
+                case Ok(srv) {
+                    mut port = 0;
+                    match srv.local_port() {
+                        case Ok(p) { port = p; }
+                        case Err(_) { assert(false); }
+                    }
+                    let t = spawn_thread(fun() {
+                        let _ = srv.accept_once(fun(req) {
+                            let qp = req.query_params();
+                            mut who = "anon";
+                            if qp.contains("name") {
+                                with v = qp["name"] { who = v.clone(); }
+                            }
+                            return http.Response.text(200, "hi:" + who + ":" + req.path)
+                                .with_header("X-Server", "noor");
+                        });
+                        let _ = srv.accept_once(fun(req) {
+                            return http.Response.json(201, req.body)
+                                .with_header("X-Method", req.method);
+                        });
+                        mut srv_done = move srv;
+                        srv_done.close();
+                    });
+
+                    let get_url = "http://localhost:" + port.to_string() + "/hello?name=Noor+Lang";
+                    match http.get(get_url) {
+                        case Ok(resp) {
+                            assert(resp.status == 200);
+                            assert(resp.body == "hi:Noor Lang:/hello");
+                            assert(resp.has_header("x-server"));
+                            match resp.header("x-server") {
+                                case Some(v) { assert(v == "noor"); }
+                                case None { assert(false); }
+                            }
+                        }
+                        case Err(_) { assert(false); }
+                    }
+
+                    let post_url = "http://127.0.0.1:" + port.to_string() + "/echo";
+                    match http.post(post_url, "application/json", "{{\"ok\":true}}") {
+                        case Ok(resp) {
+                            assert(resp.status == 201);
+                            assert(resp.body == "{{\"ok\":true}}");
+                            match resp.header("X-Method") {
+                                case Some(v) { assert(v == "POST"); }
+                                case None { assert(false); }
+                            }
+                        }
+                        case Err(_) { assert(false); }
+                    }
+
+                    t.join();
+                }
+                case Err(_) { assert(false); }
+            }
+
+            match http.get("ftp://example.com/") {
+                case Ok(_) { assert(false); }
+                case Err(e) { assert(e.contains("ftp")); }
+            }
+
+            println("http-client-asan-ok");
+        }
+    "#;
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_http_client_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write http client test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile http client test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run http client binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "http client ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "http-client-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_fs_extended_ops() {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let root = std::env::temp_dir().join(format!("noor_fs_ext_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let root_str = root.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"
+        import "std/fs";
+
+        fun contains_str(in items: List<String>, in target: String) Bool {{
+            mut i = 0;
+            while i < items.len() {{
+                if items[i] == target {{
+                    return true;
+                }}
+                i += 1;
+            }}
+            return false;
+        }}
+
+        fun main() {{
+            let base = "{root_str}";
+            let nested = base + "/a/b/c";
+
+            match fs.create_dir_all(nested) {{
+                case Ok(ok) {{ assert(ok); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            assert(fs.is_dir(nested));
+            // Idempotent when already a directory
+            match fs.create_dir_all(nested) {{
+                case Ok(ok) {{ assert(ok); }}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            let f1 = base + "/a/hello.txt";
+            let payload = "Noor std/fs test payload 0123456789";
+            match write_file(f1, payload) {{
+                case Ok(_) {{}}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            // create_dir_all must reject colliding with a regular file
+            match fs.create_dir_all(f1) {{
+                case Ok(_) {{ assert(false); }}
+                case Err(_) {{}}
+            }}
+
+            // file_size & modified_ms
+            match fs.file_size(f1) {{
+                case Ok(sz) {{ assert(sz == payload.len()); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            match fs.file_size(nested) {{
+                case Ok(_) {{ assert(false); }}
+                case Err(_) {{}}
+            }}
+            match fs.modified_ms(f1) {{
+                case Ok(ms) {{ assert(ms > 1577836800000); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            match fs.modified_ms(base + "/does_not_exist") {{
+                case Ok(_) {{ assert(false); }}
+                case Err(_) {{}}
+            }}
+
+            // copy_file
+            let f2 = base + "/a/copied.txt";
+            match fs.copy_file(f1, f2) {{
+                case Ok(ok) {{ assert(ok); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            match read_file(f2) {{
+                case Ok(txt) {{ assert(txt == payload); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            match fs.copy_file(nested, base + "/a/should_fail") {{
+                case Ok(_) {{ assert(false); }}
+                case Err(_) {{}}
+            }}
+
+            // rename (including overwriting an existing destination)
+            let f3 = base + "/a/renamed.txt";
+            match write_file(f3, "old") {{
+                case Ok(_) {{}}
+                case Err(_) {{ assert(false); }}
+            }}
+            match fs.rename(f2, f3) {{
+                case Ok(ok) {{ assert(ok); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            assert(!fs.exists(f2));
+            assert(fs.is_file(f3));
+            match read_file(f3) {{
+                case Ok(txt) {{ assert(txt == payload); }}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            // read_dir
+            match fs.read_dir(base + "/a") {{
+                case Ok(entries) {{
+                    assert(entries.len() == 3);
+                    assert(contains_str(entries, "b"));
+                    assert(contains_str(entries, "hello.txt"));
+                    assert(contains_str(entries, "renamed.txt"));
+                    assert(!contains_str(entries, "."));
+                    assert(!contains_str(entries, ".."));
+                }}
+                case Err(_) {{ assert(false); }}
+            }}
+            match fs.read_dir(base + "/missing_dir") {{
+                case Ok(_) {{ assert(false); }}
+                case Err(_) {{}}
+            }}
+
+            // remove_dir_all
+            match fs.remove_dir_all(base) {{
+                case Ok(ok) {{ assert(ok); }}
+                case Err(_) {{ assert(false); }}
+            }}
+            assert(!fs.exists(base));
+
+            println("fs-ext-asan-ok");
+        }}
+        "#
+    );
+
+    let dir = std::env::temp_dir().join(format!("noor_fs_ext_build_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp build dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, &src).expect("write fs ext test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile fs ext test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run fs ext binary");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        out.status.success(),
+        "fs ext ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "fs-ext-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_string_helpers_and_time_iso8601() {
+    let src = r#"
+        import "std/string";
+        import "std/time";
+
+        fun main() {
+            // std/string helpers
+            assert(string.to_lower("Hello, NOOR 123!") == "hello, noor 123!");
+            assert(string.to_upper("Hello, Noor 123!") == "HELLO, NOOR 123!");
+            assert(string.trim_start(" \t\r\nhello ") == "hello ");
+            assert(string.trim_end(" hello \t\r\n") == " hello");
+
+            match string.index_of("abracadabra", "abra") {
+                case Some(i) { assert(i == 0); }
+                case None { assert(false); }
+            }
+            match string.index_of_from("abracadabra", "abra", 1) {
+                case Some(i) { assert(i == 7); }
+                case None { assert(false); }
+            }
+            match string.last_index_of("abracadabra", "abra") {
+                case Some(i) { assert(i == 7); }
+                case None { assert(false); }
+            }
+            match string.index_of("hello", "xyz") {
+                case Some(_) { assert(false); }
+                case None {}
+            }
+
+            match string.strip_prefix("https://noor.dev", "https://") {
+                case Some(rest) { assert(rest == "noor.dev"); }
+                case None { assert(false); }
+            }
+            match string.strip_suffix("report.json", ".json") {
+                case Some(rest) { assert(rest == "report"); }
+                case None { assert(false); }
+            }
+            assert(string.count("banana", "an") == 2);
+            assert(string.count("aaaa", "aa") == 2);
+            assert(string.count("abc", "") == 0);
+
+            assert(string.replace("foo bar foo baz foo", "foo", "qux") == "qux bar qux baz qux");
+            assert(string.replace_n("foo bar foo baz foo", "foo", "qux", 2) == "qux bar qux baz foo");
+            assert(string.repeat("ab", 3) == "ababab");
+            assert(string.repeat("ab", 0) == "");
+            assert(string.pad_left("42", 5, 48) == "00042");
+            assert(string.pad_right("hi", 5, 46) == "hi...");
+
+            mut parts = List<String>.new();
+            parts.push("alpha");
+            parts.push("beta");
+            parts.push("gamma");
+            assert(string.join(parts, ", ") == "alpha, beta, gamma");
+
+            let ls = string.lines("first\r\nsecond\nthird\n");
+            assert(ls.len() == 3);
+            assert(ls[0] == "first");
+            assert(ls[1] == "second");
+            assert(ls[2] == "third");
+
+            match string.parse_int("  -42  ") {
+                case Ok(v) { assert(v == -42); }
+                case Err(_) { assert(false); }
+            }
+            match string.parse_int("+9223372036854775807") {
+                case Ok(v) { assert(v == 9223372036854775807); }
+                case Err(_) { assert(false); }
+            }
+            match string.parse_int("-9223372036854775808") {
+                case Ok(v) { assert(v == -9223372036854775807 - 1); }
+                case Err(_) { assert(false); }
+            }
+            match string.parse_int("9223372036854775808") {
+                case Ok(_) { assert(false); }
+                case Err(_) {}
+            }
+            match string.parse_int("12x3") {
+                case Ok(_) { assert(false); }
+                case Err(_) {}
+            }
+
+            // std/time Duration & Instant
+            let d1 = time.Duration.from_secs(2);
+            let d2 = time.Duration.from_ms(500);
+            assert(d1.add(d2).as_ms() == 2500);
+            assert(d1.sub(d2).as_ms() == 1500);
+            assert(d2.sub(d1).as_ms() == 0);
+            assert(time.Duration.from_hours(1).as_secs() == 3600);
+            assert(time.Duration.from_days(1).as_secs() == 86400);
+            let inst = time.Instant.now();
+            let elapsed = inst.elapsed();
+            assert(elapsed.as_ms() >= 0);
+
+            // std/time DateTime & ISO-8601
+            let epoch = time.DateTime.from_unix_ms(0);
+            assert(epoch.year == 1970 && epoch.month == 1 && epoch.day == 1);
+            assert(epoch.hour == 0 && epoch.minute == 0 && epoch.second == 0 && epoch.millis == 0);
+            assert(epoch.weekday() == 4);
+            assert(epoch.to_iso8601() == "1970-01-01T00:00:00Z");
+            assert(epoch.to_iso8601_ms() == "1970-01-01T00:00:00.000Z");
+            assert(epoch.to_unix_ms() == 0);
+
+            // Pre-1970 negative timestamp
+            let pre = time.DateTime.from_unix_ms(-500);
+            assert(pre.year == 1969 && pre.month == 12 && pre.day == 31);
+            assert(pre.hour == 23 && pre.minute == 59 && pre.second == 59 && pre.millis == 500);
+            assert(pre.to_iso8601() == "1969-12-31T23:59:59.500Z");
+            assert(pre.to_unix_ms() == -500);
+
+            // Leap year + fractional ms + timezone offset parsing
+            match time.DateTime.parse_iso8601("2024-02-29T23:59:59.123Z") {
+                case Ok(dt) {
+                    assert(dt.year == 2024 && dt.month == 2 && dt.day == 29);
+                    assert(dt.millis == 123);
+                    assert(dt.weekday() == 4);
+                    let ms = dt.to_unix_ms();
+                    assert(time.format_iso8601(ms) == "2024-02-29T23:59:59.123Z");
+                }
+                case Err(_) { assert(false); }
+            }
+
+            // +05:30 offset converts cleanly to UTC
+            match time.DateTime.parse_iso8601("2026-12-19T23:30:00+05:30") {
+                case Ok(dt) {
+                    assert(dt.to_iso8601() == "2026-12-19T18:00:00Z");
+                    assert(dt.weekday() == 6);
+                }
+                case Err(_) { assert(false); }
+            }
+
+            // Top-level parse_iso8601 + format_iso8601 roundtrip
+            match time.parse_iso8601("2025-07-04T12:34:56.7Z") {
+                case Ok(ms) {
+                    assert(time.format_iso8601(ms) == "2025-07-04T12:34:56.700Z");
+                }
+                case Err(_) { assert(false); }
+            }
+
+            // Invalid leap day rejected
+            match time.DateTime.parse_iso8601("2023-02-29T00:00:00Z") {
+                case Ok(_) { assert(false); }
+                case Err(_) {}
+            }
+
+            // Current UTC clock sanity
+            let now = time.DateTime.now_utc();
+            assert(now.year >= 2024);
+
+            println("string-time-asan-ok");
+        }
+    "#;
+
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_str_time_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write string/time test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile string/time test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run string/time binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "string/time ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "string-time-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_net_timeouts_and_nodelay() {
+    let src = r#"
+        import "std/net";
+        import "std/time";
+
+        fun main() {
+            match net.TcpListener.bind("127.0.0.1", 0) {
+                case Ok(mut listener) {
+                    // Accept timeout with no client should return Err rather than hang
+                    match listener.set_accept_timeout_ms(50) {
+                        case Ok(ok) { assert(ok); }
+                        case Err(_) { assert(false); }
+                    }
+                    match listener.accept() {
+                        case Ok(_) { assert(false); }
+                        case Err(_) {}
+                    }
+                    // Clear accept timeout before spawning client
+                    match listener.set_accept_timeout_ms(0) {
+                        case Ok(ok) { assert(ok); }
+                        case Err(_) { assert(false); }
+                    }
+                    match listener.set_accept_timeout_ms(-1) {
+                        case Ok(_) { assert(false); }
+                        case Err(_) {}
+                    }
+
+                    mut port = 0;
+                    match listener.local_port() {
+                        case Ok(p) { port = p; }
+                        case Err(_) { assert(false); }
+                    }
+
+                    let t = spawn_thread(fun() {
+                        match net.TcpStream.connect("localhost", port) {
+                            case Ok(mut client) {
+                                match client.set_nodelay(true) {
+                                    case Ok(ok) { assert(ok); }
+                                    case Err(_) { assert(false); }
+                                }
+                                match client.set_write_timeout_ms(500) {
+                                    case Ok(ok) { assert(ok); }
+                                    case Err(_) { assert(false); }
+                                }
+                                match client.set_write_timeout_ms(-5) {
+                                    case Ok(_) { assert(false); }
+                                    case Err(_) {}
+                                }
+                                // Wait longer than server's 60ms read timeout, then send payload
+                                time.sleep_ms(160);
+                                let _ = client.write_all("pong");
+                                client.close();
+                            }
+                            case Err(_) { assert(false); }
+                        }
+                    });
+
+                    match listener.accept() {
+                        case Ok(mut srv) {
+                            match srv.set_nodelay(true) {
+                                case Ok(ok) { assert(ok); }
+                                case Err(_) { assert(false); }
+                            }
+                            match srv.set_read_timeout_ms(60) {
+                                case Ok(ok) { assert(ok); }
+                                case Err(_) { assert(false); }
+                            }
+                            // First read should time out before client writes
+                            match srv.read_bytes(64) {
+                                case Ok(_) { assert(false); }
+                                case Err(e) { assert(e.contains("timed out")); }
+                            }
+                            // Clear timeout (or give plenty of room) and read delayed payload
+                            match srv.set_read_timeout_ms(2000) {
+                                case Ok(ok) { assert(ok); }
+                                case Err(_) { assert(false); }
+                            }
+                            match srv.read_bytes(64) {
+                                case Ok(msg) { assert(msg == "pong"); }
+                                case Err(_) { assert(false); }
+                            }
+                            srv.close();
+                        }
+                        case Err(_) { assert(false); }
+                    }
+
+                    t.join();
+                    listener.close();
+                }
+                case Err(_) { assert(false); }
+            }
+            println("net-timeouts-asan-ok");
+        }
+    "#;
+
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_net_to_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write net timeout test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile net timeout test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run net timeout binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "net timeout ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "net-timeouts-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_csv_log_and_path_extended() {
+    let src = r#"
+        import "std/csv" as csv;
+        import "std/log" as log;
+        import "std/path" as path;
+
+        fun main() {
+            // --- std/csv ---
+            let raw = "name,note,score\r\nAlice,\"hello, \"\"world\"\"\",42\r\nBob,\"line1\nline2\",\r\n";
+            match csv.parse(raw) {
+                case Ok(rows) {
+                    assert(rows.len() == 3);
+                    assert(rows[0][0] == "name");
+                    assert(rows[1][0] == "Alice");
+                    assert(rows[1][1] == "hello, \"world\"");
+                    assert(rows[1][2] == "42");
+                    assert(rows[2][0] == "Bob");
+                    assert(rows[2][1] == "line1\nline2");
+                    assert(rows[2][2] == "");
+
+                    let out = csv.stringify(rows);
+                    match csv.parse(out) {
+                        case Ok(rt) {
+                            assert(rt.len() == 3);
+                            assert(rt[1][1] == "hello, \"world\"");
+                            assert(rt[2][1] == "line1\nline2");
+                            assert(rt[2][2] == "");
+                        }
+                        case Err(_) { assert(false); }
+                    }
+                }
+                case Err(_) { assert(false); }
+            }
+
+            match csv.parse_records("k,v\na,1\nb") {
+                case Ok(recs) {
+                    assert(recs.len() == 2);
+                    recs[0].with("k", fun(in v) { assert(v == "a"); });
+                    recs[0].with("v", fun(in v) { assert(v == "1"); });
+                    recs[1].with("k", fun(in v) { assert(v == "b"); });
+                    recs[1].with("v", fun(in v) { assert(v == ""); });
+                }
+                case Err(_) { assert(false); }
+            }
+
+            match csv.parse_with_delimiter("x;\"y;z\"", 59) {
+                case Ok(rows) {
+                    assert(rows.len() == 1);
+                    assert(rows[0][0] == "x");
+                    assert(rows[0][1] == "y;z");
+                }
+                case Err(_) { assert(false); }
+            }
+
+            match csv.parse("\"unterminated") {
+                case Ok(_) { assert(false); }
+                case Err(e) { assert(e.contains("unterminated")); }
+            }
+            match csv.parse("\"abc\"x,1") {
+                case Ok(_) { assert(false); }
+                case Err(e) { assert(e.contains("unexpected")); }
+            }
+
+            // --- std/log ---
+            match log.parse_level("WARN") {
+                case Ok(lvl) { assert(log.level_name(lvl) == "WARN"); }
+                case Err(_) { assert(false); }
+            }
+            match log.parse_level("bogus") {
+                case Ok(_) { assert(false); }
+                case Err(_) {}
+            }
+
+            mut logger = log.Logger.with_level("api", log.Level.Info);
+            assert(!logger.enabled(log.Level.Debug));
+            assert(logger.enabled(log.Level.Info));
+            assert(logger.enabled(log.Level.Error));
+            logger.set_level(log.Level.Warn);
+            assert(!logger.enabled(log.Level.Info));
+            assert(logger.enabled(log.Level.Warn));
+
+            mut fields = Map<String, String>.new();
+            fields.insert("port", "8080");
+            let text_line = logger.format_line_at("2026-12-19T18:00:00.123Z", log.Level.Info, "listening", fields);
+            assert(text_line == "2026-12-19T18:00:00.123Z INFO  [api] listening port=8080");
+
+            let jlog = log.Logger.json("api", log.Level.Debug);
+            let jline = jlog.format_line_at("2026-12-19T18:00:00.123Z", log.Level.Error, "bad \"q\"\nline", fields);
+            assert(jline.byte_at(0) == 123);
+            assert(jline.byte_at(jline.len() - 1) == 125);
+            assert(jline.contains("\"ts\":\"2026-12-19T18:00:00.123Z\""));
+            assert(jline.contains("\"level\":\"ERROR\""));
+            assert(jline.contains("\"target\":\"api\""));
+            assert(jline.contains("\"msg\":\"bad \\\"q\\\"\\nline\""));
+            assert(jline.contains("\"port\":\"8080\""));
+
+            // --- std/path extended ---
+            assert(path.normalize("/a/b/../c//./d/") == "/a/c/d");
+            assert(path.normalize("a/b/../../..") == "..");
+            assert(path.normalize("./a/..") == ".");
+            assert(path.normalize("/") == "/");
+            assert(path.resolve("/var/log", "../tmp/app.log") == "/var/tmp/app.log");
+            assert(path.resolve("/var/log", "/etc/hosts") == "/etc/hosts");
+            assert(path.with_extension("/tmp/data.csv", "json") == "/tmp/data.json");
+            assert(path.with_extension("/tmp/data.csv", ".parquet") == "/tmp/data.parquet");
+            assert(path.with_extension("/tmp/data.csv", "") == "/tmp/data");
+            assert(path.with_extension("/tmp/.gitignore", "bak") == "/tmp/.gitignore.bak");
+
+            match path.relative("/a/b/c", "/a/d/e.txt") {
+                case Ok(r) { assert(r == "../../d/e.txt"); }
+                case Err(_) { assert(false); }
+            }
+            match path.relative("/a/b", "/a/b") {
+                case Ok(r) { assert(r == "."); }
+                case Err(_) { assert(false); }
+            }
+            match path.relative("/a/b", "c/d") {
+                case Ok(_) { assert(false); }
+                case Err(_) {}
+            }
+
+            println("csv-log-path-asan-ok");
+        }
+    "#;
+
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_clp_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write clp test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile clp test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run clp binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "csv/log/path ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "csv-log-path-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_net_udp_and_io_read_all() {
+    let src = r#"
+        import "std/net" as net;
+        import "std/io" as io;
+
+        fun main() {
+            // --- std/io read_all ---
+            match io.read_all() {
+                case Ok(all) {
+                    assert(all == "alpha\nbeta\ngamma");
+                }
+                case Err(_) { assert(false); }
+            }
+
+            // --- std/net UdpSocket ---
+            match net.UdpSocket.bind("127.0.0.1", 0) {
+                case Ok(mut srv) {
+                    mut srv_port = 0;
+                    match srv.local_port() {
+                        case Ok(p) { srv_port = p; }
+                        case Err(_) { assert(false); }
+                    }
+                    assert(srv_port > 0);
+
+                    match srv.set_read_timeout_ms(50) {
+                        case Ok(ok) { assert(ok); }
+                        case Err(_) { assert(false); }
+                    }
+                    // No datagram sent yet: should time out cleanly.
+                    match srv.recv_from(128) {
+                        case Ok(_) { assert(false); }
+                        case Err(e) { assert(e.contains("timed out")); }
+                    }
+
+                    match net.UdpSocket.bind("127.0.0.1", 0) {
+                        case Ok(mut cli) {
+                            mut cli_port = 0;
+                            match cli.local_port() {
+                                case Ok(p) { cli_port = p; }
+                                case Err(_) { assert(false); }
+                            }
+                            match cli.send_to("hello udp", "127.0.0.1", srv_port) {
+                                case Ok(n) { assert(n == 9); }
+                                case Err(_) { assert(false); }
+                            }
+                            match srv.set_read_timeout_ms(1000) {
+                                case Ok(ok) { assert(ok); }
+                                case Err(_) { assert(false); }
+                            }
+                            match srv.recv_from(128) {
+                                case Ok(pkt) {
+                                    assert(pkt.data == "hello udp");
+                                    assert(pkt.host == "127.0.0.1");
+                                    assert(pkt.port == cli_port);
+                                    match srv.send_to("echo:" + pkt.data, pkt.host, pkt.port) {
+                                        case Ok(n) { assert(n == 14); }
+                                        case Err(_) { assert(false); }
+                                    }
+                                }
+                                case Err(_) { assert(false); }
+                            }
+                            match cli.recv_from(128) {
+                                case Ok(reply) {
+                                    assert(reply.data == "echo:hello udp");
+                                    assert(reply.port == srv_port);
+                                }
+                                case Err(_) { assert(false); }
+                            }
+                            cli.close();
+                        }
+                        case Err(_) { assert(false); }
+                    }
+                    srv.close();
+                }
+                case Err(_) { assert(false); }
+            }
+
+            println("udp-io-asan-ok");
+        }
+    "#;
+
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_udp_io_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write udp+io test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile udp+io test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let mut child = Command::new(&bin_path)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn udp+io binary");
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().expect("stdin");
+        stdin.write_all(b"alpha\nbeta\ngamma").expect("write stdin");
+    }
+    let out = child.wait_with_output().expect("wait udp+io binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "udp/io ASan test failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "udp-io-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_tls_and_https_loopback() {
+    // Skip gracefully if openssl or python3 is unavailable on the host.
+    let openssl_ok = Command::new("openssl")
+        .arg("version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    let python_ok = Command::new("python3")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !openssl_ok || !python_ok {
+        return;
+    }
+
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_tls_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    let cert_out = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-nodes",
+            "-subj",
+            "/CN=localhost",
+            "-addext",
+            "subjectAltName=DNS:localhost,IP:127.0.0.1",
+        ])
+        .output()
+        .expect("run openssl req");
+    assert!(
+        cert_out.status.success(),
+        "openssl req failed: {}",
+        String::from_utf8_lossy(&cert_out.stderr)
+    );
+
+    let server_py = dir.join("https_srv.py");
+    fs::write(
+        &server_py,
+        r#"import http.server, ssl, sys
+
+cert, key = sys.argv[1], sys.argv[2]
+
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        body = b"hello over https"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("X-Tls-Test", "verified")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        data = self.rfile.read(n)
+        body = b"echo:" + data
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(certfile=cert, keyfile=key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+"#,
+    )
+    .expect("write https_srv.py");
+
+    let mut srv = Command::new("python3")
+        .arg(&server_py)
+        .arg(&cert_path)
+        .arg(&key_path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn python https server");
+
+    let port: u16 = {
+        use std::io::{BufRead, BufReader};
+        let stdout = srv.stdout.as_mut().expect("server stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read server port");
+        line.trim().parse().expect("parse server port")
+    };
+
+    let cert_escaped = cert_path.to_str().unwrap().replace('\\', "\\\\");
+    let src = format!(
+        r#"
+        import "std/tls" as tls;
+        import "std/http" as http;
+
+        fun main() {{
+            assert(tls.is_available());
+            let port = {port};
+            let ca = "{cert_escaped}";
+
+            // 1. Default system CA verification must reject self-signed cert
+            match tls.TlsStream.connect("localhost", port) {{
+                case Ok(_) {{ assert(false); }}
+                case Err(e) {{ assert(e.contains("TLS")); }}
+            }}
+
+            // 2. Verified TLS connection with custom CA + hostname check
+            match tls.TlsStream.connect_with_ca("localhost", port, ca) {{
+                case Ok(mut s) {{
+                    match s.set_nodelay(true) {{
+                        case Ok(ok) {{ assert(ok); }}
+                        case Err(_) {{ assert(false); }}
+                    }}
+                    match s.set_read_timeout_ms(2000) {{
+                        case Ok(ok) {{ assert(ok); }}
+                        case Err(_) {{ assert(false); }}
+                    }}
+                    match s.write_all("GET /hello HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n") {{
+                        case Ok(n) {{ assert(n > 0); }}
+                        case Err(_) {{ assert(false); }}
+                    }}
+                    mut got = "";
+                    while true {{
+                        match s.read_bytes(4096) {{
+                            case Ok(chunk) {{
+                                if chunk.len() == 0 {{ break; }}
+                                got = got + chunk;
+                            }}
+                            case Err(_) {{ assert(false); }}
+                        }}
+                    }}
+                    assert(got.contains("200 OK"));
+                    assert(got.contains("hello over https"));
+                    s.close();
+                }}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            // 3. Explicit connect_insecure succeeds
+            match tls.TlsStream.connect_insecure("localhost", port) {{
+                case Ok(mut s) {{
+                    s.close();
+                }}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            // 4. High-level std/http HTTPS GET & POST with custom CA
+            let empty_headers = List<http.Header>.new();
+            let url_get = "https://localhost:" + port.to_string() + "/hello";
+            match http.request_with_ca("GET", url_get, empty_headers, "", ca) {{
+                case Ok(resp) {{
+                    assert(resp.status == 200);
+                    assert(resp.body == "hello over https");
+                    match resp.header("x-tls-test") {{ case Some(v) {{ assert(v == "verified"); }} case None {{ assert(false); }} }}
+                }}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            mut post_headers = List<http.Header>.new();
+            post_headers.push(http.Header {{ name: "Content-Type", value: "text/plain" }});
+            let url_post = "https://localhost:" + port.to_string() + "/echo";
+            match http.request_with_ca("POST", url_post, post_headers, "noor-tls", ca) {{
+                case Ok(resp) {{
+                    assert(resp.status == 200);
+                    assert(resp.body == "echo:noor-tls");
+                }}
+                case Err(_) {{ assert(false); }}
+            }}
+
+            println("tls-https-asan-ok");
+        }}
+        "#
+    );
+
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, &src).expect("write tls test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile tls test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run tls binary");
+    let _ = srv.kill();
+    let _ = srv.wait();
+    let _ = fs::remove_dir_all(&dir);
+
+    assert!(
+        out.status.success(),
+        "TLS/HTTPS ASan test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "tls-https-asan-ok\n"
+    );
+}
+
+#[test]
+fn asan_std_http_async_server_and_client() {
+    let src = r#"
+        import "std/http" as http;
+        import "std/net" as net;
+
+        fun handle_req(in req: http.Request) http.Response {
+            if req.path == "/hello" {
+                let qp = req.query_params();
+                mut who = "world";
+                if qp.contains("name") {
+                    qp.with("name", fun(in v) {
+                        who = v.clone();
+                    });
+                }
+                return http.Response.text(200, "hello " + who);
+            }
+            if req.path == "/echo" {
+                return http.Response.text(201, "echo:" + req.body);
+            }
+            return http.Response.text(404, "not found");
+        }
+
+        task fun handle_conn(move peer: net.AsyncTcpStream) {
+            mut conn = move peer;
+            match wait http.async_read_request(conn.fd) {
+                case Ok(req) {
+                    let resp = handle_req(req);
+                    let _ = wait http.async_write_response(conn.fd, move resp);
+                }
+                case Err(msg) {
+                    let _ = wait http.async_write_bad_request(conn.fd, move msg);
+                }
+            }
+            conn.close();
+        }
+
+        task fun run_test(listen_fd: Int, port: Int) Int {
+            let base = "http://127.0.0.1:" + port.to_string();
+            mut r1 = "";
+            mut r2 = "";
+            mut r3 = "";
+            mut served = 0;
+            scope {
+                spawn {
+                    wait Task.yield_now();
+                    match wait http.async_get(base + "/hello?name=noor") {
+                        case Ok(resp) { r1 = resp.status.to_string() + ":" + resp.body; }
+                        case Err(e) { r1 = "err:" + e; }
+                    }
+                };
+                spawn {
+                    wait Task.yield_now();
+                    match wait http.async_post(base + "/echo", "text/plain", "async-payload") {
+                        case Ok(resp) { r2 = resp.status.to_string() + ":" + resp.body; }
+                        case Err(e) { r2 = "err:" + e; }
+                    }
+                };
+                spawn {
+                    wait Task.yield_now();
+                    match wait http.async_get(base + "/missing") {
+                        case Ok(resp) { r3 = resp.status.to_string() + ":" + resp.body; }
+                        case Err(e) { r3 = "err:" + e; }
+                    }
+                };
+                spawn {
+                    while served < 3 {
+                        match wait net.async_accept(listen_fd) {
+                            case Ok(peer) {
+                                Task.spawn(handle_conn(move peer));
+                                served += 1;
+                            }
+                            case Err(_) {
+                                break;
+                            }
+                        }
+                    }
+                };
+            }
+            assert(r1 == "200:hello noor");
+            assert(r2 == "201:echo:async-payload");
+            assert(r3 == "404:not found");
+            return served;
+        }
+
+        fun main() {
+            match http.AsyncServer.bind("127.0.0.1", 0) {
+                case Ok(mut srv) {
+                    mut port = 0;
+                    match srv.local_port() {
+                        case Ok(p) { port = p; }
+                        case Err(_) { assert(false); }
+                    }
+                    let served = Task.run(run_test(srv.fd(), port));
+                    assert(served == 3);
+                    srv.close();
+                }
+                case Err(_) { assert(false); }
+            }
+            println("http-async-asan-ok");
+        }
+    "#;
+
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("noor_http_async_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("create temp dir");
+    let entry_path = dir.join("main.noor");
+    fs::write(&entry_path, src).expect("write async http test");
+
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile async http test");
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run async http binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "async HTTP ASan test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "http-async-asan-ok\n"
     );
 }

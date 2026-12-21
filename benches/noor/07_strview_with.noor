@@ -1,0 +1,49 @@
+import "std/bytes" { StrView };
+
+struct RouteStat {
+    hits: Int,
+    bytes: Int,
+}
+
+fun main() {
+    let routes = [
+        "GET /api/v1/users/profile HTTP/1.1 — zero_copy_request_line_buffer",
+        "GET /api/v1/orders/recent HTTP/1.1 — zero_copy_request_line_buffer",
+        "GET /api/v1/health/status HTTP/1.1 — zero_copy_request_line_buffer",
+        "GET /api/v1/metrics/query HTTP/1.1 — zero_copy_request_line_buffer",
+    ];
+    mut views = List<StrView>.new();
+    for r in routes {
+        views.push(StrView.from_copy(r));
+    }
+
+    mut counts = Map<Int, RouteStat>.new();
+    mut k = 0;
+    while k < 4 {
+        counts.insert(k, RouteStat { hits: 0, bytes: 0 });
+        k += 1;
+    }
+
+    let iters = 10000000;
+    mut i = 0;
+    while i < iters {
+        let idx = i % 4;
+        let path = views[idx].slice(4, 21);
+        let plen = path.len();
+        with mut st = counts[idx] {
+            st.hits += 1;
+            st.bytes += plen;
+        }
+        i += 1;
+    }
+
+    mut checksum = 0;
+    mut j = 0;
+    while j < 4 {
+        with st = counts[j] {
+            checksum += st.hits * (j + 1) + st.bytes;
+        }
+        j += 1;
+    }
+    println(checksum);
+}

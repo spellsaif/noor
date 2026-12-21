@@ -113,10 +113,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self_place,
                         span,
                     )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
+                    let callback = super::pop_cb_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::SharedWith {
                             shared: Box::new(typed_receiver),
@@ -236,10 +233,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self_place,
                         span,
                     )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
+                    let callback = super::pop_cb_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MutexLock {
                             mutex: Box::new(typed_receiver),
@@ -319,10 +313,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         self_place,
                         span,
                     )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
+                    let callback = super::pop_cb_arg(&mut typed_args);
                     let kind = if is_write {
                         TypedExprKind::RwLockWrite {
                             rwlock: Box::new(typed_receiver),
@@ -469,10 +460,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         None,
                         span,
                     )?;
-                    let val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let val = super::pop_val_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ChannelSend {
                             channel: Box::new(typed_receiver),
@@ -552,10 +540,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         None,
                         span,
                     )?;
-                    let val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let val = super::pop_val_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::SenderSend {
                             sender: Box::new(typed_receiver),

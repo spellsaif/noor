@@ -1,0 +1,7 @@
+[package]
+name = "binrpc"
+version = "0.1.0"
+
+[c_deps]
+sources = ["c/rle_codec.c"]
+includes = ["c"]

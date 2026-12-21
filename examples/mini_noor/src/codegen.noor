@@ -1,0 +1,181 @@
+import "std/string" as str;
+import "./ast.noor" { BinOp, Expr, Stmt, FuncDef, Program };
+
+fun binop_c(op: BinOp) String {
+    return match op {
+        case BinOp.Add { "+".clone() }
+        case BinOp.Sub { "-".clone() }
+        case BinOp.Mul { "*".clone() }
+        case BinOp.Div { "/".clone() }
+        case BinOp.Eq { "==".clone() }
+        case BinOp.Ne { "!=".clone() }
+        case BinOp.Lt { "<".clone() }
+        case BinOp.Le { "<=".clone() }
+        case BinOp.Gt { ">".clone() }
+        case BinOp.Ge { ">=".clone() }
+    };
+}
+
+fun emit_expr(in prog: Program, h: Handle<Expr>, mut sb: str.StringBuilder) {
+    prog.exprs.with(h, fun(e) {
+        match e {
+            case Expr.IntLit(v) {
+                sb.push_str(v.to_string());
+                sb.push_str("LL");
+            }
+            case Expr.Var(name) {
+                sb.push_str("v_");
+                sb.push_str(name);
+            }
+            case Expr.Neg(inner) {
+                sb.push_str("(-(");
+                emit_expr(prog, inner, mut sb);
+                sb.push_str("))");
+            }
+            case Expr.Binary(op, lhs, rhs) {
+                sb.push_str("(");
+                emit_expr(prog, lhs, mut sb);
+                sb.push_str(" ");
+                sb.push_str(binop_c(op));
+                sb.push_str(" ");
+                emit_expr(prog, rhs, mut sb);
+                sb.push_str(")");
+            }
+            case Expr.Call(callee, args) {
+                sb.push_str("fn_");
+                sb.push_str(callee);
+                sb.push_str("(");
+                mut idx = 0;
+                while idx < args.len() {
+                    if idx > 0 {
+                        sb.push_str(", ");
+                    }
+                    emit_expr(prog, args[idx], mut sb);
+                    idx += 1;
+                }
+                sb.push_str(")");
+            }
+        }
+    });
+}
+
+fun push_indent(mut sb: str.StringBuilder, depth: Int) {
+    mut i = 0;
+    while i < depth {
+        sb.push_str("    ");
+        i += 1;
+    }
+}
+
+fun emit_block(in prog: Program, in stmts: List<Handle<Stmt>>, depth: Int, mut sb: str.StringBuilder) {
+    for h in stmts {
+        prog.stmts.with(h, fun(st) {
+            match st {
+                case Stmt.Let(name, val) {
+                    push_indent(mut sb, depth);
+                    sb.push_str("long long v_");
+                    sb.push_str(name);
+                    sb.push_str(" = ");
+                    emit_expr(prog, val, mut sb);
+                    sb.push_str(";\n");
+                }
+                case Stmt.Assign(name, val) {
+                    push_indent(mut sb, depth);
+                    sb.push_str("v_");
+                    sb.push_str(name);
+                    sb.push_str(" = ");
+                    emit_expr(prog, val, mut sb);
+                    sb.push_str(";\n");
+                }
+                case Stmt.Print(val) {
+                    push_indent(mut sb, depth);
+                    sb.push_str("printf(\"%lld\\n\", (long long)(");
+                    emit_expr(prog, val, mut sb);
+                    sb.push_str("));\n");
+                }
+                case Stmt.Return(val) {
+                    push_indent(mut sb, depth);
+                    sb.push_str("return ");
+                    emit_expr(prog, val, mut sb);
+                    sb.push_str(";\n");
+                }
+                case Stmt.If(cond, then_b, else_b) {
+                    push_indent(mut sb, depth);
+                    sb.push_str("if (");
+                    emit_expr(prog, cond, mut sb);
+                    sb.push_str(") {{\n");
+                    emit_block(prog, then_b, depth + 1, mut sb);
+                    push_indent(mut sb, depth);
+                    if else_b.len() > 0 {
+                        sb.push_str("}} else {{\n");
+                        emit_block(prog, else_b, depth + 1, mut sb);
+                        push_indent(mut sb, depth);
+                    }
+                    sb.push_str("}}\n");
+                }
+                case Stmt.While(cond, body) {
+                    push_indent(mut sb, depth);
+                    sb.push_str("while (");
+                    emit_expr(prog, cond, mut sb);
+                    sb.push_str(") {{\n");
+                    emit_block(prog, body, depth + 1, mut sb);
+                    push_indent(mut sb, depth);
+                    sb.push_str("}}\n");
+                }
+            }
+        });
+    }
+}
+
+fun emit_c(in prog: Program) String {
+    mut sb = str.StringBuilder.new();
+    sb.push_str("#include <stdio.h>\n\n");
+
+    // Forward declarations
+    for f in prog.funcs {
+        sb.push_str("static long long fn_");
+        sb.push_str(f.name);
+        sb.push_str("(");
+        if f.params.len() == 0 {
+            sb.push_str("void");
+        } else {
+            mut i = 0;
+            while i < f.params.len() {
+                if i > 0 {
+                    sb.push_str(", ");
+                }
+                sb.push_str("long long v_");
+                sb.push_str(f.params[i]);
+                i += 1;
+            }
+        }
+        sb.push_str(");\n");
+    }
+    sb.push_str("\n");
+
+    // Function definitions
+    for f in prog.funcs {
+        sb.push_str("static long long fn_");
+        sb.push_str(f.name);
+        sb.push_str("(");
+        if f.params.len() == 0 {
+            sb.push_str("void");
+        } else {
+            mut i = 0;
+            while i < f.params.len() {
+                if i > 0 {
+                    sb.push_str(", ");
+                }
+                sb.push_str("long long v_");
+                sb.push_str(f.params[i]);
+                i += 1;
+            }
+        }
+        sb.push_str(") {{\n");
+        emit_block(prog, f.body, 1, mut sb);
+        sb.push_str("    return 0LL;\n}}\n\n");
+    }
+
+    sb.push_str("int main(void) {{\n    return (int)fn_main();\n}}\n");
+    return sb.to_string();
+}

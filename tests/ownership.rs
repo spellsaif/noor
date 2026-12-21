@@ -2524,3 +2524,279 @@ fn asan_nested_enum_exhaustiveness_and_block_match_expr() {
         "must end with a value expression or diverge",
     );
 }
+
+
+#[test]
+fn asan_arrow_callback_shorthand() {
+    let out = compile_and_run_asan(
+        r#"
+        fun apply_int(x: Int, f: fun(Int) Int) Int {
+            return f(x);
+        }
+
+        fun run_void(f: fun(Int)) {
+            f(7);
+        }
+
+        fun main() {
+            let doubled = apply_int(21, fun(n) => n * 2);
+            println(doubled);
+
+            mut m: Map<String, Int> = Map.new();
+            m.insert("a", 10);
+            m.with_mut("a", fun(mut v) => println(v + 5));
+
+            mut m2: Map<String, String> = Map.new();
+            m2.insert("k", "hi");
+            m2.with_mut("k", fun(mut s) => println(s.len() + 1));
+
+            run_void(fun(n) => println(n * 3));
+        }
+        "#,
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"), "42\n15\n3\n21\n");
+}
+
+#[test]
+fn asan_dyn_trait_stack_and_boxed_heterogeneous_list() {
+    let out = compile_and_run_asan(
+        r#"
+        trait Speaker {
+            fun speak(in self) String;
+            fun boost(mut self, n: Int);
+        }
+
+        struct Dog {
+            name: String,
+            barks: Int,
+        }
+
+        impl Dog: Speaker {
+            fun speak(in self) String {
+                return "woof:{self.name}:{self.barks}";
+            }
+            fun boost(mut self, n: Int) {
+                self.barks += n;
+            }
+        }
+
+        struct Robot {
+            model: String,
+            tags: List<String>,
+            level: Int,
+        }
+
+        impl Robot: Speaker {
+            fun speak(in self) String {
+                return "beep:{self.model}:{self.level}:{self.tags.len()}";
+            }
+            fun boost(mut self, n: Int) {
+                self.level += n * 2;
+                self.tags.push("boosted-heap-tag-exceeding-23-bytes!");
+            }
+        }
+
+        fun announce(in s: dyn Speaker) {
+            println(s.speak());
+        }
+
+        fun power_up(mut s: dyn Speaker, amount: Int) {
+            s.boost(amount);
+        }
+
+        fun main() {
+            // 1. Zero-allocation stack coercion to `in dyn Speaker` and `mut dyn Speaker`
+            mut dog = Dog { name: "Rex-the-very-good-dog-over-23-bytes", barks: 1 };
+            announce(dog);
+            power_up(mut dog, 3);
+            announce(dog);
+
+            // 2. Heterogeneous List<Box<dyn Speaker>> with owned heap fields (ASan leak check)
+            mut speakers: List<Box<dyn Speaker>> = [];
+            speakers.push(Box.new(move dog));
+
+            mut tags: List<String> = [];
+            tags.push("initial-robot-tag-exceeding-23-bytes!");
+            let bot = Robot {
+                model: "NoorBot-9000-heap-allocated-name",
+                tags: move tags,
+                level: 5,
+            };
+            speakers.push(Box<dyn Speaker>.new(move bot));
+
+            speakers.with_pair_mut(0, 1, fun(mut a, mut b) {
+                power_up(mut a, 2);
+                power_up(mut b, 2);
+            });
+
+            for item in speakers {
+                announce(item);
+            }
+        }
+        "#,
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        concat!(
+            "woof:Rex-the-very-good-dog-over-23-bytes:1\n",
+            "woof:Rex-the-very-good-dog-over-23-bytes:4\n",
+            "woof:Rex-the-very-good-dog-over-23-bytes:6\n",
+            "beep:NoorBot-9000-heap-allocated-name:9:2\n",
+        )
+    );
+}
+
+#[test]
+fn asan_owned_escaping_closures_and_captures() {
+    let out = compile_and_run_asan(
+        r#"
+        fun make_formatter(move prefix: String, scale: Int) Box<fun(Int) String> {
+            return move fun(x: Int) String {
+                let v = x * scale;
+                return "{prefix}:{v}";
+            };
+        }
+
+        fun main() {
+            // 1. Zero-capture closure (arrow shorthand, zero heap allocation)
+            let triple: Box<fun(Int) Int> = move fun(x) => x * 3;
+            println(triple(4));
+            println(triple(10));
+
+            // 2. Returning owned closure capturing heap String, calling multiple times
+            let fmt = make_formatter("heap-allocated-prefix-over-23-bytes", 2);
+            println(fmt(5));
+            println(fmt(9));
+
+            // 3. Storing heterogeneous escaping closures in List<Box<fun(Int) String>>
+            mut handlers: List<Box<fun(Int) String>> = [];
+            handlers.push(move fmt);
+            let tag = "second-heap-allocated-closure-tag-over-23-bytes";
+            handlers.push(move fun(x) => "{tag}={x}");
+
+            for h in handlers {
+                println(h(7));
+            }
+        }
+        "#,
+    );
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        concat!(
+            "12\n",
+            "30\n",
+            "heap-allocated-prefix-over-23-bytes:10\n",
+            "heap-allocated-prefix-over-23-bytes:18\n",
+            "heap-allocated-prefix-over-23-bytes:14\n",
+            "second-heap-allocated-closure-tag-over-23-bytes=7\n",
+        )
+    );
+}
+
+#[test]
+fn rejects_invalid_dyn_trait_and_escaping_closure_usage() {
+    // 1. Concrete type not implementing trait rejected
+    assert_compile_fails(
+        "dyn trait non-implementing type rejected",
+        r#"
+        trait Greeter {
+            fun greet(in self) String;
+        }
+        struct Rock { weight: Int, }
+        fun say(in g: dyn Greeter) { println(g.greet()); }
+        fun main() {
+            let r = Rock { weight: 5 };
+            say(r);
+        }
+        "#,
+        "does not implement trait",
+    );
+
+    // 2. Bare `dyn Trait` in struct field rejected
+    assert_compile_fails(
+        "bare dyn Trait in struct field rejected",
+        r#"
+        trait Greeter {
+            fun greet(in self) String;
+        }
+        struct Holder {
+            g: dyn Greeter,
+        }
+        fun main() {}
+        "#,
+        "wrap it in `Box<dyn Trait>`",
+    );
+
+    // 3. Non-object-safe trait (`move self`) rejected for `dyn Trait`
+    assert_compile_fails(
+        "non-object-safe move self trait rejected",
+        r#"
+        trait Consumer {
+            fun finish(move self);
+        }
+        fun run(in c: dyn Consumer) {}
+        fun main() {}
+        "#,
+        "not object-safe",
+    );
+
+    // 4. Calling `mut self` method on immutable `in dyn Trait` rejected
+    assert_compile_fails(
+        "mut method on immutable dyn Trait rejected",
+        r#"
+        trait Counter {
+            fun inc(mut self);
+        }
+        fun bad(in c: dyn Counter) {
+            c.inc();
+        }
+        fun main() {}
+        "#,
+        "immutable binding",
+    );
+
+    // 5. Use-after-move of variable captured by `move fun` rejected
+    assert_compile_fails(
+        "use after move of captured string in move fun",
+        r#"
+        fun main() {
+            let s = "heap-allocated-string-captured-by-move-fun!";
+            let f: Box<fun() Int> = move fun() => s.len();
+            println(s);
+            println(f());
+        }
+        "#,
+        "use of moved",
+    );
+
+    // 6. Moving out of captured owned value inside multi-call `move fun` rejected
+    assert_compile_fails(
+        "moving out of captured value inside move fun rejected",
+        r#"
+        fun consume(move s: String) {}
+        fun main() {
+            let s = "heap-allocated-string-captured-by-move-fun!";
+            let f: Box<fun()> = move fun() {
+                consume(move s);
+            };
+            f();
+        }
+        "#,
+        "cannot move out of borrowed",
+    );
+
+    // 7. Non-escaping `fun(...)` cannot escape without `move`
+    assert_compile_fails(
+        "non-escaping callback cannot be stored in Box<fun>",
+        r#"
+        fun main() {
+            let f: Box<fun(Int) Int> = fun(x) => x + 1;
+            println(f(1));
+        }
+        "#,
+        "cannot escape",
+    );
+}

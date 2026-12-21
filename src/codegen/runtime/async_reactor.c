@@ -36,21 +36,29 @@ static void __noor_sleep_ms(long long ms) {
 #else
 #define NOOR_TLS __thread
 #endif
+#define NOOR_REACTOR_INLINE_CAP 64
 NOOR_TLS static long long __noor_next_wake_ms = -1LL;
 NOOR_TLS static int __noor_yielded = 0;
 typedef struct __NoorWatchFd { int fd; short events; } __NoorWatchFd;
+NOOR_TLS static __NoorWatchFd __noor_watch_inline[NOOR_REACTOR_INLINE_CAP];
 NOOR_TLS static __NoorWatchFd *__noor_watch_fds = 0;
 NOOR_TLS static int __noor_watch_count = 0;
 NOOR_TLS static int __noor_watch_cap = 0;
 #ifdef _WIN32
+NOOR_TLS static WSAPOLLFD __noor_pfds_inline[NOOR_REACTOR_INLINE_CAP];
 NOOR_TLS static WSAPOLLFD *__noor_pfds = 0;
 #else
+NOOR_TLS static struct pollfd __noor_pfds_inline[NOOR_REACTOR_INLINE_CAP];
 NOOR_TLS static struct pollfd *__noor_pfds = 0;
 #endif
 NOOR_TLS static int __noor_pfds_cap = 0;
 
 NOOR_UNUSED void noor_reactor_watch_fd(int fd, int write_mode) {
     if (fd < 0) return;
+    if (!__noor_watch_fds) {
+        __noor_watch_fds = __noor_watch_inline;
+        __noor_watch_cap = NOOR_REACTOR_INLINE_CAP;
+    }
     short ev = write_mode ? POLLOUT : POLLIN;
     for (int i = 0; i < __noor_watch_count; i++) {
         if (__noor_watch_fds[i].fd == fd) {
@@ -59,9 +67,16 @@ NOOR_UNUSED void noor_reactor_watch_fd(int fd, int write_mode) {
         }
     }
     if (__noor_watch_count >= __noor_watch_cap) {
-        int next_cap = __noor_watch_cap > 0 ? __noor_watch_cap * 2 : 64;
-        __NoorWatchFd *next = (__NoorWatchFd *)realloc(__noor_watch_fds, (size_t)next_cap * sizeof(__NoorWatchFd));
-        if (NOOR_UNLIKELY(!next)) abort();
+        int next_cap = __noor_watch_cap > 0 ? __noor_watch_cap * 2 : NOOR_REACTOR_INLINE_CAP;
+        __NoorWatchFd *next;
+        if (__noor_watch_fds == __noor_watch_inline) {
+            next = (__NoorWatchFd *)malloc((size_t)next_cap * sizeof(__NoorWatchFd));
+            if (NOOR_UNLIKELY(!next)) abort();
+            memcpy(next, __noor_watch_inline, (size_t)__noor_watch_count * sizeof(__NoorWatchFd));
+        } else {
+            next = (__NoorWatchFd *)realloc(__noor_watch_fds, (size_t)next_cap * sizeof(__NoorWatchFd));
+            if (NOOR_UNLIKELY(!next)) abort();
+        }
         __noor_watch_fds = next;
         __noor_watch_cap = next_cap;
     }
@@ -129,12 +144,84 @@ NOOR_UNUSED static void __noor_reactor_drain_tasks(void) {
     __noor_task_head = 0;
     __noor_task_tail = 0;
     __noor_watch_count = 0;
-    free(__noor_watch_fds);
+    if (__noor_watch_fds && __noor_watch_fds != __noor_watch_inline) {
+        free(__noor_watch_fds);
+    }
     __noor_watch_fds = 0;
     __noor_watch_cap = 0;
-    free(__noor_pfds);
+    if (__noor_pfds && __noor_pfds != __noor_pfds_inline) {
+        free(__noor_pfds);
+    }
     __noor_pfds = 0;
     __noor_pfds_cap = 0;
+}
+
+typedef struct __NoorReactorFrame {
+    long long prev_next_wake_ms;
+    int prev_yielded;
+    __NoorTaskNode *prev_task_head;
+    __NoorTaskNode *prev_task_tail;
+    __NoorWatchFd *prev_watch_fds;
+    int prev_watch_count;
+    int prev_watch_cap;
+#ifdef _WIN32
+    WSAPOLLFD *prev_pfds;
+#else
+    struct pollfd *prev_pfds;
+#endif
+    int prev_pfds_cap;
+} __NoorReactorFrame;
+
+NOOR_UNUSED static inline void __noor_reactor_enter(__NoorReactorFrame *rf) {
+    rf->prev_next_wake_ms = __noor_next_wake_ms;
+    rf->prev_yielded = __noor_yielded;
+    rf->prev_task_head = __noor_task_head;
+    rf->prev_task_tail = __noor_task_tail;
+    if (__noor_watch_count > 0 && __noor_watch_fds == __noor_watch_inline) {
+        __NoorWatchFd *spilled = (__NoorWatchFd *)malloc((size_t)__noor_watch_count * sizeof(__NoorWatchFd));
+        if (NOOR_UNLIKELY(!spilled)) abort();
+        memcpy(spilled, __noor_watch_inline, (size_t)__noor_watch_count * sizeof(__NoorWatchFd));
+        rf->prev_watch_fds = spilled;
+        rf->prev_watch_count = __noor_watch_count;
+        rf->prev_watch_cap = __noor_watch_count;
+    } else if (__noor_watch_fds == __noor_watch_inline) {
+        rf->prev_watch_fds = 0;
+        rf->prev_watch_count = 0;
+        rf->prev_watch_cap = 0;
+    } else {
+        rf->prev_watch_fds = __noor_watch_fds;
+        rf->prev_watch_count = __noor_watch_count;
+        rf->prev_watch_cap = __noor_watch_cap;
+    }
+    if (__noor_pfds == __noor_pfds_inline) {
+        rf->prev_pfds = 0;
+        rf->prev_pfds_cap = 0;
+    } else {
+        rf->prev_pfds = __noor_pfds;
+        rf->prev_pfds_cap = __noor_pfds_cap;
+    }
+    __noor_next_wake_ms = -1LL;
+    __noor_yielded = 0;
+    __noor_task_head = 0;
+    __noor_task_tail = 0;
+    __noor_watch_fds = 0;
+    __noor_watch_count = 0;
+    __noor_watch_cap = 0;
+    __noor_pfds = 0;
+    __noor_pfds_cap = 0;
+}
+
+NOOR_UNUSED static inline void __noor_reactor_leave(__NoorReactorFrame *rf) {
+    __noor_reactor_drain_tasks();
+    __noor_next_wake_ms = rf->prev_next_wake_ms;
+    __noor_yielded = rf->prev_yielded;
+    __noor_task_head = rf->prev_task_head;
+    __noor_task_tail = rf->prev_task_tail;
+    __noor_watch_fds = rf->prev_watch_fds;
+    __noor_watch_count = rf->prev_watch_count;
+    __noor_watch_cap = rf->prev_watch_cap;
+    __noor_pfds = rf->prev_pfds;
+    __noor_pfds_cap = rf->prev_pfds_cap;
 }
 
 NOOR_UNUSED static inline void __noor_reactor_wait(void) {
@@ -156,11 +243,17 @@ NOOR_UNUSED static inline void __noor_reactor_wait(void) {
         return;
     }
     if (__noor_watch_count > 0) {
+        if (!__noor_pfds) {
+            __noor_pfds = __noor_pfds_inline;
+            __noor_pfds_cap = NOOR_REACTOR_INLINE_CAP;
+        }
 #ifdef _WIN32
         if (__noor_watch_count > __noor_pfds_cap) {
-            int next_cap = __noor_pfds_cap > 0 ? __noor_pfds_cap : 64;
+            int next_cap = __noor_pfds_cap > 0 ? __noor_pfds_cap : NOOR_REACTOR_INLINE_CAP;
             while (next_cap < __noor_watch_count) next_cap *= 2;
-            WSAPOLLFD *next = (WSAPOLLFD *)realloc(__noor_pfds, (size_t)next_cap * sizeof(WSAPOLLFD));
+            WSAPOLLFD *next = (__noor_pfds == __noor_pfds_inline)
+                ? (WSAPOLLFD *)malloc((size_t)next_cap * sizeof(WSAPOLLFD))
+                : (WSAPOLLFD *)realloc(__noor_pfds, (size_t)next_cap * sizeof(WSAPOLLFD));
             if (NOOR_UNLIKELY(!next)) abort();
             __noor_pfds = next;
             __noor_pfds_cap = next_cap;
@@ -173,9 +266,11 @@ NOOR_UNUSED static inline void __noor_reactor_wait(void) {
         WSAPoll(__noor_pfds, (ULONG)__noor_watch_count, timeout_ms);
 #else
         if (__noor_watch_count > __noor_pfds_cap) {
-            int next_cap = __noor_pfds_cap > 0 ? __noor_pfds_cap : 64;
+            int next_cap = __noor_pfds_cap > 0 ? __noor_pfds_cap : NOOR_REACTOR_INLINE_CAP;
             while (next_cap < __noor_watch_count) next_cap *= 2;
-            struct pollfd *next = (struct pollfd *)realloc(__noor_pfds, (size_t)next_cap * sizeof(struct pollfd));
+            struct pollfd *next = (__noor_pfds == __noor_pfds_inline)
+                ? (struct pollfd *)malloc((size_t)next_cap * sizeof(struct pollfd))
+                : (struct pollfd *)realloc(__noor_pfds, (size_t)next_cap * sizeof(struct pollfd));
             if (NOOR_UNLIKELY(!next)) abort();
             __noor_pfds = next;
             __noor_pfds_cap = next_cap;
@@ -272,4 +367,3 @@ NOOR_UNUSED static inline void __noor_async_scope_drop(__NoorAsyncScope *s) {
     s->count = 0;
     s->cap = 0;
 }
-

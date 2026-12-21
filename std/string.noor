@@ -1,0 +1,406 @@
+// Mutable O(N) StringBuilder and ASCII text utilities (`import "std/string";`).
+
+struct StringBuilder {
+    buf: List<UInt8>,
+}
+
+impl StringBuilder {
+    fun new() StringBuilder {
+        return StringBuilder { buf: List<UInt8>.new() };
+    }
+
+    fun from_string(in s: String) StringBuilder {
+        mut sb = StringBuilder.new();
+        sb.push_str(s);
+        return sb;
+    }
+
+    fun len(in self) Int {
+        return self.buf.len();
+    }
+
+    fun is_empty(in self) Bool {
+        return self.buf.is_empty();
+    }
+
+    fun clear(mut self) {
+        self.buf = List<UInt8>.new();
+    }
+
+    fun push_u8(mut self, b: UInt8) {
+        self.buf.push(b);
+    }
+
+    fun push_byte(mut self, b: Int) {
+        self.buf.push(b as UInt8);
+    }
+
+    fun push_str(mut self, in s: String) {
+        let n = s.len();
+        mut i = 0;
+        while i < n {
+            self.buf.push(s.byte_at(i) as UInt8);
+            i += 1;
+        }
+    }
+
+    fun push_line(mut self, in s: String) {
+        self.push_str(s);
+        self.buf.push(10 as UInt8);
+    }
+
+    fun push_int(mut self, n: Int) {
+        self.push_str(n.to_string());
+    }
+
+    fun push_float(mut self, f: Float) {
+        self.push_str(f.to_string());
+    }
+
+    fun push_bool(mut self, b: Bool) {
+        if b {
+            self.push_str("true");
+        } else {
+            self.push_str("false");
+        }
+    }
+
+    fun push_bytes(mut self, in bytes: List<UInt8>) {
+        let n = bytes.len();
+        mut i = 0;
+        while i < n {
+            self.buf.push(bytes[i]);
+            i += 1;
+        }
+    }
+
+    fun push_repeat(mut self, in s: String, count: Int) {
+        mut i = 0;
+        while i < count {
+            self.push_str(s);
+            i += 1;
+        }
+    }
+
+    fun to_string(in self) String {
+        return String.from_bytes(self.buf);
+    }
+
+    fun finish(move self) String {
+        return String.from_bytes(self.buf);
+    }
+}
+
+fun is_ascii_ws(b: Int) Bool {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fun to_lower(in s: String) String {
+    mut sb = StringBuilder.new();
+    let n = s.len();
+    mut i = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b >= 65 && b <= 90 {
+            sb.push_byte(b + 32);
+        } else {
+            sb.push_byte(b);
+        }
+        i += 1;
+    }
+    return sb.finish();
+}
+
+fun to_upper(in s: String) String {
+    mut sb = StringBuilder.new();
+    let n = s.len();
+    mut i = 0;
+    while i < n {
+        let b = s.byte_at(i);
+        if b >= 97 && b <= 122 {
+            sb.push_byte(b - 32);
+        } else {
+            sb.push_byte(b);
+        }
+        i += 1;
+    }
+    return sb.finish();
+}
+
+fun trim_start(in s: String) String {
+    let n = s.len();
+    mut start = 0;
+    while start < n && is_ascii_ws(s.byte_at(start)) {
+        start += 1;
+    }
+    return s.slice(Span.new(start, n - start));
+}
+
+fun trim_end(in s: String) String {
+    mut end = s.len();
+    while end > 0 && is_ascii_ws(s.byte_at(end - 1)) {
+        end -= 1;
+    }
+    return s.slice(Span.new(0, end));
+}
+
+fun matches_at(in s: String, in needle: String, pos: Int) Bool {
+    let m = needle.len();
+    if pos < 0 || pos + m > s.len() {
+        return false;
+    }
+    mut j = 0;
+    while j < m {
+        if s.byte_at(pos + j) != needle.byte_at(j) {
+            return false;
+        }
+        j += 1;
+    }
+    return true;
+}
+
+fun index_of_from(in s: String, in needle: String, start: Int) Option<Int> {
+    let n = s.len();
+    let m = needle.len();
+    mut pos = start;
+    if pos < 0 {
+        pos = 0;
+    }
+    if m == 0 {
+        if pos <= n {
+            return Some(pos);
+        }
+        return None;
+    }
+    let limit = n - m;
+    while pos <= limit {
+        if s.byte_at(pos) == needle.byte_at(0) && matches_at(s, needle, pos) {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    return None;
+}
+
+fun index_of(in s: String, in needle: String) Option<Int> {
+    return index_of_from(s, needle, 0);
+}
+
+fun last_index_of(in s: String, in needle: String) Option<Int> {
+    let n = s.len();
+    let m = needle.len();
+    if m == 0 {
+        return Some(n);
+    }
+    if m > n {
+        return None;
+    }
+    mut pos = n - m;
+    while pos >= 0 {
+        if s.byte_at(pos) == needle.byte_at(0) && matches_at(s, needle, pos) {
+            return Some(pos);
+        }
+        pos -= 1;
+    }
+    return None;
+}
+
+fun strip_prefix(in s: String, in prefix: String) Option<String> {
+    if !s.starts_with(prefix) {
+        return None;
+    }
+    return Some(s.slice(Span.new(prefix.len(), s.len() - prefix.len())));
+}
+
+fun strip_suffix(in s: String, in suffix: String) Option<String> {
+    if !s.ends_with(suffix) {
+        return None;
+    }
+    return Some(s.slice(Span.new(0, s.len() - suffix.len())));
+}
+
+fun count(in s: String, in needle: String) Int {
+    let m = needle.len();
+    if m == 0 {
+        return 0;
+    }
+    mut total = 0;
+    mut pos = 0;
+    let n = s.len();
+    while pos + m <= n {
+        match index_of_from(s, needle, pos) {
+            case Some(hit) {
+                total += 1;
+                pos = hit + m;
+            }
+            case None {
+                break;
+            }
+        }
+    }
+    return total;
+}
+
+fun replace_n(in s: String, in from: String, in to: String, max_count: Int) String {
+    let m = from.len();
+    if m == 0 || max_count == 0 {
+        return s.clone();
+    }
+    mut sb = StringBuilder.new();
+    let n = s.len();
+    mut pos = 0;
+    mut replaced = 0;
+    while pos < n {
+        if max_count > 0 && replaced >= max_count {
+            break;
+        }
+        match index_of_from(s, from, pos) {
+            case Some(hit) {
+                if hit > pos {
+                    sb.push_str(s.slice(Span.new(pos, hit - pos)));
+                }
+                sb.push_str(to);
+                pos = hit + m;
+                replaced += 1;
+            }
+            case None {
+                break;
+            }
+        }
+    }
+    if pos < n {
+        sb.push_str(s.slice(Span.new(pos, n - pos)));
+    }
+    return sb.finish();
+}
+
+fun replace(in s: String, in from: String, in to: String) String {
+    return replace_n(s, from, to, -1);
+}
+
+fun join(in parts: List<String>, in sep: String) String {
+    let n = parts.len();
+    if n == 0 {
+        return "";
+    }
+    mut sb = StringBuilder.new();
+    mut i = 0;
+    while i < n {
+        if i > 0 {
+            sb.push_str(sep);
+        }
+        sb.push_str(parts[i]);
+        i += 1;
+    }
+    return sb.finish();
+}
+
+fun repeat(in s: String, count: Int) String {
+    if count <= 0 || s.len() == 0 {
+        return "";
+    }
+    mut sb = StringBuilder.new();
+    sb.push_repeat(s, count);
+    return sb.finish();
+}
+
+fun lines(in s: String) List<String> {
+    mut out = List<String>.new();
+    let n = s.len();
+    if n == 0 {
+        return out;
+    }
+    mut start = 0;
+    mut i = 0;
+    while i < n {
+        if s.byte_at(i) == 10 {
+            mut end = i;
+            if end > start && s.byte_at(end - 1) == 13 {
+                end -= 1;
+            }
+            out.push(s.slice(Span.new(start, end - start)));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < n {
+        mut end = n;
+        if end > start && s.byte_at(end - 1) == 13 {
+            end -= 1;
+        }
+        out.push(s.slice(Span.new(start, end - start)));
+    }
+    return out;
+}
+
+fun pad_left(in s: String, width: Int, pad_byte: Int) String {
+    let n = s.len();
+    if n >= width {
+        return s.clone();
+    }
+    mut sb = StringBuilder.new();
+    mut i = 0;
+    let need = width - n;
+    while i < need {
+        sb.push_byte(pad_byte);
+        i += 1;
+    }
+    sb.push_str(s);
+    return sb.finish();
+}
+
+fun pad_right(in s: String, width: Int, pad_byte: Int) String {
+    let n = s.len();
+    if n >= width {
+        return s.clone();
+    }
+    mut sb = StringBuilder.new();
+    sb.push_str(s);
+    mut i = 0;
+    let need = width - n;
+    while i < need {
+        sb.push_byte(pad_byte);
+        i += 1;
+    }
+    return sb.finish();
+}
+
+fun parse_int(in s: String) Result<Int, String> {
+    let t = s.trim();
+    let n = t.len();
+    if n == 0 {
+        return Err("cannot parse empty string as Int");
+    }
+    mut i = 0;
+    mut neg = false;
+    let first = t.byte_at(0);
+    if first == 45 {
+        neg = true;
+        i = 1;
+    } else if first == 43 {
+        i = 1;
+    }
+    if i >= n {
+        return Err("invalid Int literal '" + s.clone() + "'");
+    }
+    // Accumulate as negative so Int.MIN (-9223372036854775808) is representable without overflow.
+    let min_val = -9223372036854775807 - 1;
+    let limit = if neg { min_val } else { -9223372036854775807 };
+    mut acc = 0;
+    while i < n {
+        let b = t.byte_at(i);
+        if b < 48 || b > 57 {
+            return Err("invalid digit in Int literal '" + s.clone() + "'");
+        }
+        let d = b - 48;
+        if acc < (limit + d) / 10 {
+            return Err("Int literal overflow '" + s.clone() + "'");
+        }
+        acc = acc * 10 - d;
+        i += 1;
+    }
+    if neg {
+        return Ok(acc);
+    }
+    return Ok(-acc);
+}

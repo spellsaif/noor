@@ -1,0 +1,252 @@
+import "std/http";
+import "std/http" { Header, Request, Response };
+import "std/json";
+import "std/net";
+import "std/string" as str;
+import "./auth.noor";
+import "./store.noor" { Note, NoteStore };
+
+const SECRET = "noor-dogfood-hmac-secret-key";
+
+struct LoginReq {
+    username: String,
+    password: String,
+}
+
+struct LoginResp {
+    token: String,
+}
+
+struct CreateNoteReq {
+    title: String,
+}
+
+struct NoteListResp {
+    count: Int,
+    notes: List<Note>,
+}
+
+struct ErrResp {
+    error: String,
+}
+
+fun extract_bearer(in req: Request) Option<String> {
+    if let Some(raw) = req.header("Authorization") {
+        if let Some(tok) = str.strip_prefix(raw, "Bearer ") {
+            return Some(move tok);
+        }
+    }
+    return None;
+}
+
+fun handle_request(in req: Request, in state: Shared<Mutex<NoteStore>>) Response {
+    if req.method == "GET" && req.path == "/health" {
+        return Response.json(200, `{"status":"ok"}`);
+    }
+
+    if req.method == "POST" && req.path == "/login" {
+        let body = match json.decode<LoginReq>(req.body) {
+            case Ok(v) { move v }
+            case Err(e) {
+                return Response.json(400, json.encode(ErrResp { error: move e }));
+            }
+        };
+        if body.password != "secret123" {
+            return Response.json(401, json.encode(ErrResp { error: "invalid credentials".clone() }));
+        }
+        let tok = auth.sign_token(SECRET, body.username, 60000);
+        return Response.json(200, json.encode(LoginResp { token: move tok }));
+    }
+
+    let token = match extract_bearer(req) {
+        case Some(t) { move t }
+        case None {
+            return Response.json(401, json.encode(ErrResp { error: "missing bearer token".clone() }));
+        }
+    };
+    let user = match auth.verify_token(SECRET, token) {
+        case Ok(u) { move u }
+        case Err(e) {
+            return Response.json(401, json.encode(ErrResp { error: move e }));
+        }
+    };
+
+    if req.method == "POST" && req.path == "/notes" {
+        let body = match json.decode<CreateNoteReq>(req.body) {
+            case Ok(v) { move v }
+            case Err(e) {
+                return Response.json(400, json.encode(ErrResp { error: move e }));
+            }
+        };
+        mut created = Note { id: 0, owner: "".clone(), title: "".clone() };
+        state.with(fun(m) {
+            m.lock(fun(mut st) {
+                created = st.add_note(user, body.title);
+            });
+        });
+        return Response.json(201, json.encode(created));
+    }
+
+    if req.method == "GET" && req.path == "/notes" {
+        mut notes: List<Note> = List.new();
+        state.with(fun(m) {
+            m.lock(fun(mut st) {
+                notes = st.list_for_owner(user);
+            });
+        });
+        let resp = NoteListResp {
+            count: notes.len(),
+            notes: move notes,
+        };
+        return Response.json(200, json.encode(resp));
+    }
+
+    return Response.json(404, json.encode(ErrResp { error: "not found".clone() }));
+}
+
+task fun serve_conn(move stream: net.AsyncTcpStream, move state: Shared<Mutex<NoteStore>>) {
+    let fd = stream.fd;
+    match wait http.async_read_request(fd) {
+        case Ok(req) {
+            let resp = handle_request(req, state);
+            let _ = wait http.async_write_response(fd, move resp);
+        }
+        case Err(e) {
+            let _ = wait http.async_write_bad_request(fd, move e);
+        }
+    }
+}
+
+task fun accept_n(srv_fd: Int, count: Int, move state: Shared<Mutex<NoteStore>>) Int {
+    mut served = 0;
+    while served < count {
+        match wait net.async_accept(srv_fd) {
+            case Ok(stream) {
+                Task.spawn(serve_conn(move stream, state.clone()));
+                served += 1;
+            }
+            case Err(_) {
+                break;
+            }
+        }
+    }
+    wait Task.sleep_ms(30);
+    return served;
+}
+
+task fun run_e2e_client(port: Int) Int {
+    let base = "http://127.0.0.1:{port}";
+
+    // 1. Health check
+    let h = match wait http.async_get("{base}/health") {
+        case Ok(r) { move r }
+        case Err(_) { return 1; }
+    };
+    if h.status != 200 {
+        return 2;
+    }
+
+    // 2. Unauthorized access to /notes must return 401
+    let unauth = match wait http.async_get("{base}/notes") {
+        case Ok(r) { move r }
+        case Err(_) { return 3; }
+    };
+    if unauth.status != 401 {
+        return 4;
+    }
+
+    // 3. Login to mint HMAC token
+    let login_res = match wait http.async_post("{base}/login", "application/json".clone(), `{"username":"saif","password":"secret123"}`.clone()) {
+        case Ok(r) { move r }
+        case Err(_) { return 5; }
+    };
+    if login_res.status != 200 {
+        return 6;
+    }
+    let login_data = match json.decode<LoginResp>(login_res.body) {
+        case Ok(v) { move v }
+        case Err(_) { return 7; }
+    };
+
+    // 4. Create note with Bearer token
+    mut auth_headers: List<Header> = List.new();
+    auth_headers.push(Header {
+        name: "Authorization".clone(),
+        value: "Bearer {login_data.token}",
+    });
+    auth_headers.push(Header {
+        name: "Content-Type".clone(),
+        value: "application/json".clone(),
+    });
+    let create_res = match wait http.async_request("POST".clone(), "{base}/notes", move auth_headers, `{"title":"Ship Noor"}`.clone()) {
+        case Ok(r) { move r }
+        case Err(_) { return 8; }
+    };
+    if create_res.status != 201 {
+        return 9;
+    }
+
+    // 5. List notes with Bearer token
+    mut list_headers: List<Header> = List.new();
+    list_headers.push(Header {
+        name: "Authorization".clone(),
+        value: "Bearer {login_data.token}",
+    });
+    let list_res = match wait http.async_request("GET".clone(), "{base}/notes", move list_headers, "".clone()) {
+        case Ok(r) { move r }
+        case Err(_) { return 10; }
+    };
+    if list_res.status != 200 {
+        return 11;
+    }
+    let list_data = match json.decode<NoteListResp>(list_res.body) {
+        case Ok(v) { move v }
+        case Err(_) { return 12; }
+    };
+    if list_data.count != 1 {
+        return 13;
+    }
+    return 0;
+}
+
+task fun run_test_harness(srv_fd: Int, port: Int) Int {
+    let state = Shared.new(Mutex.new(NoteStore.new()));
+    mut served = 0;
+    mut cli_rc = 0;
+    scope {
+        spawn {
+            served = wait accept_n(srv_fd, 5, state.clone());
+        };
+        spawn {
+            cli_rc = wait run_e2e_client(port);
+        };
+    }
+    if served != 5 {
+        return 100 + served;
+    }
+    return cli_rc;
+}
+
+fun main() {
+    println("auth_api ready (run `noor test --asan` for full async e2e test)");
+}
+
+test "async HTTP JSON HMAC auth API serves 5 requests cleanly under ASan" {
+    match http.AsyncServer.bind("127.0.0.1", 0) {
+        case Ok(mut srv) {
+            let port = match srv.local_port() {
+                case Ok(p) { p }
+                case Err(_) {
+                    assert(false);
+                    0
+                }
+            };
+            let rc = Task.run(run_test_harness(srv.fd(), port));
+            srv.close();
+            assert_eq(rc, 0);
+        }
+        case Err(_) {
+            assert(false);
+        }
+    }
+}

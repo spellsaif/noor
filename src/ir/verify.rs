@@ -33,6 +33,13 @@ pub fn verify(program: &IrProgram) -> Result<(), String> {
         }
         verify_stmts(&sp.body, program, &mut declared_flags, false, &sp.fn_c_name)?;
     }
+    for cl in &program.lifted_closures {
+        let mut declared_flags = HashSet::new();
+        for (_, fname) in &cl.param_drop_flags {
+            declared_flags.insert(fname.clone());
+        }
+        verify_stmts(&cl.body, program, &mut declared_flags, false, &cl.fn_c_name)?;
+    }
     Ok(())
 }
 
@@ -64,7 +71,9 @@ fn type_needs_drop_rec(
         | Type::Channel(_)
         | Type::Sender(_)
         | Type::Receiver(_)
-        | Type::Future(_) => true,
+        | Type::Future(_)
+        | Type::BoxDynTrait(_)
+        | Type::BoxClosure(_) => true,
         Type::Struct(id) => {
             if !visited_structs.insert(id) {
                 return false;
@@ -113,6 +122,7 @@ fn type_needs_drop_rec(
         | Type::Ptr
         | Type::AtomicInt
         | Type::AtomicBool
+        | Type::DynTrait(_)
         | Type::Void => false,
     }
 }
@@ -135,6 +145,8 @@ fn verify_type(ty: Type, program: &IrProgram, ctx: &str) -> Result<(), String> {
         Type::Sender(id) => id.0 < program.senders.len(),
         Type::Receiver(id) => id.0 < program.receivers.len(),
         Type::Future(id) => id.0 < program.futures.len(),
+        Type::DynTrait(id) | Type::BoxDynTrait(id) => id.0 < program.dyn_traits.len(),
+        Type::BoxClosure(id) => id.0 < program.box_closures.len(),
         Type::Int
         | Type::Int32
         | Type::Int16
@@ -315,7 +327,10 @@ fn expr_root_var(expr: &IrExpr) -> Option<String> {
 fn collect_nested_moves_in_expr(expr: &IrExpr, consumed: &mut HashSet<String>) {
     let _ = super::visit::find_in_expr(expr, &mut |node| {
         match &node.kind {
-            IrExprKind::Call { args, .. } | IrExprKind::CallbackCall { args, .. } => {
+            IrExprKind::Call { args, .. }
+            | IrExprKind::CallbackCall { args, .. }
+            | IrExprKind::DynMethodCall { args, .. }
+            | IrExprKind::ClosureCall { args, .. } => {
                 for a in args {
                     if let IrCallArg::Value {
                         mode: ParamMode::Move,
@@ -360,12 +375,14 @@ fn collect_nested_moves_in_expr(expr: &IrExpr, consumed: &mut HashSet<String>) {
             | IrExprKind::MutexNew { val, .. }
             | IrExprKind::RwLockNew { val, .. }
             | IrExprKind::ChannelSend { val, .. }
-            | IrExprKind::SenderSend { val, .. } => {
+            | IrExprKind::SenderSend { val, .. }
+            | IrExprKind::BoxDynNew { expr: val, .. } => {
                 if let Some(root) = expr_root_var(val) {
                     consumed.insert(root);
                 }
             }
-            IrExprKind::SpawnThread { captures, .. } => {
+            IrExprKind::SpawnThread { captures, .. }
+            | IrExprKind::ClosureNew { captures, .. } => {
                 for c in captures {
                     if let Some(root) = expr_root_var(&c.value) {
                         consumed.insert(root);
@@ -606,6 +623,31 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
                 ));
             }
         }
+        IrExprKind::ClosureNew { lifted_id, .. } => {
+            if *lifted_id >= program.lifted_closures.len() {
+                return Err(format!(
+                    "IR verification failed in '{ctx}': invalid closure id {lifted_id}"
+                ));
+            }
+        }
+        IrExprKind::DynCoerce { expr, .. }
+        | IrExprKind::BoxDynNew { expr, .. } => verify_expr(expr, program, ctx)?,
+        IrExprKind::DynMethodCall { receiver, args, .. } => {
+            verify_expr(receiver, program, ctx)?;
+            for a in args {
+                if let IrCallArg::Value { expr, .. } = a {
+                    verify_expr(expr, program, ctx)?;
+                }
+            }
+        }
+        IrExprKind::ClosureCall { callee, args, .. } => {
+            verify_expr(callee, program, ctx)?;
+            for a in args {
+                if let IrCallArg::Value { expr, .. } = a {
+                    verify_expr(expr, program, ctx)?;
+                }
+            }
+        }
         IrExprKind::FieldAccess { base, .. }
         | IrExprKind::Unary { expr: base, .. }
         | IrExprKind::Cast { expr: base, .. }
@@ -613,13 +655,6 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
         | IrExprKind::Print { arg: base }
         | IrExprKind::Println { arg: base }
         | IrExprKind::Assert { cond: base, .. }
-        | IrExprKind::StringLen { expr: base }
-        | IrExprKind::StringTrim { s: base }
-        | IrExprKind::IntToString { expr: base }
-        | IrExprKind::UIntToString { expr: base }
-        | IrExprKind::FloatToString { expr: base }
-        | IrExprKind::BoolToString { expr: base }
-        | IrExprKind::StringFromByte { byte: base }
         | IrExprKind::ListLen { expr: base } => verify_expr(base, program, ctx)?,
         IrExprKind::Await { future, future_id }
         | IrExprKind::BlockOn { future, future_id }
@@ -666,21 +701,12 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
             verify_expr(f1, program, ctx)?;
             verify_expr(f2, program, ctx)?;
         }
+        IrExprKind::BuiltinCall { args, .. } => {
+            for a in args {
+                verify_expr(a, program, ctx)?;
+            }
+        }
         IrExprKind::Binary { left, right, .. }
-        | IrExprKind::StringConcat { left, right }
-        | IrExprKind::StringByteAt {
-            s: left,
-            index: right,
-        }
-        | IrExprKind::StringSlice {
-            s: left,
-            span: right,
-        }
-        | IrExprKind::StringTrySlice {
-            s: left,
-            span: right,
-            ..
-        }
         | IrExprKind::ListTryGet {
             list: left,
             index: right,
@@ -696,34 +722,9 @@ fn verify_expr(expr: &IrExpr, program: &IrProgram, ctx: &str) -> Result<(), Stri
             handle: right,
             ..
         }
-        | IrExprKind::StringContains { s: left, arg: right }
-        | IrExprKind::StringStartsWith { s: left, arg: right }
-        | IrExprKind::StringCompare { s: left, arg: right }
-        | IrExprKind::StringEndsWith { s: left, arg: right }
-        | IrExprKind::StringSplit {
-            s: left,
-            arg: right,
-            ..
-        }
         | IrExprKind::Index {
             base: left,
             index: right,
-        }
-        | IrExprKind::PtrOffset {
-            ptr: left,
-            bytes: right,
-        }
-        | IrExprKind::PtrWriteByte {
-            ptr: left,
-            byte: right,
-        }
-        | IrExprKind::PtrWriteInt {
-            ptr: left,
-            val: right,
-        }
-        | IrExprKind::PtrToStringLen {
-            ptr: left,
-            len: right,
         } => {
             verify_expr(left, program, ctx)?;
             verify_expr(right, program, ctx)?;
@@ -758,10 +759,14 @@ mod tests {
             senders: Vec::new(),
             receivers: Vec::new(),
             futures: Vec::new(),
+            dyn_traits: Vec::new(),
+            vtables: Vec::new(),
+            box_closures: Vec::new(),
             decl_order: Vec::new(),
             callbacks: Vec::new(),
             lifted_threads: Vec::new(),
             lifted_scope_spawns: Vec::new(),
+            lifted_closures: Vec::new(),
             functions: vec![IrFunction {
                 name: "test_fn".to_string(),
                 c_name: "noor_fn_test_fn".to_string(),

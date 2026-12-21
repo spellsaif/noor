@@ -3,6 +3,7 @@ extern fun noor_io_eprint_cstr(s: CStr) Void;
 extern fun noor_io_flush_stdout() Void;
 extern fun noor_io_flush_stderr() Void;
 extern fun noor_io_read_line_ptr() Ptr;
+extern fun noor_io_read_all_ptr() Ptr;
 extern fun noor_io_free_ptr(p: Ptr) Void;
 
 fun print(in s: String) {
@@ -48,4 +49,16 @@ fun read_line() String? {
         }
     }
     return out;
+}
+
+fun read_all() Result<String, String> {
+    unsafe {
+        let p = noor_io_read_all_ptr();
+        if p.is_null() {
+            return Err("failed to read stdin");
+        }
+        let s = p.to_string();
+        noor_io_free_ptr(p);
+        return Ok(s);
+    }
 }

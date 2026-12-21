@@ -1,0 +1,116 @@
+fun heap_push(mut h_dist: List<Int>, mut h_node: List<Int>, d: Int, u: Int) {
+    h_dist.push(d);
+    h_node.push(u);
+    mut idx = h_dist.len() - 1;
+    while idx > 0 {
+        let parent = (idx - 1) / 2;
+        if h_dist[parent] <= h_dist[idx] {
+            break;
+        }
+        let td = h_dist[parent];
+        let tn = h_node[parent];
+        h_dist[parent] = h_dist[idx];
+        h_node[parent] = h_node[idx];
+        h_dist[idx] = td;
+        h_node[idx] = tn;
+        idx = parent;
+    }
+}
+
+fun heap_pop(mut h_dist: List<Int>, mut h_node: List<Int>) {
+    let last = h_dist.len() - 1;
+    h_dist[0] = h_dist[last];
+    h_node[0] = h_node[last];
+    let _ = h_dist.pop();
+    let _ = h_node.pop();
+    let n = h_dist.len();
+    mut idx = 0;
+    while true {
+        let left = idx * 2 + 1;
+        let right = left + 1;
+        mut smallest = idx;
+        if left < n && h_dist[left] < h_dist[smallest] {
+            smallest = left;
+        }
+        if right < n && h_dist[right] < h_dist[smallest] {
+            smallest = right;
+        }
+        if smallest == idx {
+            break;
+        }
+        let td = h_dist[idx];
+        let tn = h_node[idx];
+        h_dist[idx] = h_dist[smallest];
+        h_node[idx] = h_node[smallest];
+        h_dist[smallest] = td;
+        h_node[smallest] = tn;
+        idx = smallest;
+    }
+}
+
+fun main() {
+    let v_count = 50000;
+    let deg = 6;
+    let e_count = v_count * deg;
+
+    mut to = List<Int>.new();
+    mut wt = List<Int>.new();
+    mut u = 0;
+    while u < v_count {
+        mut k = 0;
+        while k < deg {
+            let dst = (u * 7919 + k * 104729 + 13) % v_count;
+            let w = ((u + k * 17) % 97) + 1;
+            to.push(dst);
+            wt.push(w);
+            k += 1;
+        }
+        u += 1;
+    }
+
+    let inf = 1000000000000;
+    mut dist = List<Int>.new();
+    mut i = 0;
+    while i < v_count {
+        dist.push(inf);
+        i += 1;
+    }
+    dist[0] = 0;
+
+    mut h_dist = List<Int>.new();
+    mut h_node = List<Int>.new();
+    heap_push(mut h_dist, mut h_node, 0, 0);
+
+    while h_dist.len() > 0 {
+        let d = h_dist[0];
+        let cur = h_node[0];
+        heap_pop(mut h_dist, mut h_node);
+        if d > dist[cur] {
+            continue;
+        }
+        let base = cur * deg;
+        mut k = 0;
+        while k < deg {
+            let nxt = to[base + k];
+            let nd = d + wt[base + k];
+            if nd < dist[nxt] {
+                dist[nxt] = nd;
+                heap_push(mut h_dist, mut h_node, nd, nxt);
+            }
+            k += 1;
+        }
+    }
+
+    mut reached = 0;
+    mut checksum = 0;
+    mut j = 0;
+    while j < v_count {
+        if dist[j] < inf {
+            reached += 1;
+            checksum = (checksum + dist[j]) % 1000000007;
+        }
+        j += 1;
+    }
+    println(reached);
+    println(checksum);
+}

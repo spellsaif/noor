@@ -1,8 +1,8 @@
 {
   "name": "noor-lang",
   "displayName": "Noor",
-  "description": "Syntax highlighting, file icon, brackets, and snippets for the Noor programming language.",
-  "version": "0.1.0",
+  "description": "Language server (diagnostics, hover, go-to-definition, completion, signature help, references, rename, formatting), syntax highlighting, file icons, and snippets for Noor.",
+  "version": "0.2.0",
   "publisher": "noor",
   "license": "MIT",
   "repository": {
@@ -14,13 +14,23 @@
     "vscode": "^1.75.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Linters",
+    "Formatters"
   ],
   "keywords": [
     "noor",
+    "lsp",
     "systems",
     "scoped-ownership"
   ],
+  "activationEvents": [
+    "onLanguage:noor"
+  ],
+  "main": "./extension.js",
+  "scripts": {
+    "test": "node test/lsp_client.test.js"
+  },
   "contributes": {
     "languages": [
       {
@@ -51,6 +61,41 @@
         "language": "noor",
         "path": "./snippets/noor.json"
       }
-    ]
+    ],
+    "commands": [
+      {
+        "command": "noor.restartServer",
+        "title": "Noor: Restart Language Server"
+      }
+    ],
+    "configuration": {
+      "title": "Noor",
+      "properties": {
+        "noor.server.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in Noor Language Server (`noor lsp`)."
+        },
+        "noor.server.path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the `noor` compiler executable. Leave empty to auto-detect workspace `target/{release,debug}/noor` or `noor` on PATH."
+        },
+        "noor.server.stdlib": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to the Noor `std/` directory passed via `--stdlib`."
+        },
+        "noor.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Log JSON-RPC traffic between VS Code and `noor lsp` in the 'Noor Language Server' Output panel."
+        }
+      }
+    }
   }
 }

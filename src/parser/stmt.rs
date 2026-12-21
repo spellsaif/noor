@@ -344,7 +344,7 @@ impl Parser {
                         })
                     }
                     ref other => Err(format!(
-                        "line {}, col {}: expected integer literal after '-' in pattern, found {:?}",
+                        "line {}, col {}: expected integer literal after '-' in pattern, found {}",
                         self.peek().line,
                         self.peek().col,
                         other
@@ -434,7 +434,7 @@ impl Parser {
                 }
             }
             other => Err(format!(
-                "line {}, col {}: expected pattern, found {:?}",
+                "line {}, col {}: expected pattern, found {}",
                 tok.line, tok.col, other
             )),
         }

@@ -3,8 +3,8 @@ NOOR_UNUSED static inline noor_Span noor_arena_alloc_str(noor_Arena a, const noo
     unsigned long long len = (unsigned long long)noor_str_len(s);
     unsigned long long start = (unsigned long long)st->str_used;
     if (NOOR_UNLIKELY(start + len > 0xFFFFFFFFULL)) noor_panic("arena string buffer overflow");
-    if (st->str_used + (noor_usize)len > st->str_cap) {
-        noor_usize nc = (st->str_cap == 0) ? 256 : st->str_cap;
+    if (NOOR_UNLIKELY(st->str_used + (noor_usize)len > st->str_cap)) {
+        noor_usize nc = (st->str_cap == 0) ? 4096 : st->str_cap;
         while (nc < st->str_used + (noor_usize)len) nc *= 2;
         char *nb = (char *)realloc(st->str_buf, nc);
         if (NOOR_UNLIKELY(!nb)) noor_panic("out of memory");

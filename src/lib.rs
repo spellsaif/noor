@@ -71,9 +71,25 @@ pub fn compile_tests_to_c(
     program: &ast::Program,
     emit_restrict: bool,
 ) -> Result<(String, usize), String> {
+    let (c, matched, _) = compile_tests_to_c_filtered(program, emit_restrict, None)?;
+    Ok((c, matched))
+}
+
+/// Compiles `test "name" { ... }` blocks matching `filter` (substring) into an executable test runner.
+/// Returns `(c_code, matched_count, filtered_out_count)`.
+pub fn compile_tests_to_c_filtered(
+    program: &ast::Program,
+    emit_restrict: bool,
+    filter: Option<&str>,
+) -> Result<(String, usize, usize), String> {
     let mut test_prog = program.clone();
     test_prog.functions.retain(|f| f.name != "main");
+    let total = test_prog.tests.len();
+    if let Some(pat) = filter {
+        test_prog.tests.retain(|tb| tb.name.contains(pat));
+    }
     let count = test_prog.tests.len();
+    let filtered_out = total.saturating_sub(count);
     let mut main_stmts = Vec::new();
     let sp = ast::Span { line: 0, col: 0 };
 
@@ -127,9 +143,13 @@ pub fn compile_tests_to_c(
                 args: vec![ast::CallArg {
                     mode: ast::ArgMode::In,
                     expr: ast::Expr {
-                        kind: ast::ExprKind::String(format!(
-                            "test result: ok. {count} passed; 0 failed"
-                        )),
+                        kind: ast::ExprKind::String(if filtered_out > 0 {
+                            format!(
+                                "test result: ok. {count} passed; 0 failed; {filtered_out} filtered out"
+                            )
+                        } else {
+                            format!("test result: ok. {count} passed; 0 failed")
+                        }),
                         span: sp,
                     },
                     span: sp,
@@ -153,5 +173,5 @@ pub fn compile_tests_to_c(
     });
 
     let (c_code, _) = compile_program_to_c_with_options(&test_prog, emit_restrict)?;
-    Ok((c_code, count))
+    Ok((c_code, count, filtered_out))
 }

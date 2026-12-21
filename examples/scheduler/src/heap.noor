@@ -1,0 +1,80 @@
+// Generic binary min-heap parameterized over any type implementing `Ranked`.
+
+trait Ranked {
+    fun priority(in self) Int;
+    fun label(in self) String;
+}
+
+struct MinHeap<T> {
+    items: List<T>,
+}
+
+impl<T: Ranked> MinHeap<T> {
+    fun new() MinHeap<T> {
+        return MinHeap<T> {
+            items: List<T>.new(),
+        };
+    }
+
+    fun len(in self) Int {
+        return self.items.len();
+    }
+
+    fun is_empty(in self) Bool {
+        return self.items.len() == 0;
+    }
+
+    fun peek_priority(in self) Option<Int> {
+        if self.items.len() == 0 {
+            return None;
+        }
+        return Some(self.items[0].priority());
+    }
+
+    fun push(mut self, move item: T) {
+        self.items.push(move item);
+        mut idx = self.items.len() - 1;
+        while idx > 0 {
+            let parent = (idx - 1) / 2;
+            if self.items[idx].priority() < self.items[parent].priority() {
+                self.items.swap(idx, parent);
+                idx = parent;
+            } else {
+                idx = 0;
+            }
+        }
+    }
+
+    fun pop(mut self) Option<T> {
+        let n = self.items.len();
+        if n == 0 {
+            return None;
+        }
+        if n == 1 {
+            return self.items.pop();
+        }
+        self.items.swap(0, n - 1);
+        let root = self.items.pop();
+        let new_len = self.items.len();
+        mut idx = 0;
+        mut sifting = true;
+        while sifting {
+            let left = idx * 2 + 1;
+            let right = idx * 2 + 2;
+            mut smallest = idx;
+            if left < new_len && self.items[left].priority() < self.items[smallest].priority() {
+                smallest = left;
+            }
+            if right < new_len && self.items[right].priority() < self.items[smallest].priority() {
+                smallest = right;
+            }
+            if smallest != idx {
+                self.items.swap(idx, smallest);
+                idx = smallest;
+            } else {
+                sifting = false;
+            }
+        }
+        return root;
+    }
+}

@@ -293,7 +293,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         "cannot infer type for `None`; annotate the binding or use `Option<T>.None`",
                     ));
                 }
-                Err(err(expr.span, &format!("undefined variable '{name}'")))
+                let sug = crate::diag::closest_match(
+                    name,
+                    self.scopes.iter().rev().flat_map(|s| s.keys().map(String::as_str)),
+                );
+                Err(err(
+                    expr.span,
+                    &crate::diag::with_suggestion(format!("undefined variable '{name}'"), sug),
+                ))
             }
             ExprKind::FieldAccess { base, field } => {
                 // Check qualified unit enum variant: `Status.Active` or `Option.None`.
@@ -324,18 +331,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     self.check_expr_inner(base, None, suppress_place_capture || place_opt.is_some())?;
                 if typed_base.ty == Type::Span {
                     return match field.as_str() {
-                        "start" => Ok(TypedExpr {
-                            kind: TypedExprKind::SpanStart {
-                                expr: Box::new(typed_base),
-                            },
-                            ty: Type::Int,
-                        }),
-                        "len" => Ok(TypedExpr {
-                            kind: TypedExprKind::SpanLen {
-                                expr: Box::new(typed_base),
-                            },
-                            ty: Type::Int,
-                        }),
+                        "start" => Ok(TypedExpr::builtin(BuiltinOp::SpanStart, vec![typed_base], Type::Int)),
+                        "len" => Ok(TypedExpr::builtin(BuiltinOp::SpanLen, vec![typed_base], Type::Int)),
                         _ => Err(err(
                             expr.span,
                             &format!("`Span` has no field '{field}' (expected `start` or `len`)"),
@@ -358,9 +355,16 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     .find(|f| f.name == *field)
                     .map(|f| f.ty)
                     .ok_or_else(|| {
+                        let sug = crate::diag::closest_match(
+                            field,
+                            sdef.fields.iter().map(|f| f.name.as_str()),
+                        );
                         err(
                             expr.span,
-                            &format!("struct '{}' has no field '{field}'", sdef.display_name),
+                            &crate::diag::with_suggestion(
+                                format!("struct '{}' has no field '{field}'", sdef.display_name),
+                                sug,
+                            ),
                         )
                     })?;
                 Ok(TypedExpr {
@@ -547,13 +551,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
 
                 if *op == BinaryOp::Add && tl.ty == Type::String {
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::StringConcat {
-                            left: Box::new(tl),
-                            right: Box::new(tr),
-                        },
-                        ty: Type::String,
-                    });
+                    return Ok(TypedExpr::builtin(BuiltinOp::StringConcat, vec![tl, tr], Type::String));
                 }
 
                 let result_ty = match op {
@@ -716,8 +714,234 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             ),
             ExprKind::Callback { .. } => Err(err(
                 expr.span,
-                "scoped callback literal (`fun(...) { ... }`) cannot escape; pass it directly as a callback argument",
+                "scoped callback literal (`fun(...) { ... }`) cannot escape; pass it directly as a callback argument or use `move fun(...)` for an owned escaping closure",
             )),
+            ExprKind::Closure {
+                params,
+                return_type,
+                body,
+                arrow_expr,
+            } => {
+                let expected_sig = match expected {
+                    Some(Type::BoxClosure(cid)) => Some(self.mono.mono_box_closures[cid.0].sig.clone()),
+                    _ => None,
+                };
+                if let Some(esig) = &expected_sig
+                    && params.len() != esig.params.len()
+                {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "closure expects {} parameter(s), found {}",
+                            esig.params.len(),
+                            params.len()
+                        ),
+                    ));
+                }
+                let mut typed_params = Vec::with_capacity(params.len());
+                let mut sig_params = Vec::with_capacity(params.len());
+                for (i, p) in params.iter().enumerate() {
+                    let resolved_ty = if let Some(tref) = &p.ty {
+                        let t = self.mono.resolve_type_ref(tref, self.type_env)?;
+                        if let Some(esig) = &expected_sig {
+                            if t != esig.params[i].ty {
+                                return Err(err(
+                                    p.span,
+                                    &format!(
+                                        "closure parameter '{}': expected {}, found {}",
+                                        p.name,
+                                        self.mono.format_type(esig.params[i].ty),
+                                        self.mono.format_type(t)
+                                    ),
+                                ));
+                            }
+                            if p.mode != esig.params[i].mode {
+                                return Err(err(
+                                    p.span,
+                                    &format!(
+                                        "closure parameter '{}' has wrong mode; expected `{:?}`",
+                                        p.name, esig.params[i].mode
+                                    ),
+                                ));
+                            }
+                        }
+                        t
+                    } else if let Some(esig) = &expected_sig {
+                        if p.mode != esig.params[i].mode {
+                            return Err(err(
+                                p.span,
+                                &format!(
+                                    "closure parameter '{}' has wrong mode; expected `{:?}`",
+                                    p.name, esig.params[i].mode
+                                ),
+                            ));
+                        }
+                        esig.params[i].ty
+                    } else {
+                        return Err(err(
+                            p.span,
+                            &format!(
+                                "cannot infer type of closure parameter '{}'; add a type annotation or an expected `Box<fun(...)>` type",
+                                p.name
+                            ),
+                        ));
+                    };
+                    typed_params.push(TypedCallbackParam {
+                        name: p.name.clone(),
+                        mode: p.mode,
+                        ty: resolved_ty,
+                    });
+                    sig_params.push(CallbackParamSig {
+                        mode: p.mode,
+                        ty: resolved_ty,
+                    });
+                }
+
+                let target = if let Some(rt) = return_type {
+                    let resolved_rt = if matches!(&rt.kind, TypeRefKind::Named { name, args } if name == "Void" && args.is_empty()) {
+                        Type::Void
+                    } else {
+                        self.mono.resolve_type_ref(rt, self.type_env)?
+                    };
+                    if let Some(esig) = &expected_sig
+                        && resolved_rt != esig.return_type
+                    {
+                        return Err(err(
+                            rt.span,
+                            &format!(
+                                "closure return type: expected {}, found {}",
+                                self.mono.format_type(esig.return_type),
+                                self.mono.format_type(resolved_rt)
+                            ),
+                        ));
+                    }
+                    ReturnTarget::Fixed(resolved_rt)
+                } else if let Some(esig) = &expected_sig {
+                    ReturnTarget::Fixed(esig.return_type)
+                } else {
+                    ReturnTarget::Infer(None)
+                };
+
+                let boundary = self.scopes.len();
+                self.scopes.push(HashMap::new());
+                for tp in &typed_params {
+                    if let Some(scope) = self.scopes.last_mut() {
+                        scope.insert(
+                            tp.name.clone(),
+                            BindingInfo::Value {
+                                ty: tp.ty,
+                                mutable: tp.mode == ParamMode::Mut,
+                                is_mut_param: tp.mode == ParamMode::Mut,
+                            },
+                        );
+                    }
+                }
+                self.capture_frames.push(CaptureFrame {
+                    scope_boundary: boundary,
+                    vars: Vec::new(),
+                    places: Vec::new(),
+                });
+                self.return_targets.push(target);
+                let saved_loop = self.loop_depth;
+                let saved_unsafe = self.unsafe_depth;
+                self.loop_depth = 0;
+                self.unsafe_depth = 0;
+
+                let body_res: Result<(Vec<TypedStmt>, bool), String> = if let Some(ae) = arrow_expr {
+                    let cur_target = self.return_targets.last().copied();
+                    match cur_target {
+                        Some(ReturnTarget::Fixed(Type::Void)) => {
+                            let te = self.check_expr(ae, None)?;
+                            Ok((vec![TypedStmt::Expr(te)], false))
+                        }
+                        Some(ReturnTarget::Fixed(rt)) => {
+                            let te = self.check_expr(ae, Some(rt))?;
+                            if te.ty != rt {
+                                Err(err(
+                                    ae.span,
+                                    &format!(
+                                        "closure expression: expected {}, found {}",
+                                        self.mono.format_type(rt),
+                                        self.mono.format_type(te.ty)
+                                    ),
+                                ))
+                            } else {
+                                Ok((vec![TypedStmt::Return { value: Some(te) }], true))
+                            }
+                        }
+                        _ => {
+                            let te = self.check_expr(ae, None)?;
+                            let inferred = te.ty;
+                            if let Some(last) = self.return_targets.last_mut() {
+                                *last = ReturnTarget::Infer(Some(inferred));
+                            }
+                            if inferred == Type::Void {
+                                Ok((vec![TypedStmt::Expr(te)], false))
+                            } else {
+                                Ok((vec![TypedStmt::Return { value: Some(te) }], true))
+                            }
+                        }
+                    }
+                } else {
+                    self.check_block(body, false)
+                };
+
+                self.loop_depth = saved_loop;
+                self.unsafe_depth = saved_unsafe;
+                let popped_target = self.return_targets.pop().expect("return target");
+                let frame = self.capture_frames.pop().expect("capture frame");
+                self.scopes.pop();
+
+                let (typed_body, definitely_returns) = body_res?;
+                let ret_ty = match popped_target {
+                    ReturnTarget::Fixed(t) | ReturnTarget::Infer(Some(t)) => t,
+                    ReturnTarget::Infer(None) => Type::Void,
+                };
+                if ret_ty != Type::Void && !definitely_returns {
+                    return Err(err(
+                        expr.span,
+                        &format!(
+                            "closure returns {} but not all control paths return a value",
+                            self.mono.format_type(ret_ty)
+                        ),
+                    ));
+                }
+                for cap in &frame.vars {
+                    let Some(cty) = cap.ty else {
+                        return Err(err(
+                            expr.span,
+                            &format!(
+                                "cannot capture non-escaping callback parameter '{}' inside `move fun`",
+                                cap.name
+                            ),
+                        ));
+                    };
+                    if matches!(cty, Type::Arena | Type::DynTrait(_)) {
+                        return Err(err(
+                            expr.span,
+                            &format!(
+                                "cannot capture non-escaping value '{}' of type '{}' inside `move fun`",
+                                cap.name,
+                                self.mono.format_type(cty)
+                            ),
+                        ));
+                    }
+                }
+                let closure_id = self.mono.instantiate_box_closure(CallbackSig {
+                    params: sig_params,
+                    return_type: ret_ty,
+                });
+                Ok(TypedExpr {
+                    kind: TypedExprKind::ClosureNew {
+                        closure_id,
+                        params: typed_params,
+                        captures: frame.vars,
+                        body: typed_body,
+                        return_type: ret_ty,
+                    },
+                    ty: Type::BoxClosure(closure_id),
+                })
+            }
             ExprKind::IfExpr {
                 cond,
                 then_expr,
@@ -912,7 +1136,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             .mono
             .struct_defs
             .get(name)
-            .ok_or_else(|| err(span, &format!("unknown struct '{name}'")))?
+            .ok_or_else(|| {
+                let sug = crate::diag::closest_match(
+                    name,
+                    self.mono.struct_defs.keys().map(String::as_str),
+                );
+                err(span, &crate::diag::with_suggestion(format!("unknown struct '{name}'"), sug))
+            })?
             .clone();
 
         let mut seen = HashSet::new();
@@ -924,7 +1154,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ));
             }
             if !def.fields.iter().any(|df| df.name == f.name) {
-                return Err(err(f.span, &format!("struct '{name}' has no field '{}'", f.name)));
+                let sug = crate::diag::closest_match(
+                    &f.name,
+                    def.fields.iter().map(|df| df.name.as_str()),
+                );
+                return Err(err(
+                    f.span,
+                    &crate::diag::with_suggestion(format!("struct '{name}' has no field '{}'", f.name), sug),
+                ));
             }
         }
 
@@ -954,7 +1191,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
 
             // Also infer from field initializer expressions.
             for f in fields {
-                let df = def.fields.iter().find(|df| df.name == f.name).unwrap();
+                let df = def.fields.iter().find(|df| df.name == f.name).expect("validated struct field");
                 let hint = self.mono.resolve_type_ref(&df.ty, &inferred).ok();
                 let val = self.check_expr(&f.value, hint)?;
                 self.mono.unify_type_ref(
@@ -1045,7 +1282,13 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             .mono
             .enum_defs
             .get(enum_name)
-            .ok_or_else(|| err(span, &format!("unknown enum '{enum_name}'")))?
+            .ok_or_else(|| {
+                let sug = crate::diag::closest_match(
+                    enum_name,
+                    self.mono.enum_defs.keys().map(String::as_str),
+                );
+                err(span, &crate::diag::with_suggestion(format!("unknown enum '{enum_name}'"), sug))
+            })?
             .clone();
 
         let (v_idx, variant_def) = def
@@ -1168,76 +1411,36 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         typed: TypedExpr,
         span: Span,
     ) -> Result<TypedExpr, String> {
-        match typed.ty {
-            Type::String => Ok(typed),
-            Type::Int => Ok(TypedExpr {
-                kind: TypedExprKind::IntToString {
+        let (op, cast_to) = match typed.ty {
+            Type::String => return Ok(typed),
+            Type::Int => (BuiltinOp::IntToString, None),
+            Type::Int32 | Type::Int16 | Type::Int8 => (BuiltinOp::IntToString, Some(Type::Int)),
+            Type::UInt64 => (BuiltinOp::UIntToString, None),
+            Type::UInt32 | Type::UInt16 | Type::UInt8 => (BuiltinOp::UIntToString, Some(Type::UInt64)),
+            Type::Float => (BuiltinOp::FloatToString, None),
+            Type::Float32 => (BuiltinOp::FloatToString, Some(Type::Float)),
+            Type::Bool => (BuiltinOp::BoolToString, None),
+            other => {
+                return Err(err(
+                    span,
+                    &format!(
+                        "cannot interpolate type '{}' in string (expected String, Int, UInt, Float, or Bool)",
+                        self.mono.format_type(other)
+                    ),
+                ));
+            }
+        };
+        let arg = match cast_to {
+            Some(target_ty) => TypedExpr {
+                kind: TypedExprKind::Cast {
                     expr: Box::new(typed),
+                    target_ty,
                 },
-                ty: Type::String,
-            }),
-            Type::Int32 | Type::Int16 | Type::Int8 => Ok(TypedExpr {
-                kind: TypedExprKind::IntToString {
-                    expr: Box::new(TypedExpr {
-                        kind: TypedExprKind::Cast {
-                            expr: Box::new(typed),
-                            target_ty: Type::Int,
-                        },
-                        ty: Type::Int,
-                    }),
-                },
-                ty: Type::String,
-            }),
-            Type::UInt64 => Ok(TypedExpr {
-                kind: TypedExprKind::UIntToString {
-                    expr: Box::new(typed),
-                },
-                ty: Type::String,
-            }),
-            Type::UInt32 | Type::UInt16 | Type::UInt8 => Ok(TypedExpr {
-                kind: TypedExprKind::UIntToString {
-                    expr: Box::new(TypedExpr {
-                        kind: TypedExprKind::Cast {
-                            expr: Box::new(typed),
-                            target_ty: Type::UInt64,
-                        },
-                        ty: Type::UInt64,
-                    }),
-                },
-                ty: Type::String,
-            }),
-            Type::Float => Ok(TypedExpr {
-                kind: TypedExprKind::FloatToString {
-                    expr: Box::new(typed),
-                },
-                ty: Type::String,
-            }),
-            Type::Float32 => Ok(TypedExpr {
-                kind: TypedExprKind::FloatToString {
-                    expr: Box::new(TypedExpr {
-                        kind: TypedExprKind::Cast {
-                            expr: Box::new(typed),
-                            target_ty: Type::Float,
-                        },
-                        ty: Type::Float,
-                    }),
-                },
-                ty: Type::String,
-            }),
-            Type::Bool => Ok(TypedExpr {
-                kind: TypedExprKind::BoolToString {
-                    expr: Box::new(typed),
-                },
-                ty: Type::String,
-            }),
-            other => Err(err(
-                span,
-                &format!(
-                    "cannot interpolate type '{}' in string (expected String, Int, UInt, Float, or Bool)",
-                    self.mono.format_type(other)
-                ),
-            )),
-        }
+                ty: target_ty,
+            },
+            None => typed,
+        };
+        Ok(TypedExpr::builtin(op, vec![arg], Type::String))
     }
 
     pub(super) fn fold_string_parts(mut str_parts: Vec<TypedExpr>) -> TypedExpr {
@@ -1247,41 +1450,45 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ty: Type::String,
             };
         }
-        if str_parts.len() == 1 {
-            let single = str_parts.pop().unwrap();
+        if str_parts.len() == 1
+            && let Some(single) = str_parts.pop()
+        {
             let already_fresh = matches!(
                 single.kind,
                 TypedExprKind::StringLit(_)
-                    | TypedExprKind::IntToString { .. }
-                    | TypedExprKind::UIntToString { .. }
-                    | TypedExprKind::FloatToString { .. }
-                    | TypedExprKind::BoolToString { .. }
-                    | TypedExprKind::StringConcat { .. }
+                    | TypedExprKind::BuiltinCall {
+                        op: BuiltinOp::IntToString
+                            | BuiltinOp::UIntToString
+                            | BuiltinOp::FloatToString
+                            | BuiltinOp::BoolToString
+                            | BuiltinOp::StringConcat,
+                        ..
+                    }
             );
             if already_fresh {
                 return single;
             }
-            return TypedExpr {
-                kind: TypedExprKind::StringConcat {
-                    left: Box::new(TypedExpr {
+            return TypedExpr::builtin(
+                BuiltinOp::StringConcat,
+                vec![
+                    TypedExpr {
                         kind: TypedExprKind::StringLit(String::new()),
                         ty: Type::String,
-                    }),
-                    right: Box::new(single),
-                },
-                ty: Type::String,
-            };
+                    },
+                    single,
+                ],
+                Type::String,
+            );
         }
         let mut iter = str_parts.into_iter();
-        let mut acc = iter.next().unwrap();
-        for next in iter {
-            acc = TypedExpr {
-                kind: TypedExprKind::StringConcat {
-                    left: Box::new(acc),
-                    right: Box::new(next),
-                },
+        let Some(mut acc) = iter.next() else {
+            return TypedExpr {
+                kind: TypedExprKind::StringLit(String::new()),
                 ty: Type::String,
             };
+        };
+        for next in iter {
+            acc = TypedExpr::builtin(BuiltinOp::StringConcat, vec![acc, next], Type::String);
         }
         acc
     }

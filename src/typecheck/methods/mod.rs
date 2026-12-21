@@ -175,36 +175,29 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     }
                 }
                 if name == "String" {
-                    if method != "from_byte"
-                        || !receiver_type_args.is_empty()
-                        || !method_type_args.is_empty()
-                    {
+                    if !receiver_type_args.is_empty() || !method_type_args.is_empty() {
                         return Err(err(
                             span,
-                            "`String` only supports `String.from_byte(b)` as an associated constructor",
+                            "`String` associated constructors do not take generic type arguments",
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        "String.from_byte",
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "b".to_string(),
-                            ty: Type::Int,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let byte_arg = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::StringFromByte {
-                            byte: Box::new(byte_arg),
-                        },
-                        ty: Type::String,
-                    });
+                    match method {
+                        "from_byte" => {
+                            let byte_arg = self.check_one_val_arg("String.from_byte", ParamMode::In, "b", Type::Int, args, None, span)?;
+                            return Ok(TypedExpr::builtin(BuiltinOp::StringFromByte, vec![byte_arg], Type::String));
+                        }
+                        "from_bytes" => {
+                            let list_id = self.mono.instantiate_list(Type::UInt8);
+                            let bytes_arg = self.check_one_val_arg("String.from_bytes", ParamMode::In, "bytes", Type::List(list_id), args, None, span)?;
+                            return Ok(TypedExpr::builtin(BuiltinOp::StringFromBytes, vec![bytes_arg], Type::String));
+                        }
+                        _ => {
+                            return Err(err(
+                                span,
+                                "`String` only supports `String.from_byte(b)` and `String.from_bytes(bytes)` as associated constructors",
+                            ));
+                        }
+                    }
                 }
                 if name == "Span" {
                     if method != "new" || !receiver_type_args.is_empty() || !method_type_args.is_empty() {
@@ -213,39 +206,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "`Span` only supports `Span.new(start, len)` as an associated constructor",
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        "Span.new",
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "start".to_string(),
-                                ty: Type::Int,
-                            },
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "len".to_string(),
-                                ty: Type::Int,
-                            },
-                        ],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let len = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let start = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::SpanNew {
-                            start: Box::new(start),
-                            len: Box::new(len),
-                        },
-                        ty: Type::Span,
-                    });
+                    let (start, len) = self.check_two_val_args("Span.new", (ParamMode::In, "start", Type::Int), (ParamMode::In, "len", Type::Int), args, None, span)?;
+                    return Ok(TypedExpr::builtin(BuiltinOp::SpanNew, vec![start, len], Type::Span));
                 }
 
                 if name == "Ptr" {
@@ -256,10 +218,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     {
                         return Err(err(span, "`Ptr` only supports `Ptr.null()` as an associated constructor"));
                     }
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::PtrNull,
-                        ty: Type::Ptr,
-                    });
+                    return Ok(TypedExpr::builtin(BuiltinOp::PtrNull, Vec::new(), Type::Ptr));
                 }
 
                 if name == "File" {
@@ -269,43 +228,11 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "`File` only supports `File.open(path, mode)` as an associated constructor",
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        "File.open",
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "path".to_string(),
-                                ty: Type::String,
-                            },
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "mode".to_string(),
-                                ty: Type::String,
-                            },
-                        ],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let mode = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let path = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let (path, mode) = self.check_two_val_args("File.open", (ParamMode::In, "path", Type::String), (ParamMode::In, "mode", Type::String), args, None, span)?;
                     let result_enum = self
                         .mono
                         .instantiate_enum("Result", &[Type::File, Type::String], span)?;
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::FileOpen {
-                            path: Box::new(path),
-                            mode: Box::new(mode),
-                            result_enum,
-                        },
-                        ty: Type::Enum(result_enum),
-                    });
+                    return Ok(TypedExpr::builtin(BuiltinOp::FileOpen, vec![path, mode], Type::Enum(result_enum)));
                 }
 
                 if name == "AtomicInt" {
@@ -315,25 +242,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "`AtomicInt` only supports `AtomicInt.new(val)` as an associated constructor",
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        "AtomicInt.new",
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "val".to_string(),
-                            ty: Type::Int,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::AtomicIntNew { val: Box::new(val) },
-                        ty: Type::AtomicInt,
-                    });
+                    let val = self.check_one_val_arg("AtomicInt.new", ParamMode::In, "val", Type::Int, args, None, span)?;
+                    return Ok(TypedExpr::builtin(BuiltinOp::AtomicIntNew, vec![val], Type::AtomicInt));
                 }
 
                 if name == "AtomicBool" {
@@ -343,25 +253,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "`AtomicBool` only supports `AtomicBool.new(val)` as an associated constructor",
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        "AtomicBool.new",
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "val".to_string(),
-                            ty: Type::Bool,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::AtomicBoolNew { val: Box::new(val) },
-                        ty: Type::AtomicBool,
-                    });
+                    let val = self.check_one_val_arg("AtomicBool.new", ParamMode::In, "val", Type::Bool, args, None, span)?;
+                    return Ok(TypedExpr::builtin(BuiltinOp::AtomicBoolNew, vec![val], Type::AtomicBool));
                 }
 
                 if name == "Arena" {
@@ -381,10 +274,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             "`Arena.new()` can only be used inside `with arena = Arena.new() { ... }`",
                         ));
                     }
-                    return Ok(TypedExpr {
-                        kind: TypedExprKind::ArenaNew,
-                        ty: Type::Arena,
-                    });
+                    return Ok(TypedExpr::builtin(BuiltinOp::ArenaNew, Vec::new(), Type::Arena));
                 }
 
                 if name == "List" {
@@ -497,6 +387,114 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolNew { pool_id: pid },
                         ty: Type::Pool(pid),
+                    });
+                }
+
+                let is_builtin_box = name == "Box"
+                    && (!self.mono.struct_defs.contains_key("Box")
+                        || matches!(expected, Some(Type::BoxDynTrait(_)))
+                        || receiver_type_args
+                            .first()
+                            .is_some_and(|t| matches!(t.kind, TypeRefKind::DynTrait { .. }))
+                        || method_type_args
+                            .first()
+                            .is_some_and(|t| matches!(t.kind, TypeRefKind::DynTrait { .. })));
+                if is_builtin_box {
+                    if method != "new" {
+                        return Err(err(
+                            span,
+                            "`Box` only supports `Box.new(move val)` or `Box<dyn Trait>.new(move val)`",
+                        ));
+                    }
+                    self.expect_arity("Box.new", args, 1, span)?;
+                    if args[0].mode == ArgMode::Mut {
+                        return Err(err(
+                            args[0].span,
+                            "parameter 'val' of 'Box.new' is `move`, not `mut`",
+                        ));
+                    }
+                    let dyn_tref = if !receiver_type_args.is_empty() {
+                        if receiver_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "'Box' expects 1 type argument, found {}",
+                                    receiver_type_args.len()
+                                ),
+                            ));
+                        }
+                        Some(&receiver_type_args[0])
+                    } else if !method_type_args.is_empty() {
+                        if method_type_args.len() != 1 {
+                            return Err(err(
+                                span,
+                                &format!(
+                                    "'Box.new' expects 1 type argument, found {}",
+                                    method_type_args.len()
+                                ),
+                            ));
+                        }
+                        Some(&method_type_args[0])
+                    } else {
+                        None
+                    };
+                    let dyn_id = if let Some(tref) = dyn_tref {
+                        match &tref.kind {
+                            TypeRefKind::DynTrait { name: tname, args: targs } => {
+                                self.mono.instantiate_dyn_trait(tname, targs, tref.span)?
+                            }
+                            _ => {
+                                return Err(err(
+                                    tref.span,
+                                    "`Box.new` expects a `dyn Trait` target type (e.g. `Box<dyn MyTrait>.new(move x)`)",
+                                ));
+                            }
+                        }
+                    } else if let Some(Type::BoxDynTrait(did)) = expected {
+                        did
+                    } else {
+                        return Err(err(
+                            span,
+                            "cannot infer `dyn Trait` target for `Box.new`; annotate the type (e.g. `let x: Box<dyn Trait> = Box.new(move v)`) or write `Box<dyn Trait>.new(move v)`",
+                        ));
+                    };
+
+                    let typed_val = self.check_expr(&args[0].expr, None)?;
+                    if typed_val.ty == Type::Arena {
+                        return Err(err(args[0].span, "cannot store scoped `Arena` inside `Box`"));
+                    }
+                    if typed_val.ty == Type::Void {
+                        return Err(err(args[0].span, "cannot store `Void` inside `Box`"));
+                    }
+                    if matches!(typed_val.ty, Type::DynTrait(_)) {
+                        return Err(err(args[0].span, "cannot box a non-escaping `dyn Trait` reference"));
+                    }
+                    let place = extract_place(&args[0].expr);
+                    if args[0].mode == ArgMode::In && !typed_val.ty.is_copy() && place.is_some() {
+                        return Err(err(
+                            args[0].span,
+                            "parameter 'val' of 'Box.new' is `move`; pass it as `move <place>`",
+                        ));
+                    }
+                    if let Some(p) = &place
+                        && !typed_val.ty.is_copy()
+                    {
+                        self.record_place_access(
+                            p,
+                            true,
+                            args[0].span,
+                            format_place_or_expr(&args[0].expr),
+                        )?;
+                    }
+                    let vtable_idx =
+                        self.mono.instantiate_vtable(dyn_id, typed_val.ty, args[0].span)?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::BoxDynNew {
+                            dyn_id,
+                            vtable_idx,
+                            expr: Box::new(typed_val),
+                        },
+                        ty: Type::BoxDynTrait(dyn_id),
                     });
                 }
 
@@ -712,21 +710,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             });
                         }
                         "bounded" => {
-                            let mut typed_args = self.check_call_args(
-                                "Channel.bounded",
-                                &[FuncParamSig::Value {
-                                    mode: ParamMode::In,
-                                    name: "cap".to_string(),
-                                    ty: Type::Int,
-                                }],
-                                args,
-                                None,
-                                span,
-                            )?;
-                            let cap = match typed_args.pop().unwrap() {
-                                TypedCallArg::Value { expr, .. } => expr,
-                                TypedCallArg::Callback { .. } => unreachable!(),
-                            };
+                            let cap = self.check_one_val_arg("Channel.bounded", ParamMode::In, "cap", Type::Int, args, None, span)?;
                             return Ok(TypedExpr {
                                 kind: TypedExprKind::ChannelBounded {
                                     channel_id: cid,
@@ -892,6 +876,87 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 span,
             );
         }
+        if let Type::DynTrait(dyn_id) | Type::BoxDynTrait(dyn_id) = target_ty {
+            if !method_type_args.is_empty() {
+                return Err(err(
+                    span,
+                    "trait object method calls do not accept generic type arguments",
+                ));
+            }
+            let methods = self.mono.mono_dyn_traits[dyn_id.0].methods.clone();
+            let Some((method_idx, dm)) = methods
+                .iter()
+                .enumerate()
+                .find(|(_, m)| m.name == method)
+            else {
+                return Err(err(
+                    span,
+                    &format!("type '{target_name}' has no method '{method}'"),
+                ));
+            };
+            let self_is_mut = dm.self_mode == ParamMode::Mut;
+            let recv_place = extract_place(receiver);
+            if self_is_mut {
+                let place = recv_place.as_ref().ok_or_else(|| {
+                    err(
+                        receiver.span,
+                        &format!(
+                            "method '{target_name}.{method}' requires a mutable `self` place expression"
+                        ),
+                    )
+                })?;
+                let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, receiver.span)?;
+                if !root_mutable {
+                    return Err(err(
+                        receiver.span,
+                        &format!(
+                            "cannot call `mut self` method '{target_name}.{method}' on immutable binding '{}'",
+                            place.root
+                        ),
+                    ));
+                }
+                self.record_place_access(
+                    place,
+                    true,
+                    receiver.span,
+                    format_place_or_expr(receiver),
+                )?;
+            }
+            let self_place_arg = PlaceArg {
+                group: 0,
+                is_mut: self_is_mut,
+                place: recv_place,
+                span: receiver.span,
+                label: format_place_or_expr(receiver),
+            };
+            let param_sigs: Vec<FuncParamSig> = dm
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, (mode, ty))| FuncParamSig::Value {
+                    mode: *mode,
+                    name: format!("arg{i}"),
+                    ty: *ty,
+                })
+                .collect();
+            let full_name = format!("{target_name}.{method}");
+            let typed_args = self.check_call_args(
+                &full_name,
+                &param_sigs,
+                args,
+                Some(self_place_arg),
+                span,
+            )?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::DynMethodCall {
+                    dyn_id,
+                    method_idx,
+                    receiver: Box::new(typed_receiver),
+                    args: typed_args,
+                },
+                ty: dm.return_type,
+            });
+        }
         let mut resolved_m_args = Vec::with_capacity(method_type_args.len());
         for ta in method_type_args {
             resolved_m_args.push(self.mono.resolve_type_ref(ta, self.type_env)?);
@@ -915,9 +980,20 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
         }
 
         let sig = found.ok_or_else(|| {
+            let sug = crate::diag::closest_match(
+                method,
+                self.mono
+                    .impl_entries
+                    .keys()
+                    .map(|(_, m)| m.as_str())
+                    .chain(std::iter::once("clone")),
+            );
             err(
                 span,
-                &format!("type '{target_name}' has no method '{method}'"),
+                &crate::diag::with_suggestion(
+                    format!("type '{target_name}' has no method '{method}'"),
+                    sug,
+                ),
             )
         })?;
 
@@ -1009,5 +1085,201 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             ));
         }
         Ok(())
+    }
+
+    pub(super) fn require_mut_receiver(
+        &mut self,
+        receiver: &Expr,
+        type_label: &str,
+        method: &str,
+    ) -> Result<PlaceArg, String> {
+        let place = extract_place(receiver).ok_or_else(|| {
+            err(
+                receiver.span,
+                &format!("`{type_label}.{method}` requires a mutable {type_label} binding"),
+            )
+        })?;
+        let (_, _, root_mutable, _) = self.lookup_value_var(&place.root, receiver.span)?;
+        if !root_mutable {
+            return Err(err(
+                receiver.span,
+                &format!(
+                    "cannot call `{type_label}.{method}` on immutable binding '{}'",
+                    place.root
+                ),
+            ));
+        }
+        let label = format_place_or_expr(receiver);
+        self.record_place_access(&place, true, receiver.span, label.clone())?;
+        Ok(PlaceArg {
+            group: 0,
+            is_mut: true,
+            place: Some(place),
+            span: receiver.span,
+            label,
+        })
+    }
+
+    pub(super) fn readonly_receiver_place(&self, receiver: &Expr) -> Option<PlaceArg> {
+        extract_place(receiver).map(|place| PlaceArg {
+            group: 0,
+            is_mut: false,
+            place: Some(place),
+            span: receiver.span,
+            label: format_place_or_expr(receiver),
+        })
+    }
+
+    pub(super) fn require_unsafe(&self, label: &str, span: Span) -> Result<(), String> {
+        if self.unsafe_depth == 0 {
+            return Err(err(span, &format!("`{label}` requires an `unsafe {{ ... }}` block")));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::typecheck) fn check_one_val_arg(
+        &mut self,
+        label: &str,
+        mode: ParamMode,
+        name: &str,
+        ty: Type,
+        args: &[ast::CallArg],
+        self_place: Option<PlaceArg>,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        let mut typed_args = self.check_call_args(
+            label,
+            &[FuncParamSig::Value {
+                mode,
+                name: name.to_string(),
+                ty,
+            }],
+            args,
+            self_place,
+            span,
+        )?;
+        match typed_args.pop() {
+            Some(TypedCallArg::Value { expr, .. }) => Ok(expr),
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::typecheck) fn check_two_val_args(
+        &mut self,
+        label: &str,
+        p1: (ParamMode, &str, Type),
+        p2: (ParamMode, &str, Type),
+        args: &[ast::CallArg],
+        self_place: Option<PlaceArg>,
+        span: Span,
+    ) -> Result<(TypedExpr, TypedExpr), String> {
+        let mut typed_args = self.check_call_args(
+            label,
+            &[
+                FuncParamSig::Value {
+                    mode: p1.0,
+                    name: p1.1.to_string(),
+                    ty: p1.2,
+                },
+                FuncParamSig::Value {
+                    mode: p2.0,
+                    name: p2.1.to_string(),
+                    ty: p2.2,
+                },
+            ],
+            args,
+            self_place,
+            span,
+        )?;
+        let a2 = match typed_args.pop() {
+            Some(TypedCallArg::Value { expr, .. }) => expr,
+            _ => unreachable!(),
+        };
+        let a1 = match typed_args.pop() {
+            Some(TypedCallArg::Value { expr, .. }) => expr,
+            _ => unreachable!(),
+        };
+        Ok((a1, a2))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_one_cb_arg(
+        &mut self,
+        label: &str,
+        name: &str,
+        sig: CallbackSig,
+        args: &[ast::CallArg],
+        self_place: Option<PlaceArg>,
+        span: Span,
+    ) -> Result<TypedExpr, String> {
+        let mut typed_args = self.check_call_args(
+            label,
+            &[FuncParamSig::Callback {
+                name: name.to_string(),
+                sig,
+            }],
+            args,
+            self_place,
+            span,
+        )?;
+        match typed_args.pop() {
+            Some(TypedCallArg::Callback { expr }) => Ok(expr),
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_val_and_cb_args(
+        &mut self,
+        label: &str,
+        p1: (ParamMode, &str, Type),
+        cb_name: &str,
+        cb_sig: CallbackSig,
+        args: &[ast::CallArg],
+        self_place: Option<PlaceArg>,
+        span: Span,
+    ) -> Result<(TypedExpr, TypedExpr), String> {
+        let mut typed_args = self.check_call_args(
+            label,
+            &[
+                FuncParamSig::Value {
+                    mode: p1.0,
+                    name: p1.1.to_string(),
+                    ty: p1.2,
+                },
+                FuncParamSig::Callback {
+                    name: cb_name.to_string(),
+                    sig: cb_sig,
+                },
+            ],
+            args,
+            self_place,
+            span,
+        )?;
+        let cb = match typed_args.pop() {
+            Some(TypedCallArg::Callback { expr }) => expr,
+            _ => unreachable!(),
+        };
+        let v = match typed_args.pop() {
+            Some(TypedCallArg::Value { expr, .. }) => expr,
+            _ => unreachable!(),
+        };
+        Ok((v, cb))
+    }
+}
+
+pub(in crate::typecheck) fn pop_val_arg(args: &mut Vec<TypedCallArg>) -> TypedExpr {
+    match args.pop() {
+        Some(TypedCallArg::Value { expr, .. }) => expr,
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn pop_cb_arg(args: &mut Vec<TypedCallArg>) -> TypedExpr {
+    match args.pop() {
+        Some(TypedCallArg::Callback { expr }) => expr,
+        _ => unreachable!(),
     }
 }

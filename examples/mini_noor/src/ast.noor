@@ -1,0 +1,41 @@
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+enum Expr {
+    IntLit(Int),
+    Var(String),
+    Neg(Handle<Expr>),
+    Binary(BinOp, Handle<Expr>, Handle<Expr>),
+    Call(String, List<Handle<Expr>>),
+}
+
+enum Stmt {
+    Let(String, Handle<Expr>),
+    Assign(String, Handle<Expr>),
+    Print(Handle<Expr>),
+    Return(Handle<Expr>),
+    If(Handle<Expr>, List<Handle<Stmt>>, List<Handle<Stmt>>),
+    While(Handle<Expr>, List<Handle<Stmt>>),
+}
+
+struct FuncDef {
+    name: String,
+    params: List<String>,
+    body: List<Handle<Stmt>>,
+}
+
+struct Program {
+    exprs: Pool<Expr>,
+    stmts: Pool<Stmt>,
+    funcs: List<FuncDef>,
+}

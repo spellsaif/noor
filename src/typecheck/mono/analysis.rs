@@ -25,6 +25,8 @@ impl<'a> MonoCtx<'a> {
             Sender(usize),
             Receiver(usize),
             Future(usize),
+            DynTrait(usize),
+            BoxClosure(usize),
         }
 
         fn dfs(
@@ -52,6 +54,8 @@ impl<'a> MonoCtx<'a> {
                         Node::Sender(_) => "Sender",
                         Node::Receiver(_) => "Receiver",
                         Node::Future(_) => "Task",
+                        Node::DynTrait(_) => "dyn",
+                        Node::BoxClosure(_) => "Box<fun>",
                     };
                     return Err(format!(
                         "recursive type definition '{name}' has infinite size by value"
@@ -79,6 +83,8 @@ impl<'a> MonoCtx<'a> {
                             Type::Sender(sc) => dfs(Node::Sender(sc.0), structs, enums, state, order)?,
                             Type::Receiver(rc) => dfs(Node::Receiver(rc.0), structs, enums, state, order)?,
                             Type::Future(fc) => dfs(Node::Future(fc.0), structs, enums, state, order)?,
+                            Type::DynTrait(dt) | Type::BoxDynTrait(dt) => dfs(Node::DynTrait(dt.0), structs, enums, state, order)?,
+                            Type::BoxClosure(bc) => dfs(Node::BoxClosure(bc.0), structs, enums, state, order)?,
                             _ => {}
                         }
                     }
@@ -130,6 +136,12 @@ impl<'a> MonoCtx<'a> {
                                 }
                                 Type::Future(fc) => {
                                     dfs(Node::Future(fc.0), structs, enums, state, order)?
+                                }
+                                Type::DynTrait(dt) | Type::BoxDynTrait(dt) => {
+                                    dfs(Node::DynTrait(dt.0), structs, enums, state, order)?
+                                }
+                                Type::BoxClosure(bc) => {
+                                    dfs(Node::BoxClosure(bc.0), structs, enums, state, order)?
                                 }
                                 _ => {}
                             }
@@ -190,6 +202,14 @@ impl<'a> MonoCtx<'a> {
                 Node::Future(i) => {
                     state.insert(node, Visit::Done);
                     order.push(TypeDecl::Future(FutureId(i)));
+                }
+                Node::DynTrait(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::DynTrait(DynTraitId(i)));
+                }
+                Node::BoxClosure(i) => {
+                    state.insert(node, Visit::Done);
+                    order.push(TypeDecl::BoxClosure(BoxClosureId(i)));
                 }
             }
             Ok(())
@@ -273,6 +293,12 @@ impl<'a> MonoCtx<'a> {
         }
         for i in 0..self.mono_receivers.len() {
             dfs(Node::Receiver(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_dyn_traits.len() {
+            dfs(Node::DynTrait(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
+        }
+        for i in 0..self.mono_box_closures.len() {
+            dfs(Node::BoxClosure(i), &self.mono_structs, &self.mono_enums, &mut state, &mut order)?;
         }
         for i in 0..self.mono_structs.len() {
             dfs(

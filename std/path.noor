@@ -1,5 +1,11 @@
+import "std/string" as str;
+
 fun is_sep(b: Int) Bool {
     return b == 47 || b == 92;
+}
+
+fun is_drive_root(in p: String) Bool {
+    return p.len() >= 3 && p.byte_at(1) == 58 && is_sep(p.byte_at(2));
 }
 
 fun is_absolute(in p: String) Bool {
@@ -10,7 +16,7 @@ fun is_absolute(in p: String) Bool {
     if is_sep(p.byte_at(0)) {
         return true;
     }
-    if n >= 3 && p.byte_at(1) == 58 && is_sep(p.byte_at(2)) {
+    if is_drive_root(p) {
         return true;
     }
     return false;
@@ -36,7 +42,7 @@ fun join(in a: String, in b: String) String {
 fun trim_trailing_seps(in p: String) Int {
     mut end = p.len();
     mut min_end = 1;
-    if end >= 3 && p.byte_at(1) == 58 && is_sep(p.byte_at(2)) {
+    if is_drive_root(p) {
         min_end = 3;
     }
     while end > min_end && is_sep(p.byte_at(end - 1)) {
@@ -53,7 +59,7 @@ fun parent(in p: String) String {
     if end == 1 && is_sep(p.byte_at(0)) {
         return "/";
     }
-    if end == 3 && p.byte_at(1) == 58 && is_sep(p.byte_at(2)) {
+    if end == 3 && is_drive_root(p) {
         return p.slice(Span.new(0, 3));
     }
     mut i = end - 1;
@@ -120,4 +126,163 @@ fun stem(in p: String) String {
         i -= 1;
     }
     return name;
+}
+
+fun normalize(in p: String) String {
+    let n = p.len();
+    if n == 0 {
+        return ".";
+    }
+
+    mut prefix = "";
+    mut i = 0;
+    let abs = is_absolute(p);
+    if is_drive_root(p) {
+        mut psb = str.StringBuilder.new();
+        psb.push_byte(p.byte_at(0));
+        psb.push_str(":/");
+        prefix = psb.to_string();
+        i = 3;
+    } else if is_sep(p.byte_at(0)) {
+        prefix = "/";
+        i = 1;
+    }
+
+    mut parts = List<String>.new();
+    while i < n {
+        while i < n && is_sep(p.byte_at(i)) {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let start = i;
+        while i < n && !is_sep(p.byte_at(i)) {
+            i += 1;
+        }
+        let seg = p.slice(Span.new(start, i - start));
+        if seg == "." {
+            // Skip current-directory segment.
+        } else if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                parts.pop();
+            } else if !abs {
+                parts.push("..");
+            }
+        } else {
+            parts.push(move seg);
+        }
+    }
+
+    if parts.len() == 0 {
+        if prefix.len() > 0 {
+            return prefix;
+        }
+        return ".";
+    }
+
+    mut sb = str.StringBuilder.new();
+    sb.push_str(prefix);
+    mut k = 0;
+    while k < parts.len() {
+        if k > 0 {
+            sb.push_byte(47);
+        }
+        sb.push_str(parts[k]);
+        k += 1;
+    }
+    return sb.to_string();
+}
+
+fun resolve(in base: String, in target: String) String {
+    if is_absolute(target) {
+        return normalize(target);
+    }
+    return normalize(join(base, target));
+}
+
+fun with_extension(in p: String, in ext: String) String {
+    let name = file_name(p);
+    if name.len() == 0 {
+        return p.clone();
+    }
+    let s = stem(p);
+    let par = parent(p);
+    mut new_name = s;
+    if ext.len() > 0 {
+        if ext.byte_at(0) == 46 {
+            new_name = new_name + ext;
+        } else {
+            new_name = new_name + "." + ext;
+        }
+    }
+    if par.len() == 0 {
+        return new_name;
+    }
+    return join(par, new_name);
+}
+
+fun split_normalized_parts(in norm: String) List<String> {
+    mut out = List<String>.new();
+    let n = norm.len();
+    if norm == "." || norm == "/" {
+        return out;
+    }
+    mut i = 0;
+    if is_drive_root(norm) {
+        i = 3;
+    } else if n > 0 && is_sep(norm.byte_at(0)) {
+        i = 1;
+    }
+    while i < n {
+        let start = i;
+        while i < n && !is_sep(norm.byte_at(i)) {
+            i += 1;
+        }
+        if i > start {
+            out.push(norm.slice(Span.new(start, i - start)));
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fun relative(in from: String, in to: String) Result<String, String> {
+    let nf = normalize(from);
+    let nt = normalize(to);
+    let af = is_absolute(nf);
+    let at = is_absolute(nt);
+    if af != at {
+        return Err("cannot compute relative path between absolute and relative paths");
+    }
+    if is_drive_root(nf) || is_drive_root(nt) {
+        if !is_drive_root(nf) || !is_drive_root(nt) || nf.byte_at(0) != nt.byte_at(0) {
+            return Err("cannot compute relative path across different drive roots");
+        }
+    }
+
+    let fp = split_normalized_parts(nf);
+    let tp = split_normalized_parts(nt);
+
+    mut common = 0;
+    while common < fp.len() && common < tp.len() && fp[common] == tp[common] {
+        common += 1;
+    }
+
+    mut out = List<String>.new();
+    mut i = common;
+    while i < fp.len() {
+        out.push("..");
+        i += 1;
+    }
+    mut j = common;
+    while j < tp.len() {
+        out.push(tp[j].clone());
+        j += 1;
+    }
+
+    if out.len() == 0 {
+        return Ok(".");
+    }
+    return Ok(str.join(out, "/"));
 }

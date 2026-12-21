@@ -1,0 +1,36 @@
+import "std/crypto";
+import "std/string" as str;
+import "std/time";
+
+fun sign_token(in secret: String, in username: String, ttl_ms: Int) String {
+    let exp = time.now_ms() + ttl_ms;
+    let payload = "{username}|{exp}";
+    let sig = crypto.hmac_sha256(secret, payload);
+    return "{payload}.{sig}";
+}
+
+fun verify_token(in secret: String, in token: String) Result<String, String> {
+    let dot_idx = match str.last_index_of(token, ".") {
+        case Some(i) { i }
+        case None { return Err("malformed token: missing signature".clone()); }
+    };
+    let payload = token.slice(Span.new(0, dot_idx));
+    let sig = token.slice(Span.new(dot_idx + 1, token.len() - dot_idx - 1));
+
+    if !crypto.verify_hmac_sha256(secret, payload, sig) {
+        return Err("invalid token signature".clone());
+    }
+
+    let bar_idx = match str.index_of(payload, "|") {
+        case Some(i) { i }
+        case None { return Err("malformed token payload".clone()); }
+    };
+    let username = payload.slice(Span.new(0, bar_idx));
+    let exp_str = payload.slice(Span.new(bar_idx + 1, payload.len() - bar_idx - 1));
+    let exp = str.parse_int(exp_str)?;
+
+    if time.now_ms() > exp {
+        return Err("token expired".clone());
+    }
+    return Ok(move username);
+}

@@ -1,0 +1,282 @@
+// Noor source scanner that extracts module docs, structs, enums, traits, methods, and functions.
+import "std/string";
+
+struct FuncDoc {
+    signature: String,
+    doc: String,
+}
+
+struct MethodDoc {
+    owner: String,
+    signature: String,
+    doc: String,
+}
+
+struct TypeDoc {
+    name: String,
+    kind: String,
+    doc: String,
+    members: List<String>,
+}
+
+struct ModuleDoc {
+    name: String,
+    summary: String,
+    structs: List<TypeDoc>,
+    enums: List<TypeDoc>,
+    traits: List<TypeDoc>,
+    functions: List<FuncDoc>,
+    methods: List<MethodDoc>,
+}
+
+fun trim_ws(in s: String) String {
+    return string.trim_end(string.trim_start(s));
+}
+
+fun clean_signature(in line: String) String {
+    let trimmed = trim_ws(line);
+    match string.strip_suffix(trimmed, `{`) {
+        case Some(before) {
+            return trim_ws(before);
+        }
+        case None {
+            return trimmed;
+        }
+    }
+}
+
+fun extract_ident_after(in line: String, in prefix: String) String {
+    match string.strip_prefix(line, prefix) {
+        case Some(rest) {
+            let trimmed = trim_ws(rest);
+            let n = trimmed.len();
+            mut end = 0;
+            while end < n {
+                let b = trimmed.byte_at(end);
+                let is_alnum = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+                if !is_alnum {
+                    return trimmed.slice(Span.new(0, end));
+                }
+                end += 1;
+            }
+            return trimmed;
+        }
+        case None {
+            return "";
+        }
+    }
+}
+
+fun extract_impl_target(in line: String) String {
+    let rest = match string.strip_prefix(line, "impl ") {
+        case Some(r) { trim_ws(r) }
+        case None {
+            match string.strip_prefix(line, "impl<") {
+                case Some(g) {
+                    match string.index_of(g, ">") {
+                        case Some(gt) {
+                            trim_ws(g.slice(Span.new(gt + 1, g.len() - gt - 1)))
+                        }
+                        case None { g }
+                    }
+                }
+                case None { "" }
+            }
+        }
+    };
+    let n = rest.len();
+    mut end = 0;
+    while end < n {
+        let b = rest.byte_at(end);
+        let is_ident = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95;
+        if !is_ident {
+            return rest.slice(Span.new(0, end));
+        }
+        end += 1;
+    }
+    return rest;
+}
+
+fun parse_module(in name: String, in source: String) ModuleDoc {
+    let all_lines = string.lines(source);
+    let total = all_lines.len();
+
+    mut summary_lines = List<String>.new();
+    mut structs = List<TypeDoc>.new();
+    mut enums = List<TypeDoc>.new();
+    mut traits = List<TypeDoc>.new();
+    mut functions = List<FuncDoc>.new();
+    mut methods = List<MethodDoc>.new();
+
+    mut pending_docs = List<String>.new();
+    mut at_file_top = true;
+    mut brace_depth = 0;
+    mut in_block_kind = "";
+    mut active_impl_owner = "";
+    mut active_type_idx = -1;
+
+    mut i = 0;
+    while i < total {
+        let trimmed = trim_ws(all_lines[i]);
+
+        if trimmed.len() == 0 {
+            if at_file_top && summary_lines.len() > 0 {
+                at_file_top = false;
+            }
+            pending_docs = List<String>.new();
+            i += 1;
+            continue;
+        }
+
+        // Comment line
+        match string.strip_prefix(trimmed, "//") {
+            case Some(comment_body) {
+                let clean = trim_ws(comment_body);
+                if at_file_top && brace_depth == 0 {
+                    summary_lines.push(move clean);
+                } else {
+                    pending_docs.push(move clean);
+                }
+                i += 1;
+                continue;
+            }
+            case None {
+            }
+        }
+
+        at_file_top = false;
+
+        if brace_depth == 0 {
+            let doc_text = string.join(pending_docs, " ");
+            if trimmed.starts_with("struct ") {
+                let sname = extract_ident_after(trimmed, "struct ");
+                if sname.len() > 0 {
+                    structs.push(TypeDoc {
+                        name: sname,
+                        kind: "struct".clone(),
+                        doc: doc_text,
+                        members: List<String>.new(),
+                    });
+                    active_type_idx = structs.len() - 1;
+                    in_block_kind = "struct".clone();
+                }
+            } else if trimmed.starts_with("enum ") {
+                let ename = extract_ident_after(trimmed, "enum ");
+                if ename.len() > 0 {
+                    enums.push(TypeDoc {
+                        name: ename,
+                        kind: "enum".clone(),
+                        doc: doc_text,
+                        members: List<String>.new(),
+                    });
+                    active_type_idx = enums.len() - 1;
+                    in_block_kind = "enum".clone();
+                }
+            } else if trimmed.starts_with("trait ") {
+                let tname = extract_ident_after(trimmed, "trait ");
+                if tname.len() > 0 {
+                    traits.push(TypeDoc {
+                        name: tname,
+                        kind: "trait".clone(),
+                        doc: doc_text,
+                        members: List<String>.new(),
+                    });
+                    active_type_idx = traits.len() - 1;
+                    in_block_kind = "trait".clone();
+                }
+            } else if trimmed.starts_with("impl ") || trimmed.starts_with("impl<") {
+                active_impl_owner = extract_impl_target(trimmed);
+                in_block_kind = "impl".clone();
+            } else if trimmed.starts_with("fun ") || trimmed.starts_with("task fun ") {
+                functions.push(FuncDoc {
+                    signature: clean_signature(trimmed),
+                    doc: doc_text,
+                });
+            }
+            pending_docs = List<String>.new();
+        } else if brace_depth == 1 {
+            if in_block_kind == "impl" && (trimmed.starts_with("fun ") || trimmed.starts_with("task fun ")) {
+                let doc_text = string.join(pending_docs, " ");
+                methods.push(MethodDoc {
+                    owner: active_impl_owner.clone(),
+                    signature: clean_signature(trimmed),
+                    doc: doc_text,
+                });
+                pending_docs = List<String>.new();
+            } else if in_block_kind == "struct" && trimmed != `}` && active_type_idx >= 0 {
+                let field_clean = match string.strip_suffix(trimmed, ",") {
+                    case Some(f) { trim_ws(f) }
+                    case None { trimmed.clone() }
+                };
+                if field_clean.len() > 0 {
+                    structs[active_type_idx].members.push(move field_clean);
+                }
+            } else if in_block_kind == "enum" && trimmed != `}` && active_type_idx >= 0 {
+                let var_clean = match string.strip_suffix(trimmed, ",") {
+                    case Some(v) { trim_ws(v) }
+                    case None { trimmed.clone() }
+                };
+                if var_clean.len() > 0 {
+                    enums[active_type_idx].members.push(move var_clean);
+                }
+            } else if in_block_kind == "trait" && trimmed != `}` && active_type_idx >= 0 {
+                let sig_clean = match string.strip_suffix(trimmed, ";") {
+                    case Some(s) { trim_ws(s) }
+                    case None { clean_signature(trimmed) }
+                };
+                if sig_clean.len() > 0 {
+                    traits[active_type_idx].members.push(move sig_clean);
+                }
+            }
+        }
+
+        // Update brace depth outside string literals.
+        let line_len = trimmed.len();
+        mut j = 0;
+        mut in_str = false;
+        mut escaped = false;
+        while j < line_len {
+            let ch = trimmed.byte_at(j);
+            if escaped {
+                escaped = false;
+            } else if in_str {
+                if ch == 92 {
+                    escaped = true;
+                } else if ch == 34 {
+                    in_str = false;
+                }
+            } else {
+                if ch == 34 {
+                    in_str = true;
+                } else if ch == 47 && (j + 1) < line_len && trimmed.byte_at(j + 1) == 47 {
+                    j = line_len;
+                } else if ch == 123 {
+                    brace_depth += 1;
+                } else if ch == 125 {
+                    if brace_depth > 0 {
+                        brace_depth -= 1;
+                    }
+                }
+            }
+            j += 1;
+        }
+
+        if brace_depth == 0 {
+            in_block_kind = "".clone();
+            active_impl_owner = "".clone();
+            active_type_idx = -1;
+        }
+
+        i += 1;
+    }
+
+    return ModuleDoc {
+        name: name.clone(),
+        summary: string.join(summary_lines, " "),
+        structs: move structs,
+        enums: move enums,
+        traits: move traits,
+        functions: move functions,
+        methods: move methods,
+    };
+}

@@ -1,0 +1,214 @@
+enum TokKind {
+    KwFun,
+    KwLet,
+    KwMut,
+    KwIf,
+    KwElse,
+    KwWhile,
+    KwReturn,
+    KwPrint,
+    Ident,
+    IntLit,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Assign,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eof,
+}
+
+struct Token {
+    kind: TokKind,
+    text: String,
+    line: Int,
+    col: Int,
+}
+
+fun is_alpha(b: Int) Bool {
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+}
+
+fun is_digit(b: Int) Bool {
+    return b >= 48 && b <= 57;
+}
+
+fun is_alnum(b: Int) Bool {
+    return is_alpha(b) || is_digit(b);
+}
+
+fun keyword_kind(in word: String) TokKind {
+    if word == "fun" {
+        return TokKind.KwFun;
+    }
+    if word == "let" {
+        return TokKind.KwLet;
+    }
+    if word == "mut" {
+        return TokKind.KwMut;
+    }
+    if word == "if" {
+        return TokKind.KwIf;
+    }
+    if word == "else" {
+        return TokKind.KwElse;
+    }
+    if word == "while" {
+        return TokKind.KwWhile;
+    }
+    if word == "return" {
+        return TokKind.KwReturn;
+    }
+    if word == "print" {
+        return TokKind.KwPrint;
+    }
+    return TokKind.Ident;
+}
+
+fun tokenize(in src: String) Result<List<Token>, String> {
+    mut tokens: List<Token> = List.new();
+    let n = src.len();
+    mut i = 0;
+    mut line = 1;
+    mut col = 1;
+
+    while i < n {
+        let b = src.byte_at(i);
+        // Whitespace: space (32), tab (9), CR (13), LF (10)
+        if b == 32 || b == 9 || b == 13 {
+            i += 1;
+            col += 1;
+            continue;
+        }
+        if b == 10 {
+            i += 1;
+            line += 1;
+            col = 1;
+            continue;
+        }
+        // Line comment `//`
+        if b == 47 && i + 1 < n && src.byte_at(i + 1) == 47 {
+            i += 2;
+            col += 2;
+            while i < n && src.byte_at(i) != 10 {
+                i += 1;
+                col += 1;
+            }
+            continue;
+        }
+
+        let start_col = col;
+        if is_alpha(b) {
+            let start = i;
+            while i < n && is_alnum(src.byte_at(i)) {
+                i += 1;
+                col += 1;
+            }
+            let word = src.slice(Span.new(start, i - start));
+            let kind = keyword_kind(word);
+            tokens.push(Token {
+                kind: kind,
+                text: move word,
+                line: line,
+                col: start_col,
+            });
+            continue;
+        }
+        if is_digit(b) {
+            let start = i;
+            while i < n && is_digit(src.byte_at(i)) {
+                i += 1;
+                col += 1;
+            }
+            let num = src.slice(Span.new(start, i - start));
+            tokens.push(Token {
+                kind: TokKind.IntLit,
+                text: move num,
+                line: line,
+                col: start_col,
+            });
+            continue;
+        }
+
+        // Two-character operators
+        if i + 1 < n {
+            let next = src.byte_at(i + 1);
+            if b == 61 && next == 61 {
+                tokens.push(Token { kind: TokKind.EqEq, text: "==".clone(), line: line, col: start_col });
+                i += 2;
+                col += 2;
+                continue;
+            }
+            if b == 33 && next == 61 {
+                tokens.push(Token { kind: TokKind.BangEq, text: "!=".clone(), line: line, col: start_col });
+                i += 2;
+                col += 2;
+                continue;
+            }
+            if b == 60 && next == 61 {
+                tokens.push(Token { kind: TokKind.Le, text: "<=".clone(), line: line, col: start_col });
+                i += 2;
+                col += 2;
+                continue;
+            }
+            if b == 62 && next == 61 {
+                tokens.push(Token { kind: TokKind.Ge, text: ">=".clone(), line: line, col: start_col });
+                i += 2;
+                col += 2;
+                continue;
+            }
+        }
+
+        // Single-character punctuation/operators
+        if b == 40 {
+            tokens.push(Token { kind: TokKind.LParen, text: "(".clone(), line: line, col: start_col });
+        } else if b == 41 {
+            tokens.push(Token { kind: TokKind.RParen, text: ")".clone(), line: line, col: start_col });
+        } else if b == 123 {
+            tokens.push(Token { kind: TokKind.LBrace, text: "{{".clone(), line: line, col: start_col });
+        } else if b == 125 {
+            tokens.push(Token { kind: TokKind.RBrace, text: "}}".clone(), line: line, col: start_col });
+        } else if b == 44 {
+            tokens.push(Token { kind: TokKind.Comma, text: ",".clone(), line: line, col: start_col });
+        } else if b == 59 {
+            tokens.push(Token { kind: TokKind.Semi, text: ";".clone(), line: line, col: start_col });
+        } else if b == 43 {
+            tokens.push(Token { kind: TokKind.Plus, text: "+".clone(), line: line, col: start_col });
+        } else if b == 45 {
+            tokens.push(Token { kind: TokKind.Minus, text: "-".clone(), line: line, col: start_col });
+        } else if b == 42 {
+            tokens.push(Token { kind: TokKind.Star, text: "*".clone(), line: line, col: start_col });
+        } else if b == 47 {
+            tokens.push(Token { kind: TokKind.Slash, text: "/".clone(), line: line, col: start_col });
+        } else if b == 61 {
+            tokens.push(Token { kind: TokKind.Assign, text: "=".clone(), line: line, col: start_col });
+        } else if b == 60 {
+            tokens.push(Token { kind: TokKind.Lt, text: "<".clone(), line: line, col: start_col });
+        } else if b == 62 {
+            tokens.push(Token { kind: TokKind.Gt, text: ">".clone(), line: line, col: start_col });
+        } else {
+            return Err("line {line}, col {start_col}: unexpected byte {b}");
+        }
+        i += 1;
+        col += 1;
+    }
+
+    tokens.push(Token {
+        kind: TokKind.Eof,
+        text: "".clone(),
+        line: line,
+        col: col,
+    });
+    return Ok(move tokens);
+}

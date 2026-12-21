@@ -1,0 +1,203 @@
+// Flagship v0.2.0 Showcase: Declarative [c_deps] + Pool/Map + Scoped `with mut` + Typed JSON + HTTP.
+import "std/http" { Header, Request, Response };
+import "std/json";
+import "std/bytes" { StrView };
+
+extern fun fastcodec_fnv1a64(s: Ptr) Int;
+extern fun fastcodec_checksum(s: Ptr, len: Int) Int;
+
+fun hash_key(in key: String) Int {
+    mut h = 0;
+    key.with_cstr(fun(p) {
+        unsafe {
+            h = fastcodec_fnv1a64(p);
+        }
+    });
+    return h;
+}
+
+fun value_checksum(in val: String) Int {
+    mut c = 0;
+    let n = val.len();
+    val.with_cstr(fun(p) {
+        unsafe {
+            c = fastcodec_checksum(p, n);
+        }
+    });
+    return c;
+}
+
+struct Entry {
+    key: String,
+    value: String,
+    key_hash: Int,
+    checksum: Int,
+    reads: Int,
+}
+
+struct PutPayload {
+    key: String,
+    value: String,
+}
+
+struct StatsResponse {
+    total_keys: Int,
+    total_reads: Int,
+}
+
+struct CacheEngine {
+    entries: Pool<Entry>,
+    index: Map<String, Handle<Entry>>,
+    total_reads: Int,
+}
+
+impl CacheEngine {
+    fun new() CacheEngine {
+        return CacheEngine {
+            entries: Pool<Entry>.new(),
+            index: Map<String, Handle<Entry>>.new(),
+            total_reads: 0,
+        };
+    }
+
+    fun put(mut self, in key: String, in value: String) Int {
+        let kh = hash_key(key);
+        let cs = value_checksum(value);
+        match self.index.try_get(key) {
+            case Some(h) {
+                with mut e = self.entries[h] {
+                    e.value = value.clone();
+                    e.checksum = cs;
+                }
+            }
+            case None {
+                let h = self.entries.insert(Entry {
+                    key: key.clone(),
+                    value: value.clone(),
+                    key_hash: kh,
+                    checksum: cs,
+                    reads: 0,
+                });
+                self.index.insert(key.clone(), h);
+            }
+        }
+        return cs;
+    }
+
+    fun get(mut self, in key: String) Option<String> {
+        let h = self.index.try_get(key)?;
+        mut out = "";
+        with mut e = self.entries[h] {
+            e.reads += 1;
+            out = e.value.clone();
+        }
+        self.total_reads += 1;
+        return Some(out);
+    }
+
+    fun handle_http(mut self, in req: Request) Response {
+        let path_view = StrView.from_copy(req.path);
+        if req.method == "GET" && path_view.eq_str("/stats") {
+            let body = json.encode(StatsResponse {
+                total_keys: self.entries.len(),
+                total_reads: self.total_reads,
+            });
+            return Response.json(200, body);
+        }
+        if req.method == "POST" && path_view.eq_str("/put") {
+            match json.decode<PutPayload>(req.body) {
+                case Ok(payload) {
+                    let cs = self.put(payload.key, payload.value);
+                    return Response.json(200, "{{\"ok\":true,\"checksum\":{cs}}}");
+                }
+                case Err(e) {
+                    return Response.json(400, "{{\"error\":\"{e}\"}}");
+                }
+            }
+        }
+        if req.method == "GET" && path_view.starts_with("/get/") {
+            let key = path_view.slice(5, path_view.len() - 5).to_string();
+            match self.get(key) {
+                case Some(v) {
+                    return Response.json(200, "{{\"found\":true,\"value\":\"{v}\"}}");
+                }
+                case None {
+                    return Response.json(404, "{{\"found\":false}}");
+                }
+            }
+        }
+        return Response.text(404, "not found");
+    }
+}
+
+fun main() {
+    mut cache = CacheEngine.new();
+    let cs = cache.put("session:42", "active_user_payload_over_23_bytes");
+    let val = cache.get("session:42") ?? "missing";
+    let stats = json.encode(StatsResponse {
+        total_keys: cache.entries.len(),
+        total_reads: cache.total_reads,
+    });
+    println("stored checksum={cs}, value={val}");
+    println("stats={stats}");
+}
+
+test "c_deps fastcodec hash and checksum via FFI" {
+    let h1 = hash_key("alpha");
+    let h2 = hash_key("alpha");
+    let h3 = hash_key("beta");
+    assert(h1 != 0);
+    assert_eq(h1, h2);
+    assert(h1 != h3);
+    assert(value_checksum("hello_noor_c_deps_payload") > 0);
+}
+
+test "cache engine put, get, scoped with mut, and HTTP JSON dispatch" {
+    mut cache = CacheEngine.new();
+    let put_req = Request {
+        method: "POST",
+        target: "/put",
+        path: "/put",
+        query: "",
+        version: "HTTP/1.1",
+        headers: List<Header>.new(),
+        body: "{{\"key\":\"user:1\",\"value\":\"ada_lovelace_long_value_string\"}}",
+    };
+    let put_res = cache.handle_http(put_req);
+    assert_eq(put_res.status, 200);
+    assert(put_res.body.contains("\"ok\":true"));
+
+    let get_req = Request {
+        method: "GET",
+        target: "/get/user:1",
+        path: "/get/user:1",
+        query: "",
+        version: "HTTP/1.1",
+        headers: List<Header>.new(),
+        body: "",
+    };
+    let get_res = cache.handle_http(get_req);
+    assert_eq(get_res.status, 200);
+    assert(get_res.body.contains("ada_lovelace_long_value_string"));
+
+    let stats_req = Request {
+        method: "GET",
+        target: "/stats",
+        path: "/stats",
+        query: "",
+        version: "HTTP/1.1",
+        headers: List<Header>.new(),
+        body: "",
+    };
+    let stats_res = cache.handle_http(stats_req);
+    assert_eq(stats_res.status, 200);
+    match json.decode<StatsResponse>(stats_res.body) {
+        case Ok(st) {
+            assert_eq(st.total_keys, 1);
+            assert_eq(st.total_reads, 1);
+        }
+        case Err(e) {
+            let _ = e; assert(false);
+        }
+    }
+}

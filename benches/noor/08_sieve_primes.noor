@@ -1,0 +1,36 @@
+fun main() {
+    let n = 20000000;
+    mut is_prime = List<Bool>.new();
+    mut i = 0;
+    while i <= n {
+        is_prime.push(true);
+        i += 1;
+    }
+    is_prime[0] = false;
+    is_prime[1] = false;
+
+    mut p = 2;
+    while p * p <= n {
+        if is_prime[p] {
+            mut m = p * p;
+            while m <= n {
+                is_prime[m] = false;
+                m += p;
+            }
+        }
+        p += 1;
+    }
+
+    mut count = 0;
+    mut sum = 0;
+    mut k = 2;
+    while k <= n {
+        if is_prime[k] {
+            count += 1;
+            sum += k;
+        }
+        k += 1;
+    }
+    println(count);
+    println(sum);
+}

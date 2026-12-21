@@ -1,0 +1,125 @@
+// Markdown renderer for extracted Noor ModuleDoc structures.
+import "std/string" { StringBuilder };
+import "./parser" { FuncDoc, MethodDoc, ModuleDoc, TypeDoc };
+
+fun render_methods_for(mut sb: StringBuilder, in owner: String, in methods: List<MethodDoc>) {
+    mut found = false;
+    mut i = 0;
+    while i < methods.len() {
+        if methods[i].owner == owner {
+            if !found {
+                sb.push_line("");
+                sb.push_line("**Methods:**");
+                found = true;
+            }
+            if methods[i].doc.len() > 0 {
+                sb.push_line("- `" + methods[i].signature + "` — " + methods[i].doc);
+            } else {
+                sb.push_line("- `" + methods[i].signature + "`");
+            }
+        }
+        i += 1;
+    }
+}
+
+fun render_markdown(in doc: ModuleDoc) String {
+    mut sb = StringBuilder.new();
+    sb.push_line("# Module `" + doc.name + "`");
+    if doc.summary.len() > 0 {
+        sb.push_line("");
+        sb.push_line(doc.summary);
+    }
+
+    sb.push_line("");
+    sb.push_str("Summary: ");
+    sb.push_int(doc.structs.len());
+    sb.push_str(" struct(s), ");
+    sb.push_int(doc.enums.len());
+    sb.push_str(" enum(s), ");
+    sb.push_int(doc.traits.len());
+    sb.push_str(" trait(s), ");
+    sb.push_int(doc.methods.len());
+    sb.push_str(" method(s), ");
+    sb.push_int(doc.functions.len());
+    sb.push_line(" function(s).");
+
+    if doc.traits.len() > 0 {
+        sb.push_line("");
+        sb.push_line("## Traits");
+        mut i = 0;
+        while i < doc.traits.len() {
+            sb.push_line("");
+            sb.push_line("### `trait " + doc.traits[i].name + "`");
+            if doc.traits[i].doc.len() > 0 {
+                sb.push_line(doc.traits[i].doc);
+            }
+            mut m = 0;
+            while m < doc.traits[i].members.len() {
+                sb.push_line("- `" + doc.traits[i].members[m] + "`");
+                m += 1;
+            }
+            i += 1;
+        }
+    }
+
+    if doc.structs.len() > 0 {
+        sb.push_line("");
+        sb.push_line("## Structs");
+        mut i = 0;
+        while i < doc.structs.len() {
+            sb.push_line("");
+            sb.push_line("### `struct " + doc.structs[i].name + "`");
+            if doc.structs[i].doc.len() > 0 {
+                sb.push_line(doc.structs[i].doc);
+            }
+            if doc.structs[i].members.len() > 0 {
+                sb.push_line("");
+                sb.push_line("**Fields:**");
+                mut m = 0;
+                while m < doc.structs[i].members.len() {
+                    sb.push_line("- `" + doc.structs[i].members[m] + "`");
+                    m += 1;
+                }
+            }
+            render_methods_for(mut sb, doc.structs[i].name, doc.methods);
+            i += 1;
+        }
+    }
+
+    if doc.enums.len() > 0 {
+        sb.push_line("");
+        sb.push_line("## Enums");
+        mut i = 0;
+        while i < doc.enums.len() {
+            sb.push_line("");
+            sb.push_line("### `enum " + doc.enums[i].name + "`");
+            if doc.enums[i].doc.len() > 0 {
+                sb.push_line(doc.enums[i].doc);
+            }
+            mut m = 0;
+            while m < doc.enums[i].members.len() {
+                sb.push_line("- `" + doc.enums[i].members[m] + "`");
+                m += 1;
+            }
+            render_methods_for(mut sb, doc.enums[i].name, doc.methods);
+            i += 1;
+        }
+    }
+
+    if doc.functions.len() > 0 {
+        sb.push_line("");
+        sb.push_line("## Functions");
+        sb.push_line("");
+        mut i = 0;
+        while i < doc.functions.len() {
+            if doc.functions[i].doc.len() > 0 {
+                sb.push_line("- `" + doc.functions[i].signature + "` — " + doc.functions[i].doc);
+            } else {
+                sb.push_line("- `" + doc.functions[i].signature + "`");
+            }
+            i += 1;
+        }
+    }
+
+    return sb.finish();
+}

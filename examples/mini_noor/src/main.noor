@@ -1,0 +1,102 @@
+import "std/fs";
+import "std/io";
+import "std/path";
+import "std/env";
+import "std/process";
+import "./lexer.noor";
+import "./parser.noor";
+import "./codegen.noor";
+
+fun sample_program() String {
+    return `// Mini-Noor sample: recursive fibonacci + iterative factorial
+fun fib(n) {
+    if n <= 1 {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+
+fun fact(n) {
+    mut acc = 1;
+    mut i = 2;
+    while i <= n {
+        acc = acc * i;
+        i = i + 1;
+    }
+    return acc;
+}
+
+fun main() {
+    print(fib(10));
+    print(fact(6));
+    return 0;
+}
+`;
+}
+
+fun compile_to_c(in src: String) Result<String, String> {
+    let tokens = lexer.tokenize(src)?;
+    let prog = parser.parse(move tokens)?;
+    return Ok(codegen.emit_c(prog));
+}
+
+fun main() Int {
+    let c_code = match compile_to_c(sample_program()) {
+        case Ok(c) { move c }
+        case Err(e) {
+            io.eprintln("compile error: {e}");
+            return 1;
+        }
+    };
+    io.print(c_code);
+    return 0;
+}
+
+test "mini_noor compiles recursive fib and iterative fact to native C binary and runs it" {
+    let c_code = match compile_to_c(sample_program()) {
+        case Ok(c) { move c }
+        case Err(e) {
+            assert(false);
+            "".clone()
+        }
+    };
+    let tmp = env.temp_dir();
+    let c_path = path.join(tmp, "mini_noor_test.c");
+    let bin_path = path.join(tmp, "mini_noor_test_bin");
+
+    let _ = write_file(c_path, c_code);
+
+    mut cc_cmd = process.Command.new("gcc");
+    cc_cmd = cc_cmd.arg("-O2");
+    cc_cmd = cc_cmd.arg("-Wall");
+    cc_cmd = cc_cmd.arg("-Wextra");
+    cc_cmd = cc_cmd.arg("-Werror");
+    cc_cmd = cc_cmd.arg(c_path);
+    cc_cmd = cc_cmd.arg("-o");
+    cc_cmd = cc_cmd.arg(bin_path);
+
+    let cc_out = match cc_cmd.output() {
+        case Ok(o) { move o }
+        case Err(e) {
+            io.eprintln("gcc failed: {e}");
+            assert(false);
+            return;
+        }
+    };
+    assert_eq(cc_out.status, 0);
+
+    let run_cmd = process.Command.new(bin_path);
+    let run_out = match run_cmd.output() {
+        case Ok(o) { move o }
+        case Err(e) {
+            io.eprintln("binary failed: {e}");
+            assert(false);
+            return;
+        }
+    };
+    assert_eq(run_out.status, 0);
+    assert_eq(run_out.stdout, "55\n720\n");
+
+    let _ = fs.remove_file(c_path);
+    let _ = fs.remove_file(bin_path);
+}

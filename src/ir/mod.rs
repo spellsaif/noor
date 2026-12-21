@@ -9,10 +9,11 @@ use drops::*;
 use lower::*;
 
 use crate::ast::{AssignOp, BinaryOp, ParamMode, Span, UnaryOp};
+pub use crate::typecheck::BuiltinOp;
 use crate::typecheck::{
-    ArenaRefId, CallbackSig, ChannelId, EnumId, ExternAbiType, FutureId, HandleId, ListId, MapId,
+    ArenaRefId, BoxClosureId, CallbackSig, ChannelId, DynTraitId, EnumId, ExternAbiType, FutureId, HandleId, ListId, MapId,
     MonoArenaRefDef, MonoChannelDef, MonoEnumDef, MonoFutureDef, MonoHandleDef, MonoListDef,
-    MonoMapDef, MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef,
+    MonoBoxClosureDef, MonoDynTraitDef, MonoMapDef, MonoMutexDef, MonoPoolDef, MonoReceiverDef, MonoRwLockDef, MonoSenderDef, MonoVTableDef,
     MonoSharedDef, MonoStructDef, MonoThreadDef, MonoWeakDef, MutexId, PoolId, ReceiverId,
     RwLockId, SenderId,
     SharedId, StructId, ThreadId, Type, TypeDecl, TypedCallArg, TypedExpr, TypedExprKind,
@@ -49,11 +50,29 @@ pub struct IrProgram {
     pub senders: Vec<MonoSenderDef>,
     pub receivers: Vec<MonoReceiverDef>,
     pub futures: Vec<MonoFutureDef>,
+    pub dyn_traits: Vec<MonoDynTraitDef>,
+    pub vtables: Vec<MonoVTableDef>,
+    pub box_closures: Vec<MonoBoxClosureDef>,
     pub decl_order: Vec<TypeDecl>,
     pub callbacks: Vec<IrLiftedCallback>,
     pub lifted_threads: Vec<IrLiftedThread>,
     pub lifted_scope_spawns: Vec<IrLiftedScopeSpawn>,
+    pub lifted_closures: Vec<IrLiftedClosure>,
     pub functions: Vec<IrFunction>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrLiftedClosure {
+    pub id: usize,
+    pub closure_id: BoxClosureId,
+    pub fn_c_name: String,
+    pub drop_c_name: String,
+    pub env_c_type: String,
+    pub params: Vec<IrParam>,
+    pub return_type: Type,
+    pub captures: Vec<(String, String, Type)>, // (local_c_name, field_name, ty)
+    pub body: Vec<IrStmt>,
+    pub param_drop_flags: Vec<(FlagKey, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -339,13 +358,6 @@ pub enum IrExprKind {
         op: BinaryOp,
         right: Box<IrExpr>,
     },
-    StringConcat {
-        left: Box<IrExpr>,
-        right: Box<IrExpr>,
-    },
-    StringLen {
-        expr: Box<IrExpr>,
-    },
     ListLen {
         expr: Box<IrExpr>,
     },
@@ -387,61 +399,6 @@ pub enum IrExprKind {
         mid: Box<IrExpr>,
         list_ty: Type,
         callback: Box<IrCallArg>,
-    },
-    SpanNew {
-        start: Box<IrExpr>,
-        len: Box<IrExpr>,
-    },
-    SpanStart {
-        expr: Box<IrExpr>,
-    },
-    SpanLen {
-        expr: Box<IrExpr>,
-    },
-    StringSlice {
-        s: Box<IrExpr>,
-        span: Box<IrExpr>,
-    },
-    StringTrySlice {
-        s: Box<IrExpr>,
-        span: Box<IrExpr>,
-        option_enum: EnumId,
-    },
-    StringContains {
-        s: Box<IrExpr>,
-        arg: Box<IrExpr>,
-    },
-    StringStartsWith {
-        s: Box<IrExpr>,
-        arg: Box<IrExpr>,
-    },
-    StringCompare {
-        s: Box<IrExpr>,
-        arg: Box<IrExpr>,
-    },
-    StringEndsWith {
-        s: Box<IrExpr>,
-        arg: Box<IrExpr>,
-    },
-    StringTrim {
-        s: Box<IrExpr>,
-    },
-    StringSplit {
-        s: Box<IrExpr>,
-        arg: Box<IrExpr>,
-        list_id: ListId,
-    },
-    ArenaNew,
-    ArenaAllocStr {
-        arena: Box<IrExpr>,
-        s: Box<IrExpr>,
-    },
-    ArenaSlice {
-        arena: Box<IrExpr>,
-        span: Box<IrExpr>,
-    },
-    ArenaBytesUsed {
-        arena: Box<IrExpr>,
     },
     ArenaAlloc {
         arena: Box<IrExpr>,
@@ -675,101 +632,15 @@ pub enum IrExprKind {
         cond: Box<IrExpr>,
         msg: String,
     },
-    StringByteAt {
-        s: Box<IrExpr>,
-        index: Box<IrExpr>,
-    },
     StringWithCstr {
         s: Box<IrExpr>,
         callback: Box<IrCallArg>,
-    },
-    PtrNull,
-    PtrIsNull {
-        ptr: Box<IrExpr>,
-    },
-    PtrOffset {
-        ptr: Box<IrExpr>,
-        bytes: Box<IrExpr>,
-    },
-    PtrReadByte {
-        ptr: Box<IrExpr>,
-    },
-    PtrWriteByte {
-        ptr: Box<IrExpr>,
-        byte: Box<IrExpr>,
-    },
-    PtrReadInt {
-        ptr: Box<IrExpr>,
-    },
-    PtrWriteInt {
-        ptr: Box<IrExpr>,
-        val: Box<IrExpr>,
-    },
-    PtrToString {
-        ptr: Box<IrExpr>,
-    },
-    PtrToStringLen {
-        ptr: Box<IrExpr>,
-        len: Box<IrExpr>,
-    },
-    IntToString {
-        expr: Box<IrExpr>,
-    },
-    UIntToString {
-        expr: Box<IrExpr>,
-    },
-    FloatToString {
-        expr: Box<IrExpr>,
-    },
-    BoolToString {
-        expr: Box<IrExpr>,
-    },
-    StringFromByte {
-        byte: Box<IrExpr>,
     },
     ExternCall {
         name: String,
         args: Vec<IrExpr>,
         arg_abis: Vec<ExternAbiType>,
         ret_abi: ExternAbiType,
-    },
-    FileOpen {
-        path: Box<IrExpr>,
-        mode: Box<IrExpr>,
-        result_enum: EnumId,
-    },
-    FileReadAll {
-        file: Box<IrExpr>,
-    },
-    FileReadLine {
-        file: Box<IrExpr>,
-        option_enum: EnumId,
-    },
-    FileWriteStr {
-        file: Box<IrExpr>,
-        s: Box<IrExpr>,
-        result_enum: EnumId,
-    },
-    FileFlush {
-        file: Box<IrExpr>,
-    },
-    FileClose {
-        file: Box<IrExpr>,
-    },
-    ReadFile {
-        path: Box<IrExpr>,
-        result_enum: EnumId,
-    },
-    WriteFile {
-        path: Box<IrExpr>,
-        contents: Box<IrExpr>,
-        result_enum: EnumId,
-    },
-    StdinReadLine {
-        option_enum: EnumId,
-    },
-    ProgramArgs {
-        list_id: ListId,
     },
     EnumVariantTagIs {
         expr: Box<IrExpr>,
@@ -813,51 +684,35 @@ pub enum IrExprKind {
         future: Box<IrExpr>,
         future_id: FutureId,
     },
-    AtomicIntNew {
-        val: Box<IrExpr>,
+    BuiltinCall {
+        op: BuiltinOp,
+        args: Vec<IrExpr>,
     },
-    AtomicIntLoad {
-        atom: Box<IrExpr>,
+    DynCoerce {
+        dyn_id: DynTraitId,
+        vtable_idx: usize,
+        expr: Box<IrExpr>,
     },
-    AtomicIntStore {
-        atom: Box<IrExpr>,
-        val: Box<IrExpr>,
+    BoxDynNew {
+        dyn_id: DynTraitId,
+        vtable_idx: usize,
+        expr: Box<IrExpr>,
     },
-    AtomicIntSwap {
-        atom: Box<IrExpr>,
-        val: Box<IrExpr>,
+    DynMethodCall {
+        dyn_id: DynTraitId,
+        method_idx: usize,
+        receiver: Box<IrExpr>,
+        args: Vec<IrCallArg>,
     },
-    AtomicIntFetchAdd {
-        atom: Box<IrExpr>,
-        delta: Box<IrExpr>,
+    ClosureNew {
+        lifted_id: usize,
+        closure_id: BoxClosureId,
+        captures: Vec<IrThreadCaptureArg>,
     },
-    AtomicIntFetchSub {
-        atom: Box<IrExpr>,
-        delta: Box<IrExpr>,
-    },
-    AtomicIntCmpExch {
-        atom: Box<IrExpr>,
-        expected: Box<IrExpr>,
-        desired: Box<IrExpr>,
-    },
-    AtomicBoolNew {
-        val: Box<IrExpr>,
-    },
-    AtomicBoolLoad {
-        atom: Box<IrExpr>,
-    },
-    AtomicBoolStore {
-        atom: Box<IrExpr>,
-        val: Box<IrExpr>,
-    },
-    AtomicBoolSwap {
-        atom: Box<IrExpr>,
-        val: Box<IrExpr>,
-    },
-    AtomicBoolCmpExch {
-        atom: Box<IrExpr>,
-        expected: Box<IrExpr>,
-        desired: Box<IrExpr>,
+    ClosureCall {
+        callee: Box<IrExpr>,
+        closure_id: BoxClosureId,
+        args: Vec<IrCallArg>,
     },
 }
 
@@ -898,6 +753,8 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
     let mut next_thread_id = 0usize;
     let mut lifted_scope_spawns = Vec::new();
     let mut next_scope_spawn_id = 0usize;
+    let mut lifted_closures = Vec::new();
+    let mut next_closure_id = 0usize;
     let mut futures = program.futures.clone();
     let mut extra_functions = Vec::new();
     let mut ir_functions = Vec::with_capacity(program.functions.len());
@@ -914,13 +771,17 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
             &mut next_thread_id,
             &mut lifted_scope_spawns,
             &mut next_scope_spawn_id,
-        )?);
+            &mut lifted_closures,
+            &mut next_closure_id,
+        )
+        .map_err(|e| attach_ir_module_file(&program.module_files, &func.name, e))?);
     }
     ir_functions.extend(extra_functions);
 
     callbacks.sort_by_key(|c| c.id);
     lifted_threads.sort_by_key(|t| t.id);
     lifted_scope_spawns.sort_by_key(|s| s.id);
+    lifted_closures.sort_by_key(|c| c.id);
     let ir_program = IrProgram {
         source_file: None,
         externs: program.externs.clone(),
@@ -940,10 +801,14 @@ pub fn lower_and_check(program: &TypedProgram) -> Result<IrProgram, String> {
         senders: program.senders.clone(),
         receivers: program.receivers.clone(),
         futures,
+        dyn_traits: program.dyn_traits.clone(),
+        vtables: program.vtables.clone(),
+        box_closures: program.box_closures.clone(),
         decl_order: program.decl_order.clone(),
         callbacks,
         lifted_threads,
         lifted_scope_spawns,
+        lifted_closures,
         functions: ir_functions,
     };
     verify::verify(&ir_program)?;
@@ -963,6 +828,8 @@ pub(super) fn lower_function(
     next_thread_id: &mut usize,
     lifted_scope_spawns_out: &mut Vec<IrLiftedScopeSpawn>,
     next_scope_spawn_id: &mut usize,
+    lifted_closures_out: &mut Vec<IrLiftedClosure>,
+    next_closure_id: &mut usize,
 ) -> Result<IrFunction, String> {
     let mut ctx = LowerCtx {
         func_name: &func.name,
@@ -976,6 +843,8 @@ pub(super) fn lower_function(
         next_thread_id,
         lifted_scope_spawns_out,
         next_scope_spawn_id,
+        lifted_closures_out,
+        next_closure_id,
         callback_params: HashMap::new(),
         locals: Vec::new(),
         used_c_names: HashSet::new(),
@@ -1070,6 +939,27 @@ pub(super) fn lower_function(
     })
 }
 
+
+fn attach_ir_module_file(module_files: &[String], func_name: &str, err: String) -> String {
+    if !err.starts_with("line ") {
+        return err;
+    }
+    let Some(rest) = func_name.strip_prefix("__noor_m") else {
+        return err;
+    };
+    let Some((idx_str, _)) = rest.split_once('_') else {
+        return err;
+    };
+    let Ok(idx) = idx_str.parse::<usize>() else {
+        return err;
+    };
+    if let Some(file) = module_files.get(idx)
+        && !file.is_empty()
+    {
+        return format!("{file}: {err}");
+    }
+    err
+}
 
 #[cfg(test)]
 mod tests {

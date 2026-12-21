@@ -10,6 +10,12 @@ extern fun noor_net_tcp_accept(fd: CInt) CInt;
 extern fun noor_net_tcp_recv(fd: CInt, buf: Ptr, len: CUsize) Int;
 extern fun noor_net_tcp_send(fd: CInt, buf: Ptr, len: CUsize) Int;
 extern fun noor_net_tcp_close(fd: CInt) CInt;
+extern fun noor_net_tcp_set_read_timeout(fd: CInt, ms: Int) CInt;
+extern fun noor_net_tcp_set_write_timeout(fd: CInt, ms: Int) CInt;
+extern fun noor_net_tcp_set_nodelay(fd: CInt, enabled: CInt) CInt;
+extern fun noor_net_udp_bind(host: CStr, port: CInt) CInt;
+extern fun noor_net_udp_send_to(fd: CInt, host: CStr, port: CInt, buf: Ptr, len: CUsize) Int;
+extern fun noor_net_udp_recv_from(fd: CInt, buf: Ptr, len: CUsize, peer_buf: Ptr, peer_cap: CUsize) Int;
 extern fun noor_net_tcp_set_nonblocking(fd: CInt) Void;
 extern fun noor_net_tcp_bind_nb(host: CStr, port: CInt) CInt;
 extern fun noor_net_tcp_accept_nb(fd: CInt) CInt;
@@ -56,6 +62,10 @@ impl TcpStream {
                 return Err("out of memory allocating recv buffer");
             }
             let n = noor_net_tcp_recv(self.fd, buf, cap);
+            if n == -2 {
+                free(buf);
+                return Err("recv() timed out");
+            }
             if n < 0 {
                 free(buf);
                 return Err("recv() failed");
@@ -94,6 +104,58 @@ impl TcpStream {
             return Err("send() failed");
         }
         return Ok(sent);
+    }
+
+    fun set_read_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("TcpStream is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_read_timeout(self.fd, ms);
+        }
+        if rc != 0 {
+            return Err("setsockopt(SO_RCVTIMEO) failed");
+        }
+        return Ok(true);
+    }
+
+    fun set_write_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("TcpStream is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_write_timeout(self.fd, ms);
+        }
+        if rc != 0 {
+            return Err("setsockopt(SO_SNDTIMEO) failed");
+        }
+        return Ok(true);
+    }
+
+    fun set_nodelay(in self, enabled: Bool) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("TcpStream is closed");
+        }
+        mut flag = 0;
+        if enabled {
+            flag = 1;
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_nodelay(self.fd, flag);
+        }
+        if rc != 0 {
+            return Err("setsockopt(TCP_NODELAY) failed");
+        }
+        return Ok(true);
     }
 
     fun close(mut self) {
@@ -156,6 +218,23 @@ impl TcpListener {
         return Ok(TcpStream { fd: cfd });
     }
 
+    fun set_accept_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("TcpListener is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_read_timeout(self.fd, ms);
+        }
+        if rc != 0 {
+            return Err("setsockopt(SO_RCVTIMEO) failed");
+        }
+        return Ok(true);
+    }
+
     fun close(mut self) {
         if self.fd >= 0 {
             let fd = self.fd;
@@ -197,6 +276,24 @@ impl AsyncTcpStream {
             noor_net_tcp_set_nonblocking(fd);
         }
         return Ok(AsyncTcpStream { fd: fd });
+    }
+
+    fun set_nodelay(in self, enabled: Bool) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("AsyncTcpStream is closed");
+        }
+        mut flag = 0;
+        if enabled {
+            flag = 1;
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_nodelay(self.fd, flag);
+        }
+        if rc != 0 {
+            return Err("setsockopt(TCP_NODELAY) failed");
+        }
+        return Ok(true);
     }
 
     fun close(mut self) {
@@ -355,4 +452,195 @@ task fun async_write(fd: Int, move data: String) Result<Int, String> {
         }
     }
     return Ok(sent);
+}
+
+// =========================================================================
+// UDP Sockets (Sync, cross-platform POSIX + Windows)
+// =========================================================================
+
+struct UdpDatagram {
+    data: String,
+    host: String,
+    port: Int,
+}
+
+struct UdpSocket {
+    fd: Int,
+}
+
+fun parse_udp_port(in s: String) Int {
+    mut acc = 0;
+    mut i = 0;
+    while i < s.len() {
+        let b = s.byte_at(i);
+        if b >= 48 && b <= 57 {
+            acc = acc * 10 + (b - 48);
+        }
+        i += 1;
+    }
+    return acc;
+}
+
+impl UdpSocket {
+    fun bind(in host: String, port: Int) Result<UdpSocket, String> {
+        if port < 0 || port > 65535 {
+            return Err("port out of range (expected 0..=65535)");
+        }
+        mut fd = -1;
+        host.with_cstr(fun(c_host) {
+            unsafe {
+                fd = noor_net_udp_bind(c_host, port);
+            }
+        });
+        if fd < 0 {
+            return Err("udp bind() failed");
+        }
+        return Ok(UdpSocket { fd: fd });
+    }
+
+    fun local_port(in self) Result<Int, String> {
+        if self.fd < 0 {
+            return Err("UdpSocket is closed");
+        }
+        mut p = -1;
+        unsafe {
+            p = noor_net_tcp_local_port(self.fd);
+        }
+        if p < 0 {
+            return Err("getsockname() failed");
+        }
+        return Ok(p);
+    }
+
+    fun set_read_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("UdpSocket is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_read_timeout(self.fd, ms);
+        }
+        if rc != 0 {
+            return Err("set_read_timeout_ms() failed");
+        }
+        return Ok(true);
+    }
+
+    fun set_write_timeout_ms(in self, ms: Int) Result<Bool, String> {
+        if self.fd < 0 {
+            return Err("UdpSocket is closed");
+        }
+        if ms < 0 {
+            return Err("timeout must be non-negative");
+        }
+        mut rc = -1;
+        unsafe {
+            rc = noor_net_tcp_set_write_timeout(self.fd, ms);
+        }
+        if rc != 0 {
+            return Err("set_write_timeout_ms() failed");
+        }
+        return Ok(true);
+    }
+
+    fun send_to(in self, in data: String, in host: String, port: Int) Result<Int, String> {
+        if self.fd < 0 {
+            return Err("UdpSocket is closed");
+        }
+        if port < 0 || port > 65535 {
+            return Err("port out of range (expected 0..=65535)");
+        }
+        mut n = -1;
+        let len = data.len();
+        host.with_cstr(fun(c_host) {
+            data.with_cstr(fun(c_data) {
+                unsafe {
+                    n = noor_net_udp_send_to(self.fd, c_host, port, c_data, len);
+                }
+            });
+        });
+        if n < 0 {
+            return Err("sendto() failed");
+        }
+        return Ok(n);
+    }
+
+    fun recv_from(in self, max_bytes: Int) Result<UdpDatagram, String> {
+        if self.fd < 0 {
+            return Err("UdpSocket is closed");
+        }
+        mut cap = 1;
+        if max_bytes > 0 {
+            cap = max_bytes;
+        }
+        unsafe {
+            let buf = malloc(cap);
+            if buf.is_null() {
+                return Err("out of memory allocating recv_from buffer");
+            }
+            let peer_buf = malloc(128);
+            if peer_buf.is_null() {
+                free(buf);
+                return Err("out of memory allocating peer buffer");
+            }
+            let n = noor_net_udp_recv_from(self.fd, buf, cap, peer_buf, 128);
+            if n == -2 {
+                free(peer_buf);
+                free(buf);
+                return Err("recv_from() timed out");
+            }
+            if n < 0 {
+                free(peer_buf);
+                free(buf);
+                return Err("recv_from() failed");
+            }
+            let payload = buf.to_string_len(n);
+            let peer_raw = peer_buf.to_string();
+            free(peer_buf);
+            free(buf);
+
+            mut tab = -1;
+            mut i = 0;
+            while i < peer_raw.len() {
+                if peer_raw.byte_at(i) == 9 {
+                    tab = i;
+                    break;
+                }
+                i += 1;
+            }
+            mut peer_host = "";
+            mut peer_port = 0;
+            if tab >= 0 {
+                peer_host = peer_raw.slice(Span.new(0, tab));
+                let port_str = peer_raw.slice(Span.new(tab + 1, peer_raw.len() - tab - 1));
+                peer_port = parse_udp_port(port_str);
+            }
+            return Ok(UdpDatagram {
+                data: payload,
+                host: peer_host,
+                port: peer_port,
+            });
+        }
+    }
+
+    fun close(mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                noor_net_tcp_close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+
+    fun drop(mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                noor_net_tcp_close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
 }

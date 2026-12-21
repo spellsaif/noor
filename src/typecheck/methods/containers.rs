@@ -66,48 +66,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "push" => {
-                    let place = extract_place(receiver).ok_or_else(|| {
-                        err(receiver.span, "`List.push` requires a mutable List binding")
-                    })?;
-                    let (_, _, root_mutable, _) =
-                        self.lookup_value_var(&place.root, receiver.span)?;
-                    if !root_mutable {
-                        return Err(err(
-                            receiver.span,
-                            &format!(
-                                "cannot call `List.push` on immutable binding '{}'",
-                                place.root
-                            ),
-                        ));
-                    }
-                    self.record_place_access(
-                        &place,
-                        true,
-                        receiver.span,
-                        format_place_or_expr(receiver),
-                    )?;
-                    let self_place = PlaceArg {
-                        group: 0,
-                        is_mut: true,
-                        place: Some(place),
-                        span: receiver.span,
-                        label: format_place_or_expr(receiver),
-                    };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.push"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::Move,
-                            name: "item".to_string(),
-                            ty: elem_ty,
-                        }],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let item = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let self_place = self.require_mut_receiver(receiver, "List", "push")?;
+                    let item = self.check_one_val_arg(&format!("{target_name}.push"), ParamMode::Move, "item", elem_ty, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListPush {
                             list: Box::new(typed_receiver),
@@ -120,26 +80,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     if !args.is_empty() {
                         return Err(err(span, "`List.pop` expects 0 arguments"));
                     }
-                    let place = extract_place(receiver).ok_or_else(|| {
-                        err(receiver.span, "`List.pop` requires a mutable List binding")
-                    })?;
-                    let (_, _, root_mutable, _) =
-                        self.lookup_value_var(&place.root, receiver.span)?;
-                    if !root_mutable {
-                        return Err(err(
-                            receiver.span,
-                            &format!(
-                                "cannot call `List.pop` on immutable binding '{}'",
-                                place.root
-                            ),
-                        ));
-                    }
-                    self.record_place_access(
-                        &place,
-                        true,
-                        receiver.span,
-                        format_place_or_expr(receiver),
-                    )?;
+                    self.require_mut_receiver(receiver, "List", "pop")?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListPop {
@@ -159,21 +100,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.try_get"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "index".to_string(),
-                            ty: Type::Int,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let idx_arg = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let idx_arg = self.check_one_val_arg(&format!("{target_name}.try_get"), ParamMode::In, "index", Type::Int, args, None, span)?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListTryGet {
@@ -185,59 +112,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "swap" => {
-                    let place = extract_place(receiver).ok_or_else(|| {
-                        err(receiver.span, "`List.swap` requires a mutable List binding")
-                    })?;
-                    let (_, _, root_mutable, _) =
-                        self.lookup_value_var(&place.root, receiver.span)?;
-                    if !root_mutable {
-                        return Err(err(
-                            receiver.span,
-                            &format!(
-                                "cannot call `List.swap` on immutable binding '{}'",
-                                place.root
-                            ),
-                        ));
-                    }
-                    self.record_place_access(
-                        &place,
-                        true,
-                        receiver.span,
-                        format_place_or_expr(receiver),
-                    )?;
-                    let self_place = PlaceArg {
-                        group: 0,
-                        is_mut: true,
-                        place: Some(place),
-                        span: receiver.span,
-                        label: format_place_or_expr(receiver),
-                    };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.swap"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "i".to_string(),
-                                ty: Type::Int,
-                            },
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "j".to_string(),
-                                ty: Type::Int,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let j = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let i = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let self_place = self.require_mut_receiver(receiver, "List", "swap")?;
+                    let (i, j) = self.check_two_val_args(&format!("{target_name}.swap"), (ParamMode::In, "i", Type::Int), (ParamMode::In, "j", Type::Int), args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListSwap {
                             list: Box::new(typed_receiver),
@@ -313,18 +189,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Some(self_place),
                         span,
                     )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let j = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let i = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let callback = super::pop_cb_arg(&mut typed_args);
+                    let j = super::pop_val_arg(&mut typed_args);
+                    let i = super::pop_val_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListWithPairMut {
                             list: Box::new(typed_receiver),
@@ -376,31 +243,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ],
                         return_type: Type::Void,
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.with_split_mut"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "mid".to_string(),
-                                ty: Type::Int,
-                            },
-                            FuncParamSig::Callback {
-                                name: "cb".to_string(),
-                                sig: cb_sig,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let mid = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let (mid, callback) = self.check_val_and_cb_args(&format!("{target_name}.with_split_mut"), (ParamMode::In, "mid", Type::Int), "cb", cb_sig, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListWithSplitMut {
                             list: Box::new(typed_receiver),
@@ -412,9 +255,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 _ => {
+                    const LIST_METHODS: &[&str] = &[
+                        "len", "is_empty", "push", "pop", "clear", "reserve",
+                        "swap", "with_pair_mut", "with_split_mut", "clone",
+                    ];
+                    let sug = crate::diag::closest_match(method, LIST_METHODS.iter().copied());
                     return Err(err(
                         span,
-                        &format!("type '{target_name}' has no method '{method}'"),
+                        &crate::diag::with_suggestion(
+                            format!("type '{target_name}' has no method '{method}'"),
+                            sug,
+                        ),
                     ));
                 }
             }
@@ -489,21 +340,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "contains" => {
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.contains"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "key".to_string(),
-                            ty: key_ty,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let key = self.check_one_val_arg(&format!("{target_name}.contains"), ParamMode::In, "key", key_ty, args, None, span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapContains {
                             map: Box::new(typed_receiver),
@@ -513,59 +350,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "insert" => {
-                    let place = extract_place(receiver).ok_or_else(|| {
-                        err(receiver.span, "`Map.insert` requires a mutable Map binding")
-                    })?;
-                    let (_, _, root_mutable, _) =
-                        self.lookup_value_var(&place.root, receiver.span)?;
-                    if !root_mutable {
-                        return Err(err(
-                            receiver.span,
-                            &format!(
-                                "cannot call `Map.insert` on immutable binding '{}'",
-                                place.root
-                            ),
-                        ));
-                    }
-                    self.record_place_access(
-                        &place,
-                        true,
-                        receiver.span,
-                        format_place_or_expr(receiver),
-                    )?;
-                    let self_place = PlaceArg {
-                        group: 0,
-                        is_mut: true,
-                        place: Some(place),
-                        span: receiver.span,
-                        label: format_place_or_expr(receiver),
-                    };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.insert"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::Move,
-                                name: "key".to_string(),
-                                ty: key_ty,
-                            },
-                            FuncParamSig::Value {
-                                mode: ParamMode::Move,
-                                name: "val".to_string(),
-                                ty: val_ty,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let self_place = self.require_mut_receiver(receiver, "Map", "insert")?;
+                    let (key, val) = self.check_two_val_args(&format!("{target_name}.insert"), (ParamMode::Move, "key", key_ty), (ParamMode::Move, "val", val_ty), args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapInsert {
                             map: Box::new(typed_receiver),
@@ -576,48 +362,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "remove" => {
-                    let place = extract_place(receiver).ok_or_else(|| {
-                        err(receiver.span, "`Map.remove` requires a mutable Map binding")
-                    })?;
-                    let (_, _, root_mutable, _) =
-                        self.lookup_value_var(&place.root, receiver.span)?;
-                    if !root_mutable {
-                        return Err(err(
-                            receiver.span,
-                            &format!(
-                                "cannot call `Map.remove` on immutable binding '{}'",
-                                place.root
-                            ),
-                        ));
-                    }
-                    self.record_place_access(
-                        &place,
-                        true,
-                        receiver.span,
-                        format_place_or_expr(receiver),
-                    )?;
-                    let self_place = PlaceArg {
-                        group: 0,
-                        is_mut: true,
-                        place: Some(place),
-                        span: receiver.span,
-                        label: format_place_or_expr(receiver),
-                    };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.remove"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "key".to_string(),
-                            ty: key_ty,
-                        }],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let self_place = self.require_mut_receiver(receiver, "Map", "remove")?;
+                    let key = self.check_one_val_arg(&format!("{target_name}.remove"), ParamMode::In, "key", key_ty, args, Some(self_place), span)?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[val_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapRemove {
@@ -628,31 +374,26 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::Enum(opt_eid),
                     });
                 }
-                "try_get" => {
-                    if !val_ty.is_copy() {
+                "try_get" | "get_cloned" => {
+                    if method == "try_get" && !val_ty.is_copy() {
                         return Err(err(
                             span,
                             &format!(
-                                "`Map.try_get` requires a Copy value type, found {} (use `map.with(k, fun(in v) {{ ... }})` or `with v = map[k] {{ ... }}`)",
+                                "`Map.try_get` requires a Copy value type, found {} (use `map.get_cloned(k)` or `map.with(k, fun(in v) {{ ... }})`)",
                                 self.mono.format_type(val_ty)
                             ),
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.try_get"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "key".to_string(),
-                            ty: key_ty,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    if method == "get_cloned" && !val_ty.is_copy() && self.mono.non_cloneable_reason(val_ty).is_some() {
+                        return Err(err(
+                            span,
+                            &format!(
+                                "`Map.get_cloned` requires a Copy or Clone value type, found {} (use `map.with(k, fun(in v) {{ ... }})`)",
+                                self.mono.format_type(val_ty)
+                            ),
+                        ));
+                    }
+                    let key = self.check_one_val_arg(&format!("{target_name}.{method}"), ParamMode::In, "key", key_ty, args, None, span)?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[val_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapTryGet {
@@ -678,31 +419,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         }],
                         return_type: Type::Void,
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.with"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "key".to_string(),
-                                ty: key_ty,
-                            },
-                            FuncParamSig::Callback {
-                                name: "cb".to_string(),
-                                sig: cb_sig,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let (key, callback) = self.check_val_and_cb_args(&format!("{target_name}.with"), (ParamMode::In, "key", key_ty), "cb", cb_sig, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapWith {
                             map: Box::new(typed_receiver),
@@ -750,31 +467,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         }],
                         return_type: Type::Void,
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.with_mut"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "key".to_string(),
-                                ty: key_ty,
-                            },
-                            FuncParamSig::Callback {
-                                name: "cb".to_string(),
-                                sig: cb_sig,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let (key, callback) = self.check_val_and_cb_args(&format!("{target_name}.with_mut"), (ParamMode::In, "key", key_ty), "cb", cb_sig, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapWithMut {
                             map: Box::new(typed_receiver),
@@ -785,33 +478,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "upsert" => {
-                    let place = extract_place(receiver).ok_or_else(|| {
-                        err(receiver.span, "`Map.upsert` requires a mutable Map binding")
-                    })?;
-                    let (_, _, root_mutable, _) =
-                        self.lookup_value_var(&place.root, receiver.span)?;
-                    if !root_mutable {
-                        return Err(err(
-                            receiver.span,
-                            &format!(
-                                "cannot call `Map.upsert` on immutable binding '{}'",
-                                place.root
-                            ),
-                        ));
-                    }
-                    self.record_place_access(
-                        &place,
-                        true,
-                        receiver.span,
-                        format_place_or_expr(receiver),
-                    )?;
-                    let self_place = PlaceArg {
-                        group: 0,
-                        is_mut: true,
-                        place: Some(place),
-                        span: receiver.span,
-                        label: format_place_or_expr(receiver),
-                    };
+                    let self_place = self.require_mut_receiver(receiver, "Map", "upsert")?;
                     let cb_sig = CallbackSig {
                         params: vec![CallbackParamSig {
                             mode: ParamMode::Mut,
@@ -841,18 +508,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Some(self_place),
                         span,
                     )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let default_val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let key = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let callback = super::pop_cb_arg(&mut typed_args);
+                    let default_val = super::pop_val_arg(&mut typed_args);
+                    let key = super::pop_val_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::MapUpsert {
                             map: Box::new(typed_receiver),
@@ -864,9 +522,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 _ => {
+                    const MAP_METHODS: &[&str] = &[
+                        "len", "is_empty", "contains", "insert", "remove",
+                        "try_get", "get_cloned", "keys", "with", "with_mut", "upsert", "clone",
+                    ];
+                    let sug = crate::diag::closest_match(method, MAP_METHODS.iter().copied());
                     return Err(err(
                         span,
-                        &format!("type '{target_name}' has no method '{method}'"),
+                        &crate::diag::with_suggestion(
+                            format!("type '{target_name}' has no method '{method}'"),
+                            sug,
+                        ),
                     ));
                 }
             }
@@ -928,21 +594,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "contains" => {
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.contains"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "h".to_string(),
-                            ty: handle_ty,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let h = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let h = self.check_one_val_arg(&format!("{target_name}.contains"), ParamMode::In, "h", handle_ty, args, None, span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolContains {
                             pool: Box::new(typed_receiver),
@@ -952,21 +604,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 "get" => {
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.get"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "h".to_string(),
-                            ty: handle_ty,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let h = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let h = self.check_one_val_arg(&format!("{target_name}.get"), ParamMode::In, "h", handle_ty, args, None, span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolGet {
                             pool: Box::new(typed_receiver),
@@ -985,21 +623,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             ),
                         ));
                     }
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.try_get"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "h".to_string(),
-                            ty: handle_ty,
-                        }],
-                        args,
-                        None,
-                        span,
-                    )?;
-                    let h = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let h = self.check_one_val_arg(&format!("{target_name}.try_get"), ParamMode::In, "h", handle_ty, args, None, span)?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolTryGet {
@@ -1041,21 +665,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         span: receiver.span,
                         label: format_place_or_expr(receiver),
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.insert"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::Move,
-                            name: "item".to_string(),
-                            ty: elem_ty,
-                        }],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let val = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let val = self.check_one_val_arg(&format!("{target_name}.insert"), ParamMode::Move, "item", elem_ty, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolInsert {
                             pool: Box::new(typed_receiver),
@@ -1096,21 +706,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         span: receiver.span,
                         label: format_place_or_expr(receiver),
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.remove"),
-                        &[FuncParamSig::Value {
-                            mode: ParamMode::In,
-                            name: "h".to_string(),
-                            ty: handle_ty,
-                        }],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let h = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let h = self.check_one_val_arg(&format!("{target_name}.remove"), ParamMode::In, "h", handle_ty, args, Some(self_place), span)?;
                     let opt_eid = self.mono.instantiate_enum("Option", &[elem_ty], span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolRemove {
@@ -1136,31 +732,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         }],
                         return_type: Type::Void,
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.with"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "h".to_string(),
-                                ty: handle_ty,
-                            },
-                            FuncParamSig::Callback {
-                                name: "cb".to_string(),
-                                sig: cb_sig,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let h = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let (h, callback) = self.check_val_and_cb_args(&format!("{target_name}.with"), (ParamMode::In, "h", handle_ty), "cb", cb_sig, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolWith {
                             pool: Box::new(typed_receiver),
@@ -1208,31 +780,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         }],
                         return_type: Type::Void,
                     };
-                    let mut typed_args = self.check_call_args(
-                        &format!("{target_name}.with_mut"),
-                        &[
-                            FuncParamSig::Value {
-                                mode: ParamMode::In,
-                                name: "h".to_string(),
-                                ty: handle_ty,
-                            },
-                            FuncParamSig::Callback {
-                                name: "cb".to_string(),
-                                sig: cb_sig,
-                            },
-                        ],
-                        args,
-                        Some(self_place),
-                        span,
-                    )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let h = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let (h, callback) = self.check_val_and_cb_args(&format!("{target_name}.with_mut"), (ParamMode::In, "h", handle_ty), "cb", cb_sig, args, Some(self_place), span)?;
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolWithMut {
                             pool: Box::new(typed_receiver),
@@ -1308,18 +856,9 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Some(self_place),
                         span,
                     )?;
-                    let callback = match typed_args.pop().unwrap() {
-                        TypedCallArg::Callback { expr } => expr,
-                        TypedCallArg::Value { .. } => unreachable!(),
-                    };
-                    let h2 = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
-                    let h1 = match typed_args.pop().unwrap() {
-                        TypedCallArg::Value { expr, .. } => expr,
-                        TypedCallArg::Callback { .. } => unreachable!(),
-                    };
+                    let callback = super::pop_cb_arg(&mut typed_args);
+                    let h2 = super::pop_val_arg(&mut typed_args);
+                    let h1 = super::pop_val_arg(&mut typed_args);
                     return Ok(TypedExpr {
                         kind: TypedExprKind::PoolWithPairMut {
                             pool: Box::new(typed_receiver),
@@ -1331,9 +870,17 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     });
                 }
                 _ => {
+                    const POOL_METHODS: &[&str] = &[
+                        "len", "is_empty", "contains", "insert", "remove",
+                        "with", "with_mut", "with_pair_mut", "clone",
+                    ];
+                    let sug = crate::diag::closest_match(method, POOL_METHODS.iter().copied());
                     return Err(err(
                         span,
-                        &format!("type '{target_name}' has no method '{method}'"),
+                        &crate::diag::with_suggestion(
+                            format!("type '{target_name}' has no method '{method}'"),
+                            sug,
+                        ),
                     ));
                 }
             }

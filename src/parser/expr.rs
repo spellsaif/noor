@@ -318,7 +318,7 @@ impl Parser {
     }
 
     fn parse_unary(&mut self, allow_struct_lit: bool) -> Result<Expr, String> {
-        if self.peek().kind == TokenKind::Move {
+        if self.peek().kind == TokenKind::Move && !matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Fun)) {
             let span = self.span();
             self.advance();
             let expr = self.parse_postfix(allow_struct_lit)?;
@@ -732,9 +732,16 @@ impl Parser {
                     Vec::new(),
                 ))
             }
-            TokenKind::Fun => {
-                self.advance(); // consume 'fun'
-                self.expect(&TokenKind::LParen, "'(' after 'fun' in callback expression")?;
+            TokenKind::Fun | TokenKind::Move => {
+                let is_owned_closure = if self.peek().kind == TokenKind::Move {
+                    self.advance(); // consume 'move'
+                    self.expect(&TokenKind::Fun, "'fun' after 'move' in closure expression")?;
+                    true
+                } else {
+                    self.advance(); // consume 'fun'
+                    false
+                };
+                self.expect(&TokenKind::LParen, "'(' after 'fun'")?;
                 let mut params = Vec::new();
                 while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
                     let p_span = self.span();
@@ -753,10 +760,17 @@ impl Parser {
                         }
                         _ => ParamMode::In,
                     };
-                    let (p_name, _) = self.expect_ident("callback parameter name")?;
+                    let (p_name, _) = self.expect_ident("parameter name")?;
+                    let p_ty = if self.peek().kind == TokenKind::Colon {
+                        self.advance();
+                        Some(self.parse_type_ref()?)
+                    } else {
+                        None
+                    };
                     params.push(CallbackParam {
                         mode,
                         name: p_name,
+                        ty: p_ty,
                         span: p_span,
                     });
                     if self.peek().kind == TokenKind::Comma {
@@ -769,14 +783,34 @@ impl Parser {
                     }
                 }
                 self.expect(&TokenKind::RParen, "')'")?;
-                let body = self.parse_block()?;
-                Ok((
-                    Expr {
-                        kind: ExprKind::Callback { params, body },
-                        span,
-                    },
-                    Vec::new(),
-                ))
+                let return_type = if is_owned_closure
+                    && !matches!(self.peek().kind, TokenKind::LBrace | TokenKind::FatArrow)
+                {
+                    Some(Box::new(self.parse_type_ref()?))
+                } else {
+                    None
+                };
+                let (body, arrow_expr) = if self.peek().kind == TokenKind::FatArrow {
+                    self.advance();
+                    (Block { statements: Vec::new() }, Some(Box::new(self.parse_expr()?)))
+                } else {
+                    (self.parse_block()?, None)
+                };
+                let kind = if is_owned_closure {
+                    ExprKind::Closure {
+                        params,
+                        return_type,
+                        body,
+                        arrow_expr,
+                    }
+                } else {
+                    ExprKind::Callback {
+                        params,
+                        body,
+                        arrow_expr,
+                    }
+                };
+                Ok((Expr { kind, span }, Vec::new()))
             }
             TokenKind::SelfKw => {
                 self.advance();
@@ -844,7 +878,7 @@ impl Parser {
                 Ok((inner, Vec::new()))
             }
             other => Err(format!(
-                "line {}, col {}: expected expression, found {:?}",
+                "line {}, col {}: expected expression, found {}",
                 tok.line, tok.col, other
             )),
         }
@@ -861,7 +895,7 @@ impl Parser {
                         self.advance();
                         ArgMode::Mut
                     }
-                    TokenKind::Move => {
+                    TokenKind::Move if !matches!(self.tokens.get(self.pos + 1).map(|t| &t.kind), Some(TokenKind::Fun)) => {
                         self.advance();
                         ArgMode::Move
                     }

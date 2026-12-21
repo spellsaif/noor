@@ -30,6 +30,7 @@ pub struct Program {
     pub impls: Vec<ImplBlock>,
     pub functions: Vec<Function>,
     pub tests: Vec<TestBlock>,
+    pub module_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,7 +116,7 @@ pub struct ImplBlock {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ParamMode {
     In,
     Mut,
@@ -145,13 +146,17 @@ pub enum TypeRefKind {
         params: Vec<CallbackParamSpec>,
         return_type: Option<Box<TypeRef>>,
     },
+    DynTrait {
+        name: String,
+        args: Vec<TypeRef>,
+    },
 }
 
 impl TypeRef {
     pub fn as_named(&self) -> Option<(&str, &[TypeRef])> {
         match &self.kind {
             TypeRefKind::Named { name, args } => Some((name.as_str(), args.as_slice())),
-            TypeRefKind::Callback { .. } => None,
+            TypeRefKind::Callback { .. } | TypeRefKind::DynTrait { .. } => None,
         }
     }
 }
@@ -343,6 +348,7 @@ pub struct StructFieldInit {
 pub struct CallbackParam {
     pub mode: ParamMode,
     pub name: String,
+    pub ty: Option<TypeRef>,
     pub span: Span,
 }
 
@@ -429,6 +435,13 @@ pub enum ExprKind {
     Callback {
         params: Vec<CallbackParam>,
         body: Block,
+        arrow_expr: Option<Box<Expr>>,
+    },
+    Closure {
+        params: Vec<CallbackParam>,
+        return_type: Option<Box<TypeRef>>,
+        body: Block,
+        arrow_expr: Option<Box<Expr>>,
     },
     Try {
         expr: Box<Expr>,

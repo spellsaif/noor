@@ -1,0 +1,60 @@
+// Concrete domain types implementing the cross-module `Ranked` trait.
+import "./heap" { Ranked };
+
+enum JobKind {
+    Build,
+    Deploy,
+    Backup,
+    Alert,
+}
+
+struct Job {
+    id: Int,
+    priority: Int,
+    name: String,
+    kind: JobKind,
+}
+
+impl Job {
+    fun kind_tag(in self) String {
+        match self.kind {
+            case Build {
+                return "build";
+            }
+            case Deploy {
+                return "deploy";
+            }
+            case Backup {
+                return "backup";
+            }
+            case Alert {
+                return "alert";
+            }
+        }
+    }
+}
+
+impl Job: Ranked {
+    fun priority(in self) Int {
+        return self.priority;
+    }
+
+    fun label(in self) String {
+        return "[" + self.kind_tag() + "#" + self.id.to_string() + "] " + self.name;
+    }
+}
+
+struct Metric {
+    key: String,
+    score: Int,
+}
+
+impl Metric: Ranked {
+    fun priority(in self) Int {
+        return self.score;
+    }
+
+    fun label(in self) String {
+        return self.key + "=" + self.score.to_string();
+    }
+}

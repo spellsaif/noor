@@ -1,0 +1,101 @@
+// Noor-in-Noor Markdown API Documentation Generator (`noor_doc`).
+// Scans `.noor` source files (including Noor's own `std/*.noor` library) and emits Markdown API docs.
+import "std/fs";
+import "std/path";
+import "std/string";
+import "./parser";
+import "./render";
+
+fun document_file(in file_path: String) Result<String, String> {
+    let source = match read_file(file_path) {
+        case Ok(s) { s }
+        case Err(e) {
+            return Err("failed to read '" + file_path + "': " + e);
+        }
+    };
+    let stem = path.stem(file_path);
+    let doc = parser.parse_module(stem, source);
+    return Ok(render.render_markdown(doc));
+}
+
+fun main() {
+    let argv = args();
+    if argv.len() < 2 {
+        println("Usage: noor_doc <file.noor> [more.noor...]");
+        return;
+    }
+    mut i = 1;
+    while i < argv.len() {
+        match document_file(argv[i]) {
+            case Ok(md) {
+                println(md);
+            }
+            case Err(e) {
+                println("error: " + e);
+            }
+        }
+        i += 1;
+    }
+}
+
+test "noor_doc parses all 18 real std/*.noor modules and renders Markdown cleanly under ASan" {
+    let entries = match fs.read_dir("../../std") {
+        case Ok(list) { list }
+        case Err(e) {
+            println("list_dir failed: " + e);
+            assert(false);
+            return;
+        }
+    };
+
+    mut module_count = 0;
+    mut total_structs = 0;
+    mut total_functions = 0;
+    mut total_methods = 0;
+    mut saw_crypto = false;
+    mut saw_bytes = false;
+
+    mut i = 0;
+    while i < entries.len() {
+        let name = entries[i].clone();
+        if path.extension(name) == "noor" {
+            let full = path.join("../../std", name);
+            let source = match read_file(full) {
+                case Ok(s) { s }
+                case Err(_) {
+                    assert(false);
+                    return;
+                }
+            };
+            let stem = path.stem(name);
+            let doc = parser.parse_module("std/" + stem, source);
+            let md = render.render_markdown(doc);
+
+            assert(md.starts_with("# Module `std/" + stem + "`"));
+            module_count += 1;
+            total_structs += doc.structs.len();
+            total_functions += doc.functions.len();
+            total_methods += doc.methods.len();
+
+            if stem == "crypto" {
+                saw_crypto = true;
+                assert(md.contains("fun sha256("));
+                assert(md.contains("fun hmac_sha256("));
+            }
+            if stem == "bytes" {
+                saw_bytes = true;
+                assert(md.contains("### `struct ByteBuf`"));
+                assert(md.contains("### `struct ByteReader`"));
+                assert(md.contains("fun crc32("));
+            }
+        }
+        i += 1;
+    }
+
+    assert_eq(module_count, 18);
+    assert(saw_crypto);
+    assert(saw_bytes);
+    assert(total_structs >= 15);
+    assert(total_functions >= 80);
+    assert(total_methods >= 100);
+}

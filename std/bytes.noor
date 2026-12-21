@@ -454,30 +454,26 @@ impl ByteBuf {
     }
 
     fun to_string(in self) String {
-        mut out = "";
-        let n = self.data.len();
-        mut i = 0;
-        while i < n {
-            out = out + String.from_byte(self.data[i] as Int);
-            i += 1;
-        }
-        return out;
+        return String.from_bytes(self.data);
     }
 
     fun to_hex(in self) String {
-        mut out = "";
+        let table = "0123456789abcdef";
+        mut out = List<UInt8>.new();
         let n = self.data.len();
         mut i = 0;
         while i < n {
             let b = self.data[i] as Int;
-            out = out + hex_nibble_char(b / 16) + hex_nibble_char(b % 16);
+            out.push(table.byte_at(b / 16) as UInt8);
+            out.push(table.byte_at(b % 16) as UInt8);
             i += 1;
         }
-        return out;
+        return String.from_bytes(out);
     }
 
     fun to_base64(in self) String {
-        mut out = "";
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        mut out = List<UInt8>.new();
         let n = self.data.len();
         mut i = 0;
         while i < n {
@@ -496,20 +492,21 @@ impl ByteBuf {
             let c1 = ((b0 % 4) * 16) + (b1 / 16);
             let c2 = ((b1 % 16) * 4) + (b2 / 64);
             let c3 = b2 % 64;
-            out = out + b64_encode_char(c0) + b64_encode_char(c1);
+            out.push(alphabet.byte_at(c0) as UInt8);
+            out.push(alphabet.byte_at(c1) as UInt8);
             if has1 {
-                out = out + b64_encode_char(c2);
+                out.push(alphabet.byte_at(c2) as UInt8);
             } else {
-                out = out + "=";
+                out.push(61 as UInt8);
             }
             if has2 {
-                out = out + b64_encode_char(c3);
+                out.push(alphabet.byte_at(c3) as UInt8);
             } else {
-                out = out + "=";
+                out.push(61 as UInt8);
             }
             i += 3;
         }
-        return out;
+        return String.from_bytes(out);
     }
 
     // Standard IEEE 802.3 CRC-32 checksum.
@@ -730,16 +727,23 @@ impl BytesView {
         if self.len != other.len {
             return false;
         }
-        mut i = 0;
-        while i < self.len {
-            let a = self.try_byte_at(i) ?? -1;
-            let b = other.try_byte_at(i) ?? -2;
-            if a != b {
-                return false;
-            }
-            i += 1;
-        }
-        return true;
+        mut ok = true;
+        let ln = self.len;
+        let st_a = self.start;
+        let st_b = other.start;
+        self.backing.with(fun(a) {
+            other.backing.with(fun(b) {
+                mut i = 0;
+                while i < ln {
+                    if (a.data[st_a + i] as Int) != (b.data[st_b + i] as Int) {
+                        ok = false;
+                        break;
+                    }
+                    i += 1;
+                }
+            });
+        });
+        return ok;
     }
 }
 
@@ -851,16 +855,23 @@ impl StrView {
         if self.len != other.len {
             return false;
         }
-        mut i = 0;
-        while i < self.len {
-            let a = self.try_byte_at(i) ?? -1;
-            let b = other.try_byte_at(i) ?? -2;
-            if a != b {
-                return false;
-            }
-            i += 1;
-        }
-        return true;
+        mut ok = true;
+        let ln = self.len;
+        let st_a = self.start;
+        let st_b = other.start;
+        self.backing.with(fun(a) {
+            other.backing.with(fun(b) {
+                mut i = 0;
+                while i < ln {
+                    if a.byte_at(st_a + i) != b.byte_at(st_b + i) {
+                        ok = false;
+                        break;
+                    }
+                    i += 1;
+                }
+            });
+        });
+        return ok;
     }
 
     fun to_string(in self) String {

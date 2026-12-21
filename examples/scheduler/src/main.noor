@@ -1,0 +1,90 @@
+// Multi-module generic trait-bounded priority queue scheduler.
+import "./heap" { MinHeap, Ranked };
+import "./job" { Job, JobKind, Metric };
+
+fun drain_top<T: Ranked>(mut heap: MinHeap<T>, limit: Int) List<String> {
+    mut out = List<String>.new();
+    mut count = 0;
+    while count < limit && !heap.is_empty() {
+        match heap.pop() {
+            case Some(item) {
+                out.push(item.label());
+                count += 1;
+            }
+            case None {
+                count = limit;
+            }
+        }
+    }
+    return out;
+}
+
+fun main() {
+    mut q = MinHeap<Job>.new();
+    q.push(Job { id: 1, priority: 30, name: "nightly-backup".clone(), kind: JobKind.Backup });
+    q.push(Job { id: 2, priority: 10, name: "prod-outage".clone(), kind: JobKind.Alert });
+    q.push(Job { id: 3, priority: 20, name: "release-ci".clone(), kind: JobKind.Build });
+
+    let ordered = drain_top<Job>(mut q, 3);
+    mut i = 0;
+    while i < ordered.len() {
+        println(ordered[i]);
+        i += 1;
+    }
+}
+
+test "generic MinHeap<T: Ranked> orders Jobs and Metrics cleanly under ASan" {
+    // 1. Non-Copy owned Job structs with heap Strings and enum variants.
+    mut jobs = MinHeap<Job>.new();
+    assert(jobs.is_empty());
+    match jobs.peek_priority() {
+        case Some(_) { assert(false); }
+        case None {}
+    }
+
+    jobs.push(Job { id: 1, priority: 50, name: "cold-backup".clone(), kind: JobKind.Backup });
+    jobs.push(Job { id: 2, priority: 5, name: "pager-alert".clone(), kind: JobKind.Alert });
+    jobs.push(Job { id: 3, priority: 25, name: "deploy-eu".clone(), kind: JobKind.Deploy });
+    jobs.push(Job { id: 4, priority: 15, name: "compile-core".clone(), kind: JobKind.Build });
+    jobs.push(Job { id: 5, priority: 1, name: "kernel-panic".clone(), kind: JobKind.Alert });
+    jobs.push(Job { id: 6, priority: 15, name: "compile-std".clone(), kind: JobKind.Build });
+
+    assert_eq(jobs.len(), 6);
+    match jobs.peek_priority() {
+        case Some(p) { assert_eq(p, 1); }
+        case None { assert(false); }
+    }
+
+    let top4 = drain_top<Job>(mut jobs, 4);
+    assert_eq(top4.len(), 4);
+    assert_eq(top4[0], "[alert#5] kernel-panic");
+    assert_eq(top4[1], "[alert#2] pager-alert");
+    assert_eq(jobs.len(), 2);
+
+    // Drain remaining 2 jobs and verify ascending priority.
+    mut prev = 0;
+    while !jobs.is_empty() {
+        match jobs.pop() {
+            case Some(j) {
+                assert(j.priority() >= prev);
+                prev = j.priority();
+            }
+            case None {
+                assert(false);
+            }
+        }
+    }
+    assert(jobs.is_empty());
+
+    // 2. Second concrete monomorphization: MinHeap<Metric>.
+    mut metrics = MinHeap<Metric>.new();
+    metrics.push(Metric { key: "p99_ms".clone(), score: 140 });
+    metrics.push(Metric { key: "p50_ms".clone(), score: 12 });
+    metrics.push(Metric { key: "p95_ms".clone(), score: 45 });
+
+    let m_labels = drain_top<Metric>(mut metrics, 3);
+    assert_eq(m_labels.len(), 3);
+    assert_eq(m_labels[0], "p50_ms=12");
+    assert_eq(m_labels[1], "p95_ms=45");
+    assert_eq(m_labels[2], "p99_ms=140");
+}

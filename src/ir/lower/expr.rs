@@ -84,23 +84,6 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
-            TypedExprKind::StringConcat { left, right } => {
-                is_owned_rvalue = true;
-                let ir_left = self.lower_expr(left, false, pre, post_writes, temp_drops)?;
-                let ir_right = self.lower_expr(right, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringConcat {
-                    left: Box::new(ir_left),
-                    right: Box::new(ir_right),
-                }
-            }
-
-            TypedExprKind::StringLen { expr: inner } => {
-                let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
-                IrExprKind::StringLen {
-                    expr: Box::new(ir_inner),
-                }
-            }
-
             TypedExprKind::ListLen { expr: inner } => {
                 let ir_inner = self.lower_expr(inner, false, pre, post_writes, temp_drops)?;
                 IrExprKind::ListLen {
@@ -561,8 +544,7 @@ impl<'a> LowerCtx<'a> {
                         arm_body.extend(arm_drops);
                     }
 
-                    let arm_locals = self.scopes.pop().unwrap();
-                    self.name_scopes.pop().unwrap();
+                    let arm_locals = self.pop_scope();
                     if !arm_term {
                         arm_body.extend(self.emit_drops_for_locals(&arm_locals));
                     }
@@ -824,7 +806,23 @@ impl<'a> LowerCtx<'a> {
                     let consume = *mode == ParamMode::Move && !arg_expr.ty.is_copy();
                     let ir_arg =
                         self.lower_expr(arg_expr, consume, pre, post_writes, temp_drops)?;
-                    let arg_final = if track_in_flight && consume && self.type_needs_drop(arg_expr.ty) {
+                    let arg_final = if *mode == ParamMode::Mut && matches!(arg_expr.kind, TypedExprKind::DynCoerce { .. }) {
+                        let tmp_arg = self.next_temp_name("__noor_dyn");
+                        pre.push(IrStmt::Let {
+                            local: LocalId(usize::MAX),
+                            c_name: tmp_arg.clone(),
+                            ty: arg_expr.ty,
+                            value: ir_arg,
+                            drop_flags: Vec::new(),
+                        });
+                        IrExpr {
+                            kind: IrExprKind::Var {
+                                c_name: tmp_arg,
+                                is_mut_param: false,
+                            },
+                            ty: arg_expr.ty,
+                        }
+                    } else if track_in_flight && consume && self.type_needs_drop(arg_expr.ty) {
                         let tmp_arg = self.next_temp_name("__noor_arg");
                         pre.push(IrStmt::Let {
                             local: LocalId(usize::MAX),

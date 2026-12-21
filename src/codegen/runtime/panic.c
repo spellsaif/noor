@@ -2,15 +2,42 @@
 #include <stdatomic.h>
 #define __builtin_unreachable() ((void)0)
 #endif
+#if defined(__TINYC__)
+#define NOOR_CPU_PAUSE() ((void)0)
+#elif defined(__x86_64__) || defined(__i386__)
+#define NOOR_CPU_PAUSE() __builtin_ia32_pause()
+#elif defined(__aarch64__) || defined(__arm__)
+#define NOOR_CPU_PAUSE() __asm__ __volatile__("yield" ::: "memory")
+#else
+#define NOOR_CPU_PAUSE() ((void)0)
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define NOOR_TSAN_ENABLED 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define NOOR_TSAN_ENABLED 1
+#endif
+#endif
+#ifdef NOOR_TSAN_ENABLED
+#define NOOR_STORE_SEQ_FENCE(ptr, val) __atomic_store_n((ptr), (val), __ATOMIC_SEQ_CST)
+#else
+#define NOOR_STORE_SEQ_FENCE(ptr, val) do { __atomic_store_n((ptr), (val), __ATOMIC_RELEASE); __atomic_thread_fence(__ATOMIC_SEQ_CST); } while (0)
+#endif
 #if defined(__GNUC__) || defined(__clang__)
 #define NOOR_LIKELY(x) __builtin_expect(!!(x), 1)
 #define NOOR_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #define NOOR_UNUSED __attribute__((unused))
+#ifndef __TINYC__
+#define NOOR_NOINLINE __attribute__((noinline))
+#else
+#define NOOR_NOINLINE
+#endif
 __attribute__((cold, noreturn))
 #else
 #define NOOR_LIKELY(x) (x)
 #define NOOR_UNLIKELY(x) (x)
 #define NOOR_UNUSED
+#define NOOR_NOINLINE
 #endif
 NOOR_UNUSED static inline void noor_panic(const char *msg) {
     printf("noor panic: %s\n", msg);

@@ -46,6 +46,52 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             });
         }
 
+        if let Some((scope_idx, BindingInfo::Value { ty: Type::BoxClosure(cid), is_mut_param, .. })) = self.lookup_binding(callee) {
+            let cid = *cid;
+            let is_mut_param = *is_mut_param;
+            if !type_args.is_empty() {
+                return Err(err(
+                    span,
+                    "closure calls do not take generic type arguments",
+                ));
+            }
+            self.record_var_capture(
+                scope_idx,
+                CaptureSpec {
+                    name: callee.to_string(),
+                    ty: Some(Type::BoxClosure(cid)),
+                    callback_sig: None,
+                    is_mut: false,
+                },
+            );
+            let sig = self.mono.mono_box_closures[cid.0].sig.clone();
+            let cb_params: Vec<FuncParamSig> = sig
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| FuncParamSig::Value {
+                    mode: p.mode,
+                    name: format!("arg{i}"),
+                    ty: p.ty,
+                })
+                .collect();
+            let typed_args = self.check_call_args(callee, &cb_params, args, None, span)?;
+            return Ok(TypedExpr {
+                kind: TypedExprKind::ClosureCall {
+                    callee: Box::new(TypedExpr {
+                        kind: TypedExprKind::Var {
+                            name: callee.to_string(),
+                            is_mut_param,
+                        },
+                        ty: Type::BoxClosure(cid),
+                    }),
+                    closure_id: cid,
+                    args: typed_args,
+                },
+                ty: sig.return_type,
+            });
+        }
+
         if callee == "__noor_json_encode" {
             if type_args.len() != 1 {
                 return Err(err(
@@ -461,74 +507,22 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             if !type_args.is_empty() {
                 return Err(err(span, "`read_file` does not take generic type arguments"));
             }
-            let mut typed_args = self.check_call_args(
-                "read_file",
-                &[FuncParamSig::Value {
-                    mode: ParamMode::In,
-                    name: "path".to_string(),
-                    ty: Type::String,
-                }],
-                args,
-                None,
-                span,
-            )?;
-            let path = match typed_args.pop().unwrap() {
-                TypedCallArg::Value { expr, .. } => expr,
-                TypedCallArg::Callback { .. } => unreachable!(),
-            };
+            let path = self.check_one_val_arg("read_file", ParamMode::In, "path", Type::String, args, None, span)?;
             let result_enum = self
                 .mono
                 .instantiate_enum("Result", &[Type::String, Type::String], span)?;
-            return Ok(TypedExpr {
-                kind: TypedExprKind::ReadFile {
-                    path: Box::new(path),
-                    result_enum,
-                },
-                ty: Type::Enum(result_enum),
-            });
+            return Ok(TypedExpr::builtin(BuiltinOp::ReadFile, vec![path], Type::Enum(result_enum)));
         }
 
         if callee == "write_file" {
             if !type_args.is_empty() {
                 return Err(err(span, "`write_file` does not take generic type arguments"));
             }
-            let mut typed_args = self.check_call_args(
-                "write_file",
-                &[
-                    FuncParamSig::Value {
-                        mode: ParamMode::In,
-                        name: "path".to_string(),
-                        ty: Type::String,
-                    },
-                    FuncParamSig::Value {
-                        mode: ParamMode::In,
-                        name: "contents".to_string(),
-                        ty: Type::String,
-                    },
-                ],
-                args,
-                None,
-                span,
-            )?;
-            let contents = match typed_args.pop().unwrap() {
-                TypedCallArg::Value { expr, .. } => expr,
-                TypedCallArg::Callback { .. } => unreachable!(),
-            };
-            let path = match typed_args.pop().unwrap() {
-                TypedCallArg::Value { expr, .. } => expr,
-                TypedCallArg::Callback { .. } => unreachable!(),
-            };
+            let (path, contents) = self.check_two_val_args("write_file", (ParamMode::In, "path", Type::String), (ParamMode::In, "contents", Type::String), args, None, span)?;
             let result_enum = self
                 .mono
                 .instantiate_enum("Result", &[Type::Int, Type::String], span)?;
-            return Ok(TypedExpr {
-                kind: TypedExprKind::WriteFile {
-                    path: Box::new(path),
-                    contents: Box::new(contents),
-                    result_enum,
-                },
-                ty: Type::Enum(result_enum),
-            });
+            return Ok(TypedExpr::builtin(BuiltinOp::WriteFile, vec![path, contents], Type::Enum(result_enum)));
         }
 
         if callee == "read_line" {
@@ -538,10 +532,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             let option_enum = self
                 .mono
                 .instantiate_enum("Option", &[Type::String], span)?;
-            return Ok(TypedExpr {
-                kind: TypedExprKind::StdinReadLine { option_enum },
-                ty: Type::Enum(option_enum),
-            });
+            return Ok(TypedExpr::builtin(BuiltinOp::StdinReadLine, Vec::new(), Type::Enum(option_enum)));
         }
 
         if callee == "args" {
@@ -549,10 +540,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 return Err(err(span, "`args` expects 0 arguments"));
             }
             let list_id = self.mono.instantiate_list(Type::String);
-            return Ok(TypedExpr {
-                kind: TypedExprKind::ProgramArgs { list_id },
-                ty: Type::List(list_id),
-            });
+            return Ok(TypedExpr::builtin(BuiltinOp::ProgramArgs, Vec::new(), Type::List(list_id)));
         }
 
         if let Some(ext) = self.mono.extern_funcs.get(callee).cloned() {
@@ -614,7 +602,14 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 ));
             }
             let (cb_params, body) = match &args[0].expr.kind {
-                ExprKind::Callback { params, body } => (params, body),
+                ExprKind::Callback { params, body, arrow_expr } => {
+                    if let Some(ae) = arrow_expr {
+                        // Desugar `fun() => expr` for spawn_thread
+                        (params, Block { statements: vec![Stmt::Return { value: Some((**ae).clone()), span: ae.span }] })
+                    } else {
+                        (params, body.clone())
+                    }
+                }
                 _ => {
                     return Err(err(
                         args[0].span,
@@ -659,7 +654,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             self.loop_depth = 0;
             self.unsafe_depth = 0;
 
-            let body_res = self.check_block(body, false);
+            let body_res = self.check_block(&body, false);
 
             self.loop_depth = saved_loop;
             self.unsafe_depth = saved_unsafe;
@@ -749,7 +744,19 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
             .mono
             .func_defs
             .get(callee)
-            .ok_or_else(|| err(span, &format!("undefined function '{callee}'")))?;
+            .ok_or_else(|| {
+                const BUILTIN_FNS: &[&str] = &["print", "println", "eprintln", "assert", "assert_eq", "panic", "Some", "Ok", "Err"];
+                let sug = crate::diag::closest_match(
+                    callee,
+                    self.mono
+                        .func_defs
+                        .keys()
+                        .map(String::as_str)
+                        .chain(self.mono.extern_funcs.keys().map(String::as_str))
+                        .chain(BUILTIN_FNS.iter().copied()),
+                );
+                err(span, &crate::diag::with_suggestion(format!("undefined function '{callee}'"), sug))
+            })?;
 
         let concrete_args =
             self.resolve_call_type_args(func, type_args, args, expected, None, span)?;
@@ -1039,17 +1046,44 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                                 ),
                             ));
                         }
-                        let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
-                        if typed_expr.ty != *param_ty {
-                            return Err(err(
-                                arg.span,
-                                &format!(
-                                    "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                    self.mono.format_type(*param_ty),
-                                    self.mono.format_type(typed_expr.ty)
-                                ),
-                            ));
-                        }
+                        let typed_expr = if let Type::DynTrait(dyn_id) = *param_ty {
+                            let inner = self.check_expr(&arg.expr, None)?;
+                            if inner.ty == Type::DynTrait(dyn_id) {
+                                inner
+                            } else if inner.ty == Type::BoxDynTrait(dyn_id) {
+                                TypedExpr {
+                                    kind: TypedExprKind::DynCoerce {
+                                        dyn_id,
+                                        vtable_idx: usize::MAX,
+                                        expr: Box::new(inner),
+                                    },
+                                    ty: Type::DynTrait(dyn_id),
+                                }
+                            } else {
+                                let vtable_idx = self.mono.instantiate_vtable(dyn_id, inner.ty, arg.span)?;
+                                TypedExpr {
+                                    kind: TypedExprKind::DynCoerce {
+                                        dyn_id,
+                                        vtable_idx,
+                                        expr: Box::new(inner),
+                                    },
+                                    ty: Type::DynTrait(dyn_id),
+                                }
+                            }
+                        } else {
+                            let te = self.check_expr(&arg.expr, Some(*param_ty))?;
+                            if te.ty != *param_ty {
+                                return Err(err(
+                                    arg.span,
+                                    &format!(
+                                        "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
+                                        self.mono.format_type(*param_ty),
+                                        self.mono.format_type(te.ty)
+                                    ),
+                                ));
+                            }
+                            te
+                        };
                         place_args.push(PlaceArg {
                             group: arg_group,
                             is_mut: false,
@@ -1095,17 +1129,44 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             format_place_or_expr(&arg.expr),
                         )?;
 
-                        let typed_expr = self.check_expr(&arg.expr, Some(*param_ty))?;
-                        if typed_expr.ty != *param_ty {
-                            return Err(err(
-                                arg.span,
-                                &format!(
-                                    "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
-                                    self.mono.format_type(*param_ty),
-                                    self.mono.format_type(typed_expr.ty)
-                                ),
-                            ));
-                        }
+                        let typed_expr = if let Type::DynTrait(dyn_id) = *param_ty {
+                            let inner = self.check_expr(&arg.expr, None)?;
+                            if inner.ty == Type::DynTrait(dyn_id) {
+                                inner
+                            } else if inner.ty == Type::BoxDynTrait(dyn_id) {
+                                TypedExpr {
+                                    kind: TypedExprKind::DynCoerce {
+                                        dyn_id,
+                                        vtable_idx: usize::MAX,
+                                        expr: Box::new(inner),
+                                    },
+                                    ty: Type::DynTrait(dyn_id),
+                                }
+                            } else {
+                                let vtable_idx = self.mono.instantiate_vtable(dyn_id, inner.ty, arg.span)?;
+                                TypedExpr {
+                                    kind: TypedExprKind::DynCoerce {
+                                        dyn_id,
+                                        vtable_idx,
+                                        expr: Box::new(inner),
+                                    },
+                                    ty: Type::DynTrait(dyn_id),
+                                }
+                            }
+                        } else {
+                            let te = self.check_expr(&arg.expr, Some(*param_ty))?;
+                            if te.ty != *param_ty {
+                                return Err(err(
+                                    arg.span,
+                                    &format!(
+                                        "argument for '{param_name}' of '{callee_label}': expected {}, found {}",
+                                        self.mono.format_type(*param_ty),
+                                        self.mono.format_type(te.ty)
+                                    ),
+                                ));
+                            }
+                            te
+                        };
 
                         place_args.push(PlaceArg {
                             group: arg_group,
@@ -1183,7 +1244,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ));
                     }
                     match &arg.expr.kind {
-                        ExprKind::Callback { params, body } => {
+                        ExprKind::Callback { params, body, arrow_expr } => {
                             if params.len() != expected_cb.params.len() {
                                 return Err(err(
                                     arg.expr.span,
@@ -1253,7 +1314,20 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                             let saved_loop = self.loop_depth;
                             self.loop_depth = 0;
 
-                            let body_res = self.check_block(body, false);
+                            let synth_block;
+                            let check_block_ref: &Block = if let Some(ae) = arrow_expr {
+                                synth_block = Block {
+                                    statements: if expected_cb.return_type == Type::Void {
+                                        vec![Stmt::Expr { expr: (**ae).clone(), span: ae.span }]
+                                    } else {
+                                        vec![Stmt::Return { value: Some((**ae).clone()), span: ae.span }]
+                                    },
+                                };
+                                &synth_block
+                            } else {
+                                body
+                            };
+                            let body_res = self.check_block(check_block_ref, false);
 
                             self.loop_depth = saved_loop;
                             self.return_targets.pop();
