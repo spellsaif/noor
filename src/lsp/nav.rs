@@ -322,7 +322,7 @@ fn import_default_alias(path: &str) -> &str {
     trimmed.rsplit('/').next().unwrap_or(trimmed)
 }
 
-fn resolve_import_path(uri: &str, imp_path: &str, stdlib_dir: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn resolve_import_path(uri: &str, imp_path: &str, stdlib_dir: Option<&Path>) -> Option<PathBuf> {
     let rel_noor = if imp_path.ends_with(".noor") {
         imp_path.to_string()
     } else {

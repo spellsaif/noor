@@ -226,9 +226,12 @@ impl LspServer {
                 }
                 "textDocument/completion" => {
                     if let Some(req_id) = id {
+                        let stdlib_dir = self.stdlib_dir.as_deref();
                         let result = self
                             .doc_pos(&params)
-                            .map(|(_, text, line, col)| compute_completions(text, line, col))
+                            .map(|(uri, text, line, col)| {
+                                compute_completions(uri, text, line, col, stdlib_dir)
+                            })
                             .unwrap_or_else(|| Json::Array(Vec::new()));
                         write_response(writer, req_id, result)?;
                     }

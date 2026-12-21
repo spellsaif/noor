@@ -1,8 +1,93 @@
+use std::path::Path;
+
+use crate::module::embedded_stdlib_source;
 use crate::{lexer, parser};
 
 use super::json::{Json, json_obj};
 use super::lsp_range;
 use super::nav::format_type_ref;
+
+fn default_module_alias(path: &str) -> &str {
+    let tail = path.rsplit('/').next().unwrap_or(path);
+    tail.strip_suffix(".noor").unwrap_or(tail)
+}
+
+/// Scans `import` lines directly so completions still work when the current
+/// buffer has an incomplete trailing expression like `io.`.
+fn find_import_path_for_alias(text: &str, alias: &str) -> Option<String> {
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("import ") else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end_q) = rest.find('"') else {
+            continue;
+        };
+        let path = &rest[..end_q];
+        let after = rest[end_q + 1..].trim();
+        if let Some(as_rest) = after.strip_prefix("as ") {
+            let name: String = as_rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name == alias {
+                return Some(path.to_string());
+            }
+        } else if !after.starts_with('{') && default_module_alias(path) == alias {
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
+fn load_module_source_for_completion(
+    uri: &str,
+    imp_path: &str,
+    stdlib_dir: Option<&Path>,
+) -> Option<String> {
+    if let Some(src) = embedded_stdlib_source(imp_path)
+        && imp_path.starts_with("std/")
+    {
+        return Some(src.to_string());
+    }
+    if let Some(target) = super::nav::resolve_import_path(uri, imp_path, stdlib_dir)
+        && let Ok(src) = std::fs::read_to_string(&target)
+    {
+        return Some(src);
+    }
+    embedded_stdlib_source(imp_path).map(|s| s.to_string())
+}
+
+fn format_fun_detail(f: &crate::ast::Function) -> String {
+    let params: Vec<String> = f
+        .params
+        .iter()
+        .map(|p| {
+            let mode = match p.mode {
+                crate::ast::ParamMode::In => "",
+                crate::ast::ParamMode::Mut => "mut ",
+                crate::ast::ParamMode::Move => "move ",
+            };
+            let ty = p
+                .ty
+                .as_ref()
+                .map(format_type_ref)
+                .unwrap_or_else(|| "Self".to_string());
+            format!("{mode}{}: {ty}", p.name)
+        })
+        .collect();
+    let ret = f
+        .return_type
+        .as_ref()
+        .map(|t| format!(" {}", format_type_ref(t)))
+        .unwrap_or_default();
+    format!("fun {}({}){ret}", f.name, params.join(", "))
+}
 
 fn scan_decl_names(text: &str) -> Vec<(String, &'static str, i64)> {
     let mut out = Vec::new();
@@ -40,7 +125,13 @@ fn completion_item(label: &str, kind: i64, detail: Option<&str>) -> Json {
     json_obj(fields)
 }
 
-pub(super) fn compute_completions(text: &str, line: usize, col: usize) -> Json {
+pub(super) fn compute_completions(
+    uri: &str,
+    text: &str,
+    line: usize,
+    col: usize,
+    stdlib_dir: Option<&Path>,
+) -> Json {
     const STD_MODULES: &[&str] = &[
         "std/bytes",
         "std/cli",
@@ -126,7 +217,56 @@ pub(super) fn compute_completions(text: &str, line: usize, col: usize) -> Json {
     let mut seen = std::collections::HashSet::new();
 
     if is_dot {
-        // Methods from current document `impl` blocks (AST first, line-scan fallback for incomplete buffers)
+        // 1. Check for imported module qualified access (`alias.member`), e.g. `io.read_line`
+        let before_dot = &prefix_line[..ident_start - 1];
+        let qual_start = before_dot
+            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let qualifier = &before_dot[qual_start..];
+        if !qualifier.is_empty()
+            && let Some(imp_path) = find_import_path_for_alias(text, qualifier)
+            && let Some(mod_src) = load_module_source_for_completion(uri, &imp_path, stdlib_dir)
+            && let Ok(tokens) = lexer::tokenize(&mod_src)
+            && let Ok(mod_prog) = parser::parse(tokens)
+        {
+            for f in &mod_prog.functions {
+                if !f.name.starts_with('_')
+                    && f.name != "main"
+                    && f.name.starts_with(prefix)
+                    && seen.insert(f.name.clone())
+                {
+                    items.push(completion_item(&f.name, 3, Some(&format_fun_detail(f))));
+                }
+            }
+            for s in &mod_prog.structs {
+                if !s.name.starts_with('_')
+                    && s.name.starts_with(prefix)
+                    && seen.insert(s.name.clone())
+                {
+                    items.push(completion_item(&s.name, 22, Some(&format!("struct from {imp_path}"))));
+                }
+            }
+            for e in &mod_prog.enums {
+                if !e.name.starts_with('_')
+                    && e.name.starts_with(prefix)
+                    && seen.insert(e.name.clone())
+                {
+                    items.push(completion_item(&e.name, 13, Some(&format!("enum from {imp_path}"))));
+                }
+            }
+            for c in &mod_prog.consts {
+                if !c.name.starts_with('_')
+                    && c.name.starts_with(prefix)
+                    && seen.insert(c.name.clone())
+                {
+                    items.push(completion_item(&c.name, 21, Some(&format!("const from {imp_path}"))));
+                }
+            }
+            return Json::Array(items);
+        }
+
+        // 2. Methods from current document `impl` blocks (AST first, line-scan fallback for incomplete buffers)
         let mut parsed_ok = false;
         if let Ok(tokens) = lexer::tokenize(text)
             && let Ok(prog) = parser::parse(tokens)

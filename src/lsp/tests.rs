@@ -209,3 +209,16 @@ fn lsp_cross_module_hover_def_signature_references_and_rename() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn lsp_module_alias_dot_completion_for_std_io() {
+    let src = "import \"std/io\" as io;\nfun main() {\n    io.\n}\n";
+    let items = compute_completions("file:///tmp/demo.noor", src, 2, 7, None).to_json_string();
+    assert!(items.contains("\"label\":\"read_line\""), "items={items}");
+    assert!(items.contains("\"label\":\"read_all\""), "items={items}");
+    assert!(items.contains("\"label\":\"print\""), "items={items}");
+    assert!(items.contains("\"label\":\"flush\""), "items={items}");
+    assert!(!items.contains("\"label\":\"trim\""), "should not include common methods on module alias: {items}");
+    assert!(!items.contains("\"label\":\"push\""), "should not include common methods on module alias: {items}");
+    assert!(!items.contains("\"label\":\"main\""), "should not include local functions on module alias: {items}");
+}

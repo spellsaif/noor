@@ -38,6 +38,12 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("tls", include_str!("../std/tls.noor")),
 ];
 
+pub fn embedded_stdlib_source(name: &str) -> Option<&'static str> {
+    let key = name.strip_prefix("std/").unwrap_or(name);
+    let key = key.strip_suffix(".noor").unwrap_or(key);
+    EMBEDDED_STD.iter().find(|(k, _)| *k == key).map(|(_, src)| *src)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ModuleId {
     Disk(PathBuf),
