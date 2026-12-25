@@ -168,13 +168,15 @@ static inline int pthread_join(pthread_t t, void **ret) {{ (void)ret; WaitForSin
     let has_ptr_ops = uses_ptr_ops(program);
     let has_args = uses_args(program);
     let has_with_cstr = uses_with_cstr(program);
+    let with_bytes_lid = with_bytes_list_id(program);
     let uses_alloc = uses_string_or_list(program)
         || !program.futures.is_empty()
         || has_file
         || has_atomics
         || has_ptr_ops
         || has_args
-        || has_with_cstr;
+        || has_with_cstr
+        || with_bytes_lid.is_some();
     if uses_alloc {
         emit!(out, "typedef __SIZE_TYPE__ noor_usize;
 #ifdef NOOR_USE_MIMALLOC
@@ -261,7 +263,7 @@ extern void *memchr(const void *s, int c, noor_usize n);
     }
     emitln!(out);
 
-    if uses_string(program) || has_file || has_ptr_ops || has_args || has_with_cstr {
+    if uses_string(program) || has_file || has_ptr_ops || has_args || has_with_cstr || with_bytes_lid.is_some() {
         emit_string_runtime(&mut out);
     }
     if has_file {
@@ -898,6 +900,13 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
     // List runtime helpers (`new`, `push`, `pop`, `swap`, `with_pair_mut`, `at`).
     for l in &program.lists {
         emit_list_runtime_helpers(&mut out, l, program);
+    }
+    if let Some(lid) = with_bytes_lid {
+        let list_c = format!("noor_{}", program.lists[lid.0].c_name);
+        emit!(
+            out,
+            "NOOR_UNUSED static inline void noor_str_with_bytes(const noor_String *s, void *__env, void (*__cb)(void *, {list_c})) {{\n    {list_c} __v = {{ .data = (unsigned char *)noor_str_ptr(s), .len = noor_str_len(s), .cap = 0LL }};\n    __cb(__env, __v);\n}}\n\n"
+        );
     }
 
     // Map<K, V> open-addressing Robin Hood runtime helpers.

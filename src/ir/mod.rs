@@ -636,6 +636,11 @@ pub enum IrExprKind {
         s: Box<IrExpr>,
         callback: Box<IrCallArg>,
     },
+    StringWithBytes {
+        s: Box<IrExpr>,
+        callback: Box<IrCallArg>,
+        list_id: ListId,
+    },
     ExternCall {
         name: String,
         args: Vec<IrExpr>,

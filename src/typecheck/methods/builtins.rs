@@ -186,6 +186,63 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         Type::Int,
                     ));
                 }
+                "find_byte" => {
+                    let (byte_arg, start_arg) = self.check_two_val_args(
+                        "String.find_byte",
+                        (ParamMode::In, "byte", Type::Int),
+                        (ParamMode::In, "start", Type::Int),
+                        args,
+                        None,
+                        span,
+                    )?;
+                    return Ok(TypedExpr::builtin(
+                        BuiltinOp::StringFindByte,
+                        vec![typed_receiver, byte_arg, start_arg],
+                        Type::Int,
+                    ));
+                }
+                "find" => {
+                    let (needle_arg, start_arg) = self.check_two_val_args(
+                        "String.find",
+                        (ParamMode::In, "needle", Type::String),
+                        (ParamMode::In, "start", Type::Int),
+                        args,
+                        None,
+                        span,
+                    )?;
+                    return Ok(TypedExpr::builtin(
+                        BuiltinOp::StringFind,
+                        vec![typed_receiver, needle_arg, start_arg],
+                        Type::Int,
+                    ));
+                }
+                "with_bytes" => {
+                    let list_id = self.mono.instantiate_list(Type::UInt8);
+                    let cb_sig = CallbackSig {
+                        params: vec![CallbackParamSig {
+                            mode: ParamMode::In,
+                            ty: Type::List(list_id),
+                        }],
+                        return_type: Type::Void,
+                    };
+                    let self_place = self.readonly_receiver_place(receiver);
+                    let callback = self.check_one_cb_arg(
+                        "String.with_bytes",
+                        "cb",
+                        cb_sig,
+                        args,
+                        self_place,
+                        span,
+                    )?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::StringWithBytes {
+                            s: Box::new(typed_receiver),
+                            callback: Box::new(callback),
+                            list_id,
+                        },
+                        ty: Type::Void,
+                    });
+                }
                 "with_cstr" => {
                     let cb_sig = CallbackSig {
                         params: vec![CallbackParamSig {
@@ -240,6 +297,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         "len",
                         "is_empty",
                         "byte_at",
+                        "find_byte",
+                        "find",
                         "slice",
                         "substr",
                         "contains",
@@ -248,6 +307,7 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         "trim",
                         "split",
                         "clone",
+                        "with_bytes",
                         "with_cstr",
                     ];
                     let hint = crate::diag::closest_match(method, candidates.iter().copied())

@@ -694,6 +694,7 @@ impl<'a> PollEmitter<'a> {
                 }
             }
             IrExprKind::StringWithCstr { s: e, callback }
+            | IrExprKind::StringWithBytes { s: e, callback, .. }
             | IrExprKind::SharedWith { shared: e, callback }
             | IrExprKind::MutexLock { mutex: e, callback }
             | IrExprKind::RwLockRead { rwlock: e, callback }

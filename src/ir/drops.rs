@@ -563,6 +563,7 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::Println { arg: e }
         | TypedExprKind::Assert { cond: e, .. } => typed_expr_has_try(e),
         TypedExprKind::StringWithCstr { s: a, callback: b }
+        | TypedExprKind::StringWithBytes { s: a, callback: b, .. }
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
         | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
         | TypedExprKind::ListTryGet { list: a, index: b, .. }
