@@ -215,6 +215,7 @@ long long noor_net_tcp_send_nb(int fd, void *buf, noor_usize len) {
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <errno.h>
 #include <string.h>
 int noor_net_tcp_connect(const char *host, int port) {
@@ -274,6 +275,26 @@ int noor_net_tcp_local_port(int fd) {
     return (int)ntohs(sa.sin_port);
 }
 int noor_net_tcp_accept(int fd) {
+    /* On macOS/BSD, SO_RCVTIMEO does not apply to accept(); poll first when set. */
+    struct timeval tv;
+    socklen_t tvlen = (socklen_t)sizeof(tv);
+    memset(&tv, 0, sizeof(tv));
+    if (getsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, &tvlen) == 0 && (tv.tv_sec > 0 || tv.tv_usec > 0)) {
+        long long timeout_ms = (long long)tv.tv_sec * 1000LL + (long long)(tv.tv_usec / 1000);
+        if (timeout_ms <= 0) timeout_ms = 1;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int rc = poll(&pfd, 1, (int)timeout_ms);
+        if (rc == 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (rc < 0) {
+            return -1;
+        }
+    }
     int c = accept(fd, 0, 0);
 #ifdef SO_NOSIGPIPE
     if (c >= 0) {
