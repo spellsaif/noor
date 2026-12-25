@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-25
+
+### Added
+
+- **Fast Safe `String` Scanning (`PR #30`)**:
+  - Added SIMD-backed `String.find_byte(byte, start)` (`memchr`) and `String.find(needle, start)` (`memchr` + `memcmp`).
+  - Added zero-copy scoped `String.with_bytes(fun(bytes) { ... })` yielding a read-only `in List<UInt8>` view without `unsafe`, heap allocation, or inner-loop SSO tag checks.
+  - Added `while`-loop pointer/length hoisting for immutable `String` variables indexed with `String.byte_at` in `src/codegen/emit/opt.rs`.
+
 ## [0.4.0] - 2026-12-25
 
 ### Added
