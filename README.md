@@ -234,9 +234,16 @@ task fun run_async(move tx: Sender<String>) Int {
 }
 ```
 
-### 6. Native Testing (`test`, `assert`, `assert_eq`) & C FFI (`extern` / `unsafe`)
+### 6. `@derive`, Contracts (`requires`/`ensures`), Native Testing & C FFI
 
-- **Native Tests:** `test "name" { ... }` blocks are **stripped** during `noor run` / `noor build` and executed by `noor test` (with `assert(cond)` and `assert_eq(a, b)`):
+- **Compile-time `@derive(...)`:** Zero-reflection codegen for `struct` and `enum` supporting `Eq`, `Clone`, `Debug`, and `Json`:
+  ```noor
+  @derive(Eq, Clone, Debug, Json)
+  struct Point { x: Int, y: Int }
+  ```
+- **Zero-refcount range slices:** `StrSlice` and `BytesSlice` in `std/bytes` (`view.borrow_slice(offset, count)`) slice `StrView`/`BytesView` with zero atomic refcount bumps and zero heap allocations.
+- **Contracts (`requires` / `ensures`):** Lightweight precondition and postcondition assertions inside functions (`requires b != 0;`, `ensures res >= 0;`).
+- **Native Tests, Property Shrinking & DST:** `test "name" { ... }` blocks are **stripped** during `noor run` / `noor build` and executed by `noor test` (with `assert(cond)` and `assert_eq(a, b)`). Pair with `std/prop` (seeded `PropRng`, replayable `Tape`, `shrink_tape`, `check_tape`) and `std/sim` (`SimWorld` virtual clock & deterministic fault injection):
   ```noor
   test "basic math and casts" {
       let b: UInt8 = 12;
@@ -248,12 +255,13 @@ task fun run_async(move tx: Sender<String>) Int {
 
 ---
 
-## Standard Library (18 Bundled Modules)
+## Standard Library (21 Bundled Modules)
 
-Noor embeds 18 standard library modules directly into the compiler binary:
+Noor embeds 21 standard library modules directly into the compiler binary:
 - **Core I/O, Strings & System:** [`std/io`](./std/io.noor), [`std/fs`](./std/fs.noor), [`std/path`](./std/path.noor), [`std/time`](./std/time.noor), [`std/env`](./std/env.noor), [`std/process`](./std/process.noor), [`std/cli`](./std/cli.noor), [`std/string`](./std/string.noor), [`std/log`](./std/log.noor)
-- **Networking & Data:** [`std/net`](./std/net.noor), [`std/tls`](./std/tls.noor) (HTTPS/TLS via system OpenSSL), [`std/http`](./std/http.noor) (blocking & async HTTP/1.1 client & server), [`std/json`](./std/json.noor) (RFC-8259 parser + zero-reflection compile-time `json.encode(val)` / `json.decode<T>(text)`), [`std/csv`](./std/csv.noor), [`std/bytes`](./std/bytes.noor)
+- **Networking & Data:** [`std/net`](./std/net.noor), [`std/tls`](./std/tls.noor) (HTTPS/TLS via system OpenSSL), [`std/http`](./std/http.noor) (blocking & async HTTP/1.1 client & server), [`std/json`](./std/json.noor) (RFC-8259 parser + zero-reflection compile-time `json.encode(val)` / `json.decode<T>(text)`), [`std/csv`](./std/csv.noor), [`std/bytes`](./std/bytes.noor) (`ByteBuf`, `ByteReader`, `BytesView`/`StrView`, zero-refcount `BytesSlice`/`StrSlice`)
 - **Math, Randomness & Crypto:** [`std/math`](./std/math.noor), [`std/rand`](./std/rand.noor), [`std/crypto`](./std/crypto.noor) (SHA-256, HMAC-SHA256, constant-time compare, random tokens)
+- **Testing, Capabilities & Simulation:** [`std/prop`](./std/prop.noor) (seeded `PropRng`, `for_all`, `shrink_int`, replayable `Tape`, `shrink_tape`, `check_tape`), [`std/caps`](./std/caps.noor) (in-memory `MemFs`, `FixedClock`, `FakeEnv`, `LoopbackHttp` handlers), [`std/sim`](./std/sim.noor) (`SimWorld` deterministic simulation scheduler & fault injection)
 
 See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
 
@@ -264,11 +272,12 @@ See [`docs/stdlib.md`](./docs/stdlib.md) for the full API reference.
 ```text
 noor --help | --version
 noor init  [dir]
-noor check [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]
+noor check [--caps] [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]
 noor run   [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>]
            [--stdlib <dir>] [--link <lib>]... [<file.noor>] [-- <args>...]
-noor build [--emit-c[=<path>|-]] [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
+noor build [--emit <exe|staticlib|cdylib|c>] [--target <host|wasm32|android-arm64|ios-arm64>]
+           [--emit-c[=<path>|-]] [--release] [--debug|-g] [--no-restrict] [--error-format <text|json>]
            [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>]
            [--stdlib <dir>] [--link <lib>]... [-o|--output <path>] [<file.noor>]
 noor fmt   [--check] [<file.noor|dir>...]
@@ -290,8 +299,11 @@ noor/
 ├── build.rs                   # Linux bundled TinyCC (libtcc) + 8MB Windows stack reserve
 ├── src/
 │   ├── lexer.rs               # Tokenizer & source locations
-│   ├── ast.rs                 # AST definitions (including TestBlock & Cast)
-│   ├── parser.rs              # Recursive-descent parser & generic disambiguation
+│   ├── ast.rs                 # AST definitions (including TestBlock, Cast & derives)
+│   ├── parser/                # Recursive-descent parser, @derive & requires/ensures
+│   ├── derive.rs              # Compile-time @derive(Eq, Clone, Debug, Json) expansion
+│   ├── caps.rs                # Transitive ambient capability inference (--caps)
+│   ├── cache.rs               # Early-cutoff (sig_hash, body_hash) & build artifact cache
 │   ├── manifest.rs            # noor.toml / noor.lock parser, SHA-256 & git/path/C deps
 │   ├── module.rs              # Package, std/ & file import linker
 │   ├── diag.rs                # Structured text/JSON diagnostics
@@ -299,14 +311,14 @@ noor/
 │   ├── lib.rs                 # Public compilation & test-harness APIs
 │   ├── typecheck/             # Traits, bounds, monomorphization, aliasing & Tarjan SCC
 │   ├── ir/                    # Ownership IR, partial moves, `?` cleanup & drop synthesis
-│   ├── codegen/               # C codegen, async state machines, Win32/POSIX shims & restrict
-│   └── main.rs                # CLI (`init`, `run`, `build`, `test`, `--tokens`, `--ast`)
-├── std/                       # 18 bundled stdlib modules (`net`, `tls`, `http`, `json`, `csv`, `string`, `log`, `path`, `time`, `fs`, `io`, `env`, `process`, `math`, `rand`, `bytes`, `cli`, `crypto`)
+│   ├── codegen/               # C codegen, library exports, wasm32 guards & async state machines
+│   └── main.rs                # CLI (`init`, `check`, `run`, `build`, `test`, `fmt`, `lsp`)
+├── std/                       # 21 bundled stdlib modules (incl. `prop`, `caps`, `sim`)
 ├── vscode/                    # Zero-dependency VS Code extension wired to `noor lsp`
-├── docs/                      # `spec.md`, `ownership.md`, `stdlib.md`
+├── docs/                      # mdBook documentation site (`spec.md`, `ownership.md`, `stdlib.md`, ...)
 ├── third_party/tinycc/        # Vendored TinyCC (LGPL-2.1) for Linux dev runs
 ├── tests/                     # Compiler unit, ASan/UBSan, TSan & CLI tooling tests
-├── examples/                  # Runnable `.noor` examples
+├── examples/                  # Runnable `.noor` examples (incl. `noor_sqlite`, `noor_regex`, `noor_native_lib`)
 └── benches/                   # Cross-language benchmark suite
 ```
 

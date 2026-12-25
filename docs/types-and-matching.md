@@ -102,3 +102,33 @@ fun main() {
 ## Primitive `.to_string()` & Typed JSON
 
 All scalar primitives—`Int`, sized integers (`Int8`/`Int16`/`Int32`, `UInt8`/`UInt16`/`UInt32`/`UInt64`), `Float`, `Float32`, and `Bool`—support `.to_string()`. User `struct` and `enum` types also work directly with compile-time `json.encode(val)` and `json.decode<T>(text)` via `import "std/json";`.
+
+---
+
+## Compile-Time `@derive(...)`
+
+Attach `@derive(Eq, Clone, Debug, Json)` to any `struct` or `enum` to generate standard methods at compile time with zero runtime reflection:
+
+| Derive | Generated Method | Purpose |
+| :--- | :--- | :--- |
+| `Eq` | `fun eq(in self, in other: T) Bool` | Structural equality across fields or enum variants |
+| `Clone` | `fun clone(in self) T` | Deep copy (copying primitives directly, calling `.clone()` otherwise) |
+| `Debug` | `fun debug(in self) String` | Human-readable representation |
+| `Json` | `fun to_json(in self) String` | JSON serialization without needing `std/json` imported |
+
+```noor
+@derive(Eq, Clone, Debug, Json)
+struct Point {
+    x: Int,
+    y: Int,
+}
+
+fun main() {
+    let p1 = Point { x: 10, y: 20 };
+    let p2 = p1.clone();
+    assert(p1.eq(p2));
+    println(p1.debug());   // Point { x: 10, y: 20 }
+    println(p1.to_json()); // {"x":10,"y":20}
+}
+```
+

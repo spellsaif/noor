@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Cross-Target & Library Outputs (`--emit`, `--target`)**:
+  - Added `--emit <exe|staticlib|cdylib|c>` with automatic `NOOR_EXPORT` C-ABI wrappers (omitting `int main(...)` for libraries).
+  - Added `--target <host|wasm32|android-arm64|ios-arm64>` with `NOOR_TARGET_WASM32` guards for minimal WebAssembly builds, Android NDK clang, and iOS `xcrun` clang.
+- **Zero-Refcount `StrSlice` / `BytesSlice` Views (`std/bytes`)**:
+  - Added `Copy`, non-refcounted `StrSlice` and `BytesSlice` plus `borrow_slice`, `view`, `read_byte`, `slice_to_string`, `slice_to_byte_buf`, and `slice_eq_str`.
+- **Compile-Time `@derive(Eq, Clone, Debug, Json)` (`src/derive.rs`)**:
+  - Added `@derive(...)` syntax on `struct` and `enum` definitions expanding to `eq`, `clone`, `debug`, and `to_json` methods before type checking.
+- **Signature-Hashed Early-Cutoff Incremental Cache (`src/cache.rs`)**:
+  - Added FNV-1a build/check caching (disable via `NOOR_NO_CACHE=1`) and span-independent per-definition `(sig_hash, body_hash, deps)` early-cutoff invalidation without creating `build/` during `noor check`.
+- **Inferred Capabilities, Contracts, Tape Shrinking & DST**:
+  - Added `src/caps.rs` transitive ambient capability inference exposed via `noor check --caps`.
+  - Added `std/caps` (`MemFs`, `FixedClock`, `FakeEnv`, `LoopbackHttp`), `std/prop` (`PropRng`, `for_all`, `shrink_int`, `Tape`, `shrink_tape`, `check_tape`), and `std/sim` (`SimWorld`, `SimEvent` deterministic scheduler & fault injection).
+  - Added contextual `requires` / `ensures` contract statements desugared to `assert(...)`.
+- **Flagship `[c_deps]` & Native Library Examples**:
+  - Added `examples/noor_sqlite/`, `examples/noor_regex/`, and `examples/noor_native_lib/`.
 - **Language Server (`noor lsp`) & VS Code Extension (`vscode/`)**:
   - Full LSP implementation with live diagnostics, hover types/signatures, go-to-definition, document symbols, completion (keywords, locals, functions, fields, methods, module exports), signature help, and formatting (`noor fmt`).
   - Zero-dependency VS Code extension with TextMate grammar, language configuration, and LSP client integration (`vscode/test/` suite).

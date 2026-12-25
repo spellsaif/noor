@@ -128,3 +128,21 @@ Binary buffers, framing, and codecs.
 - **`std/time`**: `time.now_ms()`, `time.monotonic_ms()`, `time.sleep_ms(ms)`, `time.Instant.now()`, `inst.elapsed_ms()`.
 - **`std/math`**: `PI`, `E`, `TAU`, `sqrt`, `pow`, `abs`, `floor`, `ceil`, `round`, `sin`, `cos`, `tan`, `log`, `exp`, `min`, `max`, `clamp`.
 - **`std/rand`**: `Rng.seed(s)`, `Rng.from_entropy()`, `.next_int()`, `.next_float()`, `.next_bool()`, `.chance(p)`, `.int_range(lo, hi)`, `.int_inclusive(lo, hi)`, `.choose_index(len)`, `rand.shuffle<T>(mut rng, mut items)`.
+
+---
+
+## `import "std/prop";`, `import "std/caps";`, `import "std/sim";`
+
+- **`std/prop`** (Seeded property testing & shrinking):
+  - `PropRng.new(seed)`, `.next_int(lo, hi)`, `.next_bool()`, `.next_ascii_string(max_len)`.
+  - `for_all(seed, trials, prop)`, `shrink_int(failing, target, prop)`.
+  - `Tape.from_seed(seed, len)`, `Tape.from_list(data)`, `.clone()`, `.len()`, `.reset()`, `.next_int(lo, hi)`, `.next_bool()`, `.next_ascii_string(max_len)`.
+  - `shrink_tape(failing, prop)` and `check_tape(seed, trials, tape_len, prop) -> Option<Tape>`.
+- **`std/caps`** (Deterministic in-memory capability handlers for testing):
+  - `MemFs.new()`, `.write_text(path, text)`, `.read_text(path) -> Option<String>`, `.exists(path)`, `.remove(path)`, `.file_count()`.
+  - `FixedClock.at(ms)`, `.now_ms()`, `.advance_ms(delta)`, `.sleep_ms(delta)`.
+  - `FakeEnv.new()`, `.set(key, val)`, `.get(key) -> Option<String>`, `.remove(key)`.
+  - `LoopbackHttp.new()`, `.route(path, body)`, `.get(path) -> Option<String>`, `.route_count()`.
+- **`std/sim`** (Deterministic Simulation Testing):
+  - `SimWorld.new(seed)`, `.now_ms()`, `.pending()`, `.trace_len()`, `.next_int(lo, hi)`, `.should_fail(percent)`, `.schedule(delay_ms, task_id, tag)`, `.next_event() -> Option<SimEvent>`, `.run_until_idle()`.
+
