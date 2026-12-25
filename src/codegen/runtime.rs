@@ -82,6 +82,19 @@ pub(super) fn uses_with_cstr(program: &IrProgram) -> bool {
     program_has_expr(program, &|e| matches!(e.kind, IrExprKind::StringWithCstr { .. }))
 }
 
+pub(super) fn with_bytes_list_id(program: &IrProgram) -> Option<ListId> {
+    let mut found = None;
+    let _ = crate::ir::visit::any_in_program(program, &mut |e| {
+        if let IrExprKind::StringWithBytes { list_id, .. } = e.kind {
+            found = Some(list_id);
+            true
+        } else {
+            false
+        }
+    });
+    found
+}
+
 pub(super) fn emit_file_runtime_helpers(out: &mut String, program: &IrProgram) {
     emit!(out, "NOOR_UNUSED static inline noor_String noor_read_fp_all(FILE *fp) {{
     noor_usize cap = 256ULL, len = 0ULL;

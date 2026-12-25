@@ -46,7 +46,8 @@ pub fn find_in_expr<T>(
         | IrExprKind::BlockOn { future: base, .. }
         | IrExprKind::SpawnTask { future: base, .. }
         | IrExprKind::SleepMs { ms: base, .. }
-        | IrExprKind::StringWithCstr { s: base, .. } => find_in_expr(base, expr_f),
+        | IrExprKind::StringWithCstr { s: base, .. }
+        | IrExprKind::StringWithBytes { s: base, .. } => find_in_expr(base, expr_f),
 
         IrExprKind::Binary { left, right, .. }
         | IrExprKind::ListTryGet { list: left, index: right, .. }

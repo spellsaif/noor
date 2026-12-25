@@ -8,6 +8,7 @@ use crate::ast::{AssignOp, BinaryOp, ParamMode};
 struct EmitFastCtx {
     cached_slices: HashSet<String>,
     fast_lists: HashMap<String, String>,
+    fast_strings: HashMap<String, (String, String)>,
     slice_abi: HashMap<String, HashSet<usize>>,
 }
 
@@ -55,6 +56,135 @@ pub(in crate::codegen) fn is_cached_slice(c_name: &str) -> bool {
 
 pub(in crate::codegen) fn fast_list_ptr(c_name: &str) -> Option<String> {
     FAST_CTX.with(|ctx| ctx.borrow().fast_lists.get(c_name).cloned())
+}
+
+pub(in crate::codegen) struct FastStringsGuard {
+    prev: HashMap<String, (String, String)>,
+}
+
+impl Drop for FastStringsGuard {
+    fn drop(&mut self) {
+        FAST_CTX.with(|ctx| {
+            ctx.borrow_mut().fast_strings = std::mem::take(&mut self.prev);
+        });
+    }
+}
+
+pub(in crate::codegen) fn enter_fast_strings(
+    strings: HashMap<String, (String, String)>,
+) -> FastStringsGuard {
+    let prev = FAST_CTX.with(|ctx| {
+        let mut guard = ctx.borrow_mut();
+        let old = guard.fast_strings.clone();
+        guard.fast_strings.extend(strings);
+        old
+    });
+    FastStringsGuard { prev }
+}
+
+pub(in crate::codegen) fn fast_string_view(c_name: &str) -> Option<(String, String)> {
+    FAST_CTX.with(|ctx| ctx.borrow().fast_strings.get(c_name).cloned())
+}
+
+/// Collects local `String` variables used with `StringByteAt` inside `body` that are
+/// declared outside `body` and never reassigned or passed by `mut`/`move` in `body`.
+pub(in crate::codegen) fn collect_hoistable_strings(body: &[IrStmt]) -> Vec<String> {
+    let mut used = std::collections::BTreeSet::new();
+    let mut excluded = HashSet::new();
+    fn walk_expr(e: &IrExpr, used: &mut std::collections::BTreeSet<String>, excluded: &mut HashSet<String>) {
+        match &e.kind {
+            IrExprKind::BuiltinCall { op, args } => {
+                if *op == BuiltinOp::StringByteAt
+                    && let Some(first) = args.first()
+                    && let IrExprKind::Var { c_name, is_mut_param: false } = &first.kind
+                {
+                    used.insert(c_name.clone());
+                }
+                for a in args {
+                    walk_expr(a, used, excluded);
+                }
+            }
+            IrExprKind::Call { args, .. } => {
+                for a in args {
+                    if let IrCallArg::Value { mode, expr } = a {
+                        if matches!(mode, ParamMode::Mut | ParamMode::Move)
+                            && let IrExprKind::Var { c_name, .. } = &expr.kind
+                        {
+                            excluded.insert(c_name.clone());
+                        }
+                        walk_expr(expr, used, excluded);
+                    }
+                }
+            }
+            IrExprKind::Binary { left, right, .. } => {
+                walk_expr(left, used, excluded);
+                walk_expr(right, used, excluded);
+            }
+            IrExprKind::Unary { expr, .. } | IrExprKind::Cast { expr, .. } => {
+                walk_expr(expr, used, excluded);
+            }
+            IrExprKind::FieldAccess { base, .. } => walk_expr(base, used, excluded),
+            IrExprKind::Index { base, index } => {
+                walk_expr(base, used, excluded);
+                walk_expr(index, used, excluded);
+            }
+            _ => {}
+        }
+    }
+    fn walk_stmt(s: &IrStmt, used: &mut std::collections::BTreeSet<String>, excluded: &mut HashSet<String>) {
+        match s {
+            IrStmt::Let { c_name, value, .. } => {
+                excluded.insert(c_name.clone());
+                walk_expr(value, used, excluded);
+            }
+            IrStmt::Assign { target, value, .. } => {
+                if let IrExprKind::Var { c_name, .. } = &target.kind {
+                    excluded.insert(c_name.clone());
+                }
+                walk_expr(target, used, excluded);
+                walk_expr(value, used, excluded);
+            }
+            IrStmt::Expr(e) => walk_expr(e, used, excluded),
+            IrStmt::Return { value, .. } => {
+                if let Some((e, _)) = value {
+                    walk_expr(e, used, excluded);
+                }
+            }
+            IrStmt::If { cond, then_body, else_body } => {
+                walk_expr(cond, used, excluded);
+                for st in then_body {
+                    walk_stmt(st, used, excluded);
+                }
+                if let Some(eb) = else_body {
+                    for st in eb {
+                        walk_stmt(st, used, excluded);
+                    }
+                }
+            }
+            IrStmt::While { cond, body } => {
+                walk_expr(cond, used, excluded);
+                for st in body {
+                    walk_stmt(st, used, excluded);
+                }
+            }
+            IrStmt::For { var_c_name, iter, body, .. } => {
+                excluded.insert(var_c_name.clone());
+                walk_expr(iter, used, excluded);
+                for st in body {
+                    walk_stmt(st, used, excluded);
+                }
+            }
+            IrStmt::DropDirect { local_c_name, .. }
+            | IrStmt::DropIfFlag { local_c_name, .. } => {
+                excluded.insert(local_c_name.clone());
+            }
+            _ => {}
+        }
+    }
+    for st in body {
+        walk_stmt(st, &mut used, &mut excluded);
+    }
+    used.into_iter().filter(|s| !excluded.contains(s)).collect()
 }
 
 pub(in crate::codegen) struct SliceAbiGuard {

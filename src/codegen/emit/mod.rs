@@ -482,6 +482,32 @@ pub(super) fn emit_block_with_thread_ret(
                     thread_ret,
                     opts,
                 ) {
+                    let hoist_strs = opt::collect_hoistable_strings(body);
+                    let mut fast_strs = std::collections::HashMap::new();
+                    for s_name in hoist_strs {
+                        if opt::fast_string_view(&s_name).is_some() {
+                            continue;
+                        }
+                        let hid = *temp_counter;
+                        *temp_counter += 1;
+                        let p_var = format!("__noor_sptr_{hid}");
+                        let l_var = format!("__noor_slen_{hid}");
+                        emitln!(
+                            out,
+                            "{pad}const unsigned char *{p_var} = (const unsigned char *)noor_str_ptr(&{s_name});"
+                        );
+                        emitln!(out, "{pad}long long {l_var} = noor_str_len(&{s_name});");
+                        fast_strs.insert(s_name, (p_var, l_var));
+                    }
+                    let _str_guard = if !fast_strs.is_empty() {
+                        let mut merged = std::collections::HashMap::new();
+                        for (k, v) in fast_strs {
+                            merged.insert(k, v);
+                        }
+                        Some(opt::enter_fast_strings(merged))
+                    } else {
+                        None
+                    };
                     let cond_c = strip_outer_parens(&emit_expr(cond, program)).to_string();
                     emitln!(out, "{pad}while ({cond_c}) {{");
                     emit_block_with_thread_ret(

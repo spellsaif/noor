@@ -614,6 +614,8 @@ pub enum BuiltinOp {
     StringTrim,
     StringSplit,
     StringByteAt,
+    StringFindByte,
+    StringFind,
     StringFromByte,
     StringFromBytes,
     // Primitive to_string
@@ -1119,6 +1121,11 @@ pub enum TypedExprKind {
     StringWithCstr {
         s: Box<TypedExpr>,
         callback: Box<TypedExpr>,
+    },
+    StringWithBytes {
+        s: Box<TypedExpr>,
+        callback: Box<TypedExpr>,
+        list_id: ListId,
     },
     ExternCall {
         name: String,

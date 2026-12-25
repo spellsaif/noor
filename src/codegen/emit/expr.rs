@@ -971,6 +971,11 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let cb_c = emit_call_arg_c(callback, program);
             format!("noor_str_with_cstr({s_c}, {cb_c})")
         }
+        IrExprKind::StringWithBytes { s, callback, .. } => {
+            let s_addr = emit_place_or_temp_addr(s, program);
+            let cb_c = emit_call_arg_c(callback, program);
+            format!("noor_str_with_bytes({s_addr}, {cb_c})")
+        }
         IrExprKind::ExternCall {
             name,
             args,
@@ -1273,7 +1278,27 @@ fn emit_builtin_call(op: BuiltinOp, args: &[IrExpr], ret_ty: Type, program: &IrP
         BuiltinOp::StringTrim => format!("noor_str_trim({})", addr(0)),
         BuiltinOp::StringSlice => format!("noor_str_slice({}, {})", addr(0), val(1)),
         BuiltinOp::StringTrySlice => format!("noor_str_try_slice({}, {})", addr(0), val(1)),
-        BuiltinOp::StringByteAt => format!("noor_str_byte_at({}, {})", addr(0), val(1)),
+        BuiltinOp::StringByteAt => {
+            if let IrExprKind::Var {
+                c_name,
+                is_mut_param: false,
+            } = &args[0].kind
+                && let Some((p_var, l_var)) = opt::fast_string_view(c_name)
+            {
+                let idx_c = val(1);
+                format!(
+                    "(__extension__ ({{ long long __noor_bi = ({idx_c}); if (NOOR_UNLIKELY(__noor_bi < 0LL || __noor_bi >= {l_var})) noor_panic(\"String.byte_at index out of bounds\"); (long long){p_var}[__noor_bi]; }}))"
+                )
+            } else {
+                format!("noor_str_byte_at({}, {})", addr(0), val(1))
+            }
+        }
+        BuiltinOp::StringFindByte => {
+            format!("noor_str_find_byte({}, {}, {})", addr(0), val(1), val(2))
+        }
+        BuiltinOp::StringFind => {
+            format!("noor_str_find({}, {}, {})", addr(0), addr(1), val(2))
+        }
         BuiltinOp::StringContains => format!("noor_str_contains({}, {})", addr(0), addr(1)),
         BuiltinOp::StringStartsWith => format!("noor_str_starts_with({}, {})", addr(0), addr(1)),
         BuiltinOp::StringCompare => format!("noor_str_compare({}, {})", addr(0), addr(1)),

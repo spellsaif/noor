@@ -684,6 +684,20 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            TypedExprKind::StringWithBytes {
+                s,
+                callback,
+                list_id,
+            } => {
+                let ir_s = self.lower_expr(s, false, pre, post_writes, temp_drops)?;
+                let ir_cb = self.lower_callback_arg(callback)?;
+                IrExprKind::StringWithBytes {
+                    s: Box::new(ir_s),
+                    callback: Box::new(ir_cb),
+                    list_id: *list_id,
+                }
+            }
+
             TypedExprKind::ExternCall {
                 name,
                 args,

@@ -112,6 +112,43 @@ NOOR_UNUSED static inline long long noor_str_byte_at(const noor_String *s, long 
     return (long long)(unsigned char)noor_str_ptr(s)[idx];
 }
 
+NOOR_UNUSED static inline long long noor_str_find_byte(const noor_String *s, long long byte, long long start) {
+    long long n = noor_str_len(s);
+    if (start < 0LL) start = 0LL;
+    if (start >= n) return -1LL;
+    const char *base = noor_str_ptr(s);
+    const void *hit = memchr(base + start, (int)(byte & 0xFFLL), (noor_usize)(n - start));
+    if (!hit) return -1LL;
+    return (long long)((const char *)hit - base);
+}
+
+NOOR_UNUSED static inline long long noor_str_find(const noor_String *s, const noor_String *needle, long long start) {
+    long long n = noor_str_len(s);
+    long long m = noor_str_len(needle);
+    if (start < 0LL) start = 0LL;
+    if (m == 0LL) return (start <= n) ? start : -1LL;
+    if (start > n - m) return -1LL;
+    const char *hay = noor_str_ptr(s);
+    const char *nd = noor_str_ptr(needle);
+    unsigned char first = (unsigned char)nd[0];
+    if (m == 1LL) {
+        const void *hit = memchr(hay + start, (int)first, (noor_usize)(n - start));
+        return hit ? (long long)((const char *)hit - hay) : -1LL;
+    }
+    const char *cur = hay + start;
+    const char *limit = hay + (n - m) + 1;
+    while (cur < limit) {
+        const void *hit = memchr(cur, (int)first, (noor_usize)(limit - cur));
+        if (!hit) return -1LL;
+        const char *cand = (const char *)hit;
+        if (memcmp(cand + 1, nd + 1, (noor_usize)(m - 1LL)) == 0) {
+            return (long long)(cand - hay);
+        }
+        cur = cand + 1;
+    }
+    return -1LL;
+}
+
 NOOR_UNUSED static inline char *noor_dup_cstr(noor_String s) {
     long long n = noor_str_len(&s);
     char *buf = (char *)malloc((noor_usize)(n + 1LL));
