@@ -92,7 +92,7 @@ test "noor_doc parses all 18 real std/*.noor modules and renders Markdown cleanl
         i += 1;
     }
 
-    assert_eq(module_count, 18);
+    assert_eq(module_count, 21);
     assert(saw_crypto);
     assert(saw_bytes);
     assert(total_structs >= 15);
