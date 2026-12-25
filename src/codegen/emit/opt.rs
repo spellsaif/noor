@@ -145,11 +145,7 @@ pub(in crate::codegen) fn collect_hoistable_strings(body: &[IrStmt]) -> Vec<Stri
                 walk_expr(value, used, excluded);
             }
             IrStmt::Expr(e) => walk_expr(e, used, excluded),
-            IrStmt::Return { value, .. } => {
-                if let Some((e, _)) = value {
-                    walk_expr(e, used, excluded);
-                }
-            }
+            IrStmt::Return { value: Some((e, _)), .. } => walk_expr(e, used, excluded),
             IrStmt::If { cond, then_body, else_body } => {
                 walk_expr(cond, used, excluded);
                 for st in then_body {
