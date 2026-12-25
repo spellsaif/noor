@@ -54,6 +54,27 @@ impl Parser {
                 self.expect(&TokenKind::Semicolon, "';' after 'continue'")?;
                 Ok(Stmt::Continue { span })
             }
+            TokenKind::Ident(ref kw) if kw == "requires" || kw == "ensures" => {
+                let span = self.span();
+                self.advance();
+                let cond = self.parse_expr()?;
+                self.expect(&TokenKind::Semicolon, "';' after contract condition")?;
+                Ok(Stmt::Expr {
+                    expr: Expr {
+                        kind: ExprKind::Call {
+                            callee: "assert".to_string(),
+                            type_args: Vec::new(),
+                            args: vec![CallArg {
+                                mode: ArgMode::In,
+                                expr: cond,
+                                span,
+                            }],
+                        },
+                        span,
+                    },
+                    span,
+                })
+            }
             _ => {
                 let span = self.span();
                 let expr = self.parse_expr()?;

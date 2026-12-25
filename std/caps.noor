@@ -1,0 +1,207 @@
+// Deterministic, in-memory capability handlers for zero-mock testing (`import "std/caps";`).
+//
+// Pair with Noor's inferred capabilities (`noor check --caps`) to swap real FS, clock,
+// environment, and HTTP endpoints in tests without runtime containers or signature churn.
+
+struct MemFs {
+    keys: List<String>,
+    vals: List<String>,
+}
+
+impl MemFs {
+    fun new() MemFs {
+        return MemFs {
+            keys: List<String>.new(),
+            vals: List<String>.new(),
+        };
+    }
+
+    fun write_text(mut self, in path: String, in contents: String) {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == path {
+                self.vals[i] = contents.clone();
+                return;
+            }
+            i += 1;
+        }
+        self.keys.push(path.clone());
+        self.vals.push(contents.clone());
+    }
+
+    fun read_text(in self, in path: String) Option<String> {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == path {
+                return Some(self.vals[i].clone());
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    fun exists(in self, in path: String) Bool {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == path {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    fun remove(mut self, in path: String) Bool {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == path {
+                let last = n - 1;
+                if i != last {
+                    self.keys[i] = self.keys[last].clone();
+                    self.vals[i] = self.vals[last].clone();
+                }
+                self.keys.pop();
+                self.vals.pop();
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    fun file_count(in self) Int {
+        return self.keys.len();
+    }
+}
+
+struct FixedClock {
+    now_ms: Int,
+}
+
+impl FixedClock {
+    fun at(ms: Int) FixedClock {
+        return FixedClock { now_ms: ms };
+    }
+
+    fun now_ms(in self) Int {
+        return self.now_ms;
+    }
+
+    fun advance_ms(mut self, delta: Int) Int {
+        self.now_ms = self.now_ms + delta;
+        return self.now_ms;
+    }
+
+    fun sleep_ms(mut self, delta: Int) {
+        if delta > 0 {
+            self.now_ms = self.now_ms + delta;
+        }
+    }
+}
+
+struct FakeEnv {
+    keys: List<String>,
+    vals: List<String>,
+}
+
+impl FakeEnv {
+    fun new() FakeEnv {
+        return FakeEnv {
+            keys: List<String>.new(),
+            vals: List<String>.new(),
+        };
+    }
+
+    fun set(mut self, in key: String, in val: String) {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == key {
+                self.vals[i] = val.clone();
+                return;
+            }
+            i += 1;
+        }
+        self.keys.push(key.clone());
+        self.vals.push(val.clone());
+    }
+
+    fun get(in self, in key: String) Option<String> {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == key {
+                return Some(self.vals[i].clone());
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    fun remove(mut self, in key: String) Bool {
+        let n = self.keys.len();
+        mut i = 0;
+        while i < n {
+            if self.keys[i] == key {
+                let last = n - 1;
+                if i != last {
+                    self.keys[i] = self.keys[last].clone();
+                    self.vals[i] = self.vals[last].clone();
+                }
+                self.keys.pop();
+                self.vals.pop();
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+}
+
+struct LoopbackHttp {
+    paths: List<String>,
+    bodies: List<String>,
+}
+
+impl LoopbackHttp {
+    fun new() LoopbackHttp {
+        return LoopbackHttp {
+            paths: List<String>.new(),
+            bodies: List<String>.new(),
+        };
+    }
+
+    fun route(mut self, in path: String, in body: String) {
+        let n = self.paths.len();
+        mut i = 0;
+        while i < n {
+            if self.paths[i] == path {
+                self.bodies[i] = body.clone();
+                return;
+            }
+            i += 1;
+        }
+        self.paths.push(path.clone());
+        self.bodies.push(body.clone());
+    }
+
+    fun get(in self, in path: String) Option<String> {
+        let n = self.paths.len();
+        mut i = 0;
+        while i < n {
+            if self.paths[i] == path {
+                return Some(self.bodies[i].clone());
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    fun route_count(in self) Int {
+        return self.paths.len();
+    }
+}

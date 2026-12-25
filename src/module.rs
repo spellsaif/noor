@@ -31,6 +31,8 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("rand", include_str!("../std/rand.noor")),
     ("bytes", include_str!("../std/bytes.noor")),
     ("prop", include_str!("../std/prop.noor")),
+    ("caps", include_str!("../std/caps.noor")),
+    ("sim", include_str!("../std/sim.noor")),
     ("string", include_str!("../std/string.noor")),
     ("cli", include_str!("../std/cli.noor")),
     ("crypto", include_str!("../std/crypto.noor")),

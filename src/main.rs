@@ -28,7 +28,7 @@ enum Mode {
     Lsp,
     Tokens,
     Ast,
-    Check,
+    Check { show_caps: bool },
     Test {
         release: bool,
         asan: bool,
@@ -106,7 +106,7 @@ fn main() -> ExitCode {
 
 fn format_usage(bin: &str) -> String {
     format!(
-        "Usage:\n  {0} --version | -V\n  {0} --help | -h | help\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} lsp [--stdlib <dir>]\n  {0} check [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>] [-- <args>...]\n  {0} build [--emit <exe|staticlib|cdylib|c>] [--target <host|wasm32|android-arm64|ios-arm64>] [--emit-c[=<path>|-]] [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} test [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--json] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--json] [--error-format <text|json>] <file.noor>",
+        "Usage:\n  {0} --version | -V\n  {0} --help | -h | help\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} lsp [--stdlib <dir>]\n  {0} check [--caps] [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>] [-- <args>...]\n  {0} build [--emit <exe|staticlib|cdylib|c>] [--target <host|wasm32|android-arm64|ios-arm64>] [--emit-c[=<path>|-]] [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} test [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--json] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--json] [--error-format <text|json>] <file.noor>",
         bin
     )
 }
@@ -144,6 +144,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
     let mut emit_c: Option<Option<String>> = None;
     let mut emit_kind = EmitKind::Exe;
     let mut target = TargetKind::Host;
+    let mut show_caps = false;
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -157,6 +158,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
             "--debug" | "-g" => debug = true,
             "--asan" => asan = true,
             "--check" if subcmd == "fmt" => fmt_check = true,
+            "--caps" if subcmd == "check" => show_caps = true,
             "--no-restrict" => no_restrict = true,
             "--json" => error_format = ErrorFormat::Json,
             "--emit" => {
@@ -330,7 +332,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
     let mode = match inspect_mode {
         Some("tokens") => Mode::Tokens,
         Some("ast") => Mode::Ast,
-        _ if subcmd == "check" => Mode::Check,
+        _ if subcmd == "check" => Mode::Check { show_caps },
         _ if subcmd == "test" => Mode::Test {
             release,
             asan,
@@ -703,15 +705,19 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     }
 
     let cache = noor::cache::IncrementalCache::default_dir();
-    let check_cache_key = if matches!(mode, Mode::Check) {
+    let check_show_caps = match mode {
+        Mode::Check { show_caps } => Some(show_caps),
+        _ => None,
+    };
+    let check_cache_key = if let Some(show_caps) = check_show_caps {
         let key = noor::cache::compute_fingerprint(
             "check",
             Path::new(&input_path),
             &program.module_files,
             &extra_c_sources,
-            "",
+            if show_caps { "caps=1" } else { "" },
         );
-        if cache.is_check_cached(key) {
+        if cache.is_check_cached(key) && !show_caps {
             if error_format == ErrorFormat::Json {
                 let escaped = input_path
                     .replace('\\', "\\\\")
@@ -729,7 +735,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
 
     // Stage 3: Type Checker (AST -> TypedProgram)
     let entry_src = fs::read_to_string(&input_path).ok();
-    let tc_res = if matches!(mode, Mode::Check) {
+    let tc_res = if check_show_caps.is_some() {
         typecheck::check_all_with_tests(&program)
     } else {
         typecheck::check_all(&program)
@@ -767,28 +773,48 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     let mut ir = ir::lower_and_check(&typed).map_err(wrap_err)?;
     ir.source_file = Some(input_path.clone());
 
-    if matches!(mode, Mode::Check) {
-        if let Some(key) = check_cache_key
-            && typed.warnings.is_empty()
-        {
-            cache.record_check_ok(key);
+    if let Some(show_caps) = check_show_caps {
+        let curr_defs = noor::cache::extract_def_fingerprints(&program);
+        let prev_defs = cache.load_def_fingerprints(Path::new(&input_path));
+        let def_diff = noor::cache::compute_def_diff(&prev_defs, &curr_defs);
+        if typed.warnings.is_empty() {
+            if let Some(key) = check_cache_key {
+                cache.record_check_ok(key);
+            }
+            cache.save_def_fingerprints(Path::new(&input_path), &curr_defs);
         }
         if error_format == ErrorFormat::Json {
             let escaped = input_path
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"");
             println!(
-                "{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":{}}}",
-                typed.warnings.len()
+                "{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":{},\"total_defs\":{},\"cached_defs\":{},\"rechecked_defs\":{},\"sig_changed_defs\":{}}}",
+                typed.warnings.len(),
+                def_diff.total_defs,
+                def_diff.cached_defs,
+                def_diff.rechecked_defs.len(),
+                def_diff.sig_changed_defs.len()
             );
         } else if typed.warnings.is_empty() {
-            println!("Checked '{input_path}' (ok)");
+            println!(
+                "Checked '{input_path}' (ok, {} defs: {} cached, {} rechecked)",
+                def_diff.total_defs,
+                def_diff.cached_defs,
+                def_diff.rechecked_defs.len()
+            );
         } else {
             println!(
-                "Checked '{input_path}' (ok, {} warning{})",
+                "Checked '{input_path}' (ok, {} warning{}, {} defs: {} cached, {} rechecked)",
                 typed.warnings.len(),
-                if typed.warnings.len() == 1 { "" } else { "s" }
+                if typed.warnings.len() == 1 { "" } else { "s" },
+                def_diff.total_defs,
+                def_diff.cached_defs,
+                def_diff.rechecked_defs.len()
             );
+        }
+        if show_caps {
+            let caps = noor::caps::infer_capabilities(&program);
+            print!("{}", noor::caps::format_capability_report(&caps));
         }
         return Ok(0);
     }

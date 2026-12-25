@@ -2,6 +2,7 @@ use std::path::Path;
 
 pub mod ast;
 pub mod cache;
+pub mod caps;
 pub mod codegen;
 pub mod derive;
 pub mod diag;
