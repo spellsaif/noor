@@ -1,0 +1,230 @@
+// Seeded property-based testing, Tape shrinking, and counterexample minimization (`import "std/prop";`).
+
+struct PropRng {
+    state: Int,
+}
+
+impl PropRng {
+    fun new(seed: Int) PropRng {
+        mut s = seed % 2147483647;
+        if s <= 0 {
+            s = s + 2147483646;
+        }
+        return PropRng { state: s };
+    }
+
+    fun next_raw(mut self) Int {
+        // Park-Miller LCG (overflow-safe in 64-bit signed Int).
+        self.state = (self.state * 48271) % 2147483647;
+        return self.state;
+    }
+
+    fun next_int(mut self, lo: Int, hi: Int) Int {
+        if hi <= lo {
+            return lo;
+        }
+        let span = hi - lo + 1;
+        let r = self.next_raw();
+        return lo + (r % span);
+    }
+
+    fun next_bool(mut self) Bool {
+        return (self.next_raw() % 2) == 0;
+    }
+
+    fun next_ascii_string(mut self, max_len: Int) String {
+        let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+        let alen = alphabet.len();
+        let n = self.next_int(0, max_len);
+        mut out = "";
+        mut i = 0;
+        while i < n {
+            let idx = self.next_int(0, alen - 1);
+            out = out + String.from_byte(alphabet.byte_at(idx));
+            i += 1;
+        }
+        return out;
+    }
+}
+
+/// Replayable integer stream used for structured property fuzzing and shrinking.
+struct Tape {
+    data: List<Int>,
+    pos: Int,
+}
+
+impl Tape {
+    fun from_seed(seed: Int, length: Int) Tape {
+        mut rng = PropRng.new(seed);
+        mut data = List<Int>.new();
+        mut i = 0;
+        while i < length {
+            data.push(rng.next_raw());
+            i += 1;
+        }
+        return Tape { data: data, pos: 0 };
+    }
+
+    fun from_list(move data: List<Int>) Tape {
+        return Tape { data: move data, pos: 0 };
+    }
+
+    fun clone(in self) Tape {
+        mut copy = List<Int>.new();
+        let n = self.data.len();
+        mut i = 0;
+        while i < n {
+            copy.push(self.data[i]);
+            i += 1;
+        }
+        return Tape { data: copy, pos: 0 };
+    }
+
+    fun len(in self) Int {
+        return self.data.len();
+    }
+
+    fun reset(mut self) {
+        self.pos = 0;
+    }
+
+    fun next_raw(mut self) Int {
+        if self.pos >= self.data.len() {
+            return 0;
+        }
+        let v = self.data[self.pos];
+        self.pos += 1;
+        return v;
+    }
+
+    fun next_int(mut self, lo: Int, hi: Int) Int {
+        if hi <= lo {
+            return lo;
+        }
+        let span = hi - lo + 1;
+        mut r = self.next_raw();
+        if r < 0 {
+            r = -r;
+        }
+        return lo + (r % span);
+    }
+
+    fun next_bool(mut self) Bool {
+        return (self.next_raw() % 2) == 0;
+    }
+
+    fun next_ascii_string(mut self, max_len: Int) String {
+        let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+        let alen = alphabet.len();
+        let n = self.next_int(0, max_len);
+        mut out = "";
+        mut i = 0;
+        while i < n {
+            let idx = self.next_int(0, alen - 1);
+            out = out + String.from_byte(alphabet.byte_at(idx));
+            i += 1;
+        }
+        return out;
+    }
+}
+
+/// Runs `trials` deterministic property checks starting from `seed`.
+/// Panics with the failing seed and trial index if `prop` returns `false`.
+fun for_all(seed: Int, trials: Int, prop: fun(Int, mut PropRng) Bool) {
+    mut rng = PropRng.new(seed);
+    mut i = 0;
+    while i < trials {
+        if !prop(i, mut rng) {
+            println("property failed: seed=" + seed.to_string() + " trial=" + i.to_string());
+            assert(false);
+        }
+        i += 1;
+    }
+}
+
+/// Shrinks a failing `Tape` by removing unnecessary tail elements and halving values toward 0.
+fun shrink_tape(in failing: Tape, prop: fun(mut Tape) Bool) Tape {
+    mut best = failing.clone();
+
+    // Pass 1: try shortening the tape while it still fails.
+    mut shorter_len = best.len();
+    while shorter_len > 0 {
+        let try_len = shorter_len - 1;
+        mut cand_data = List<Int>.new();
+        mut i = 0;
+        while i < try_len {
+            cand_data.push(best.data[i]);
+            i += 1;
+        }
+        mut cand = Tape.from_list(move cand_data);
+        if !prop(mut cand) {
+            cand.reset();
+            best = cand;
+            shorter_len = try_len;
+        } else {
+            break;
+        }
+    }
+
+    // Pass 2: shrink each remaining element toward 0.
+    let n = best.len();
+    mut idx = 0;
+    while idx < n {
+        mut cur = best.data[idx];
+        while cur > 0 {
+            let half = cur / 2;
+            mut cand = best.clone();
+            cand.data[idx] = half;
+            if !prop(mut cand) {
+                cand.reset();
+                best = cand;
+                cur = half;
+            } else {
+                break;
+            }
+        }
+        idx += 1;
+    }
+    best.reset();
+    return best;
+}
+
+/// Runs `trials` Tape-based property checks; returns `Some(minimal_failing_tape)` on failure.
+fun check_tape(seed: Int, trials: Int, tape_len: Int, prop: fun(mut Tape) Bool) Option<Tape> {
+    mut i = 0;
+    while i < trials {
+        mut tape = Tape.from_seed(seed + i * 7919, tape_len);
+        let original = tape.clone();
+        if !prop(mut tape) {
+            let shrunk = shrink_tape(original, prop);
+            return Some(shrunk);
+        }
+        i += 1;
+    }
+    return None;
+}
+
+/// Shrinks a failing integer counterexample toward `target` using binary search.
+fun shrink_int(failing: Int, target: Int, prop: fun(Int) Bool) Int {
+    if !prop(target) {
+        return target;
+    }
+    mut good = target;
+    mut bad = failing;
+    while true {
+        mut diff = bad - good;
+        if diff < 0 {
+            diff = -diff;
+        }
+        if diff <= 1 {
+            break;
+        }
+        let mid = good + (bad - good) / 2;
+        if !prop(mid) {
+            bad = mid;
+        } else {
+            good = mid;
+        }
+    }
+    return bad;
+}

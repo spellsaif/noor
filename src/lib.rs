@@ -1,7 +1,10 @@
 use std::path::Path;
 
 pub mod ast;
+pub mod cache;
+pub mod caps;
 pub mod codegen;
+pub mod derive;
 pub mod diag;
 pub mod fmt;
 pub mod ir;
@@ -43,6 +46,7 @@ pub fn compile_program_to_c_with_options(
             codegen::CodegenOptions {
                 emit_restrict,
                 debug_info: false,
+                ..Default::default()
             },
         ),
         typed.warnings,

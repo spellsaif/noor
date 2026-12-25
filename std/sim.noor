@@ -1,0 +1,144 @@
+// Deterministic Simulation Testing (DST) harness (`import "std/sim";`).
+//
+// Runs real Noor code under a seeded virtual clock, deterministic event scheduler,
+// and repeatable fault injection so concurrency/network bugs replay identically from a seed.
+
+struct SimEvent {
+    at_ms: Int,
+    task_id: Int,
+    tag: Int,
+}
+
+struct SimWorld {
+    seed: Int,
+    rng_state: Int,
+    now_ms: Int,
+    events: List<SimEvent>,
+    trace_count: Int,
+}
+
+impl SimWorld {
+    fun new(seed: Int) SimWorld {
+        mut s = seed % 2147483647;
+        if s <= 0 {
+            s = s + 2147483646;
+        }
+        return SimWorld {
+            seed: seed,
+            rng_state: s,
+            now_ms: 0,
+            events: List<SimEvent>.new(),
+            trace_count: 0,
+        };
+    }
+
+    fun now_ms(in self) Int {
+        return self.now_ms;
+    }
+
+    fun pending(in self) Int {
+        return self.events.len();
+    }
+
+    fun trace_len(in self) Int {
+        return self.trace_count;
+    }
+
+    fun next_raw(mut self) Int {
+        self.rng_state = (self.rng_state * 48271) % 2147483647;
+        return self.rng_state;
+    }
+
+    fun next_int(mut self, lo: Int, hi: Int) Int {
+        if hi <= lo {
+            return lo;
+        }
+        let span = hi - lo + 1;
+        return lo + (self.next_raw() % span);
+    }
+
+    /// Deterministic fault injection: returns `true` roughly `percent`% of the time.
+    fun should_fail(mut self, percent: Int) Bool {
+        if percent <= 0 {
+            return false;
+        }
+        if percent >= 100 {
+            return true;
+        }
+        return (self.next_raw() % 100) < percent;
+    }
+
+    /// Schedules a task event to fire after `delay_ms` on the virtual clock.
+    fun schedule(mut self, delay_ms: Int, task_id: Int, tag: Int) {
+        mut d = delay_ms;
+        if d < 0 {
+            d = 0;
+        }
+        self.events.push(SimEvent {
+            at_ms: self.now_ms + d,
+            task_id: task_id,
+            tag: tag,
+        });
+    }
+
+    /// Pops and returns the earliest scheduled event, advancing the virtual clock to `at_ms`.
+    /// Ties are broken deterministically by `(task_id, tag)`.
+    fun next_event(mut self) Option<SimEvent> {
+        let n = self.events.len();
+        if n == 0 {
+            return None;
+        }
+        mut best_idx = 0;
+        mut best_at = self.events[0].at_ms;
+        mut best_task = self.events[0].task_id;
+        mut best_tag = self.events[0].tag;
+        mut i = 1;
+        while i < n {
+            let cur_at = self.events[i].at_ms;
+            let cur_task = self.events[i].task_id;
+            let cur_tag = self.events[i].tag;
+            let earlier = (cur_at < best_at)
+                || (cur_at == best_at && cur_task < best_task)
+                || (cur_at == best_at && cur_task == best_task && cur_tag < best_tag);
+            if earlier {
+                best_idx = i;
+                best_at = cur_at;
+                best_task = cur_task;
+                best_tag = cur_tag;
+            }
+            i += 1;
+        }
+        let chosen = SimEvent {
+            at_ms: best_at,
+            task_id: best_task,
+            tag: best_tag,
+        };
+        let last = n - 1;
+        if best_idx != last {
+            let last_at = self.events[last].at_ms;
+            let last_task = self.events[last].task_id;
+            let last_tag = self.events[last].tag;
+            self.events[best_idx] = SimEvent {
+                at_ms: last_at,
+                task_id: last_task,
+                tag: last_tag,
+            };
+        }
+        self.events.pop();
+        if chosen.at_ms > self.now_ms {
+            self.now_ms = chosen.at_ms;
+        }
+        self.trace_count += 1;
+        return Some(chosen);
+    }
+
+    /// Drains all scheduled events and returns the number of events executed.
+    fun run_until_idle(mut self) Int {
+        mut ran = 0;
+        while self.events.len() > 0 {
+            let _ = self.next_event();
+            ran += 1;
+        }
+        return ran;
+    }
+}

@@ -16,7 +16,8 @@ Whether you are coming from C/C++, Go, Rust, or Python/TypeScript, this guide wa
 - **Zero `'a` Lifetimes:** Borrows (`in`, `mut`) are scoped to function calls and non-escaping callbacks.
 - **Deterministic Memory Cleanup:** Every owned value has a single owner, with compile-time move tracking, drop flags, and automatic `drop()` on scope exit or `?` early return.
 - **Compile-Time Race Safety:** `scope { spawn { ... }; }`, `Channel<T>`, `Shared<T>`, `Mutex<T>`, `RwLock<T>`, `AtomicInt`, and `AtomicBool` are checked statically.
-- **Instant Dev Iteration & `-O3` Releases:** Uses bundled TinyCC (`libtcc`) on Linux for sub-second `noor run`, and `clang`/`gcc` (`-O3`) on Linux, macOS, and Windows.
+- **Compile-Time `@derive`, Capabilities & Verification:** `@derive(Eq, Clone, Debug, Json)`, transitively inferred capabilities (`noor check --caps` + `std/caps`), `requires`/`ensures` contracts, Tape-based shrinking (`std/prop`), and deterministic simulation testing (`std/sim`).
+- **Instant Dev Iteration, Caching & Cross-Targets:** Uses bundled TinyCC (`libtcc`) on Linux, early-cutoff definition caching in `noor check`, `clang`/`gcc -O3` releases, and `--emit staticlib`/`cdylib` plus `--target wasm32` / `android-arm64` / `ios-arm64`.
 
 ---
 

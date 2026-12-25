@@ -1,0 +1,32 @@
+// Build as:
+//   noor build --emit staticlib -o build/libnoor_native.a examples/noor_native_lib/src/main.noor
+//   noor build --emit cdylib    -o build/libnoor_native.so examples/noor_native_lib/src/main.noor
+//   noor build --target wasm32  -o build/noor_native.wasm examples/noor_native_lib/src/main.noor
+
+fun add_i64(a: Int, b: Int) Int {
+    return a + b;
+}
+
+fun mul_i64(a: Int, b: Int) Int {
+    return a * b;
+}
+
+fun clamp_i64(x: Int, lo: Int, hi: Int) Int {
+    if x < lo {
+        return lo;
+    }
+    if x > hi {
+        return hi;
+    }
+    return x;
+}
+
+fun main() {
+    println(add_i64(20, 22));
+}
+
+test "native lib exported math" {
+    assert(add_i64(2, 3) == 5);
+    assert(mul_i64(6, 7) == 42);
+    assert(clamp_i64(100, 0, 50) == 50);
+}

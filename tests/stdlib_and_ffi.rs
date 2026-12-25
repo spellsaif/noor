@@ -587,6 +587,7 @@ fn diagnostics_debug_line_ir_verify_and_deterministic_builds() {
         noor::codegen::CodegenOptions {
             emit_restrict: true,
             debug_info: true,
+            ..Default::default()
         },
     );
     assert!(dbg_c.contains("#line 2 \"hello_dbg.noor\""), "dbg_c:\n{dbg_c}");

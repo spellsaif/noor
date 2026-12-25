@@ -28,7 +28,7 @@ fun main() {
     mut i = 0;
     while i < iters {
         let idx = i % 4;
-        let path = views[idx].slice(4, 21);
+        let path = views[idx].borrow_slice(4, 21);
         let plen = path.len();
         with mut st = counts[idx] {
             st.hits += 1;

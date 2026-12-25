@@ -1,0 +1,7 @@
+[package]
+name = "noor_sqlite"
+version = "0.1.0"
+
+[c_deps]
+sources = ["c/sqlite_shim.c"]
+includes = ["c"]

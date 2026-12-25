@@ -8,12 +8,33 @@
 | :--- | :--- |
 | `noor --help` / `noor --version` | Print usage help or compiler version |
 | `noor init [dir]` | Scaffold a new Noor project with `noor.toml` and `src/main.noor` |
-| `noor check [--json] [file\|dir]` | Parse, typecheck, and run ownership/borrow verification without codegen (reports multiple errors per pass) |
+| `noor check [--caps] [--json] [file\|dir]` | Parse, typecheck, and run ownership/borrow verification with early-cutoff definition caching (`--caps` prints inferred ambient capabilities) |
 | `noor run [flags] [file] [-- args...]` | Compile and run (TinyCC on Linux for instant dev builds, Clang/GCC elsewhere) |
-| `noor build [--release] [--emit-c[=<path>\|-]] [-o <path>] [file]` | Emit a native binary (`--release` compiles with `-O3` via Clang/GCC; `--emit-c` writes generated C) |
+| `noor build [--emit <exe\|staticlib\|cdylib\|c>] [--target <host\|wasm32\|android-arm64\|ios-arm64>] [--release] [--emit-c[=<path>\|-]] [-o <path>] [file]` | Emit a native binary, static/shared C-ABI library, WebAssembly/mobile target, or generated C |
 | `noor test [--filter\|-k <pattern>] [--asan] [file]` | Compile and run matching `test "..." { ... }` blocks (stripped from release builds) |
 | `noor fmt [--check] [<file\|dir>...]` | Zero-config, comment-preserving formatter (`--check` exits non-zero if changes are needed) |
 | `noor lsp [--stdlib <dir>]` | Built-in zero-dependency Language Server over stdio |
+
+---
+
+## Cross-Target & Library Outputs
+
+```bash
+noor build --emit staticlib -o build/libmy_app.a src/main.noor   # static archive (.a / .lib)
+noor build --emit cdylib    -o build/libmy_app.so src/main.noor  # shared library (.so / .dylib / .dll)
+noor build --target wasm32  -o build/my_app.wasm src/main.noor   # WebAssembly (emcc / clang wasm32)
+noor build --target android-arm64 src/main.noor                  # Android NDK clang
+noor build --target ios-arm64 src/main.noor                      # Xcode iOS SDK clang
+```
+
+For `staticlib` and `cdylib` outputs, Noor omits `int main(...)` and emits `NOOR_EXPORT` C-ABI wrapper symbols for top-level C-ABI-compatible functions.
+
+---
+
+## Incremental Caching & Inferred Capabilities
+
+- **Early-cutoff definition cache:** `noor check` computes span-independent `(sig_hash, body_hash, deps)` fingerprints per definition. Body-only edits recheck only the modified definition without invalidating callers; signature changes invalidate only transitive dependents. Set `NOOR_NO_CACHE=1` to disable caching.
+- **Inferred capabilities (`noor check --caps`):** Noor transitively infers ambient capabilities (`Fs`, `Net`, `Clock`, `Env`, `Process`, `Rand`, `Io`, `Crypto`, `Tls`, `Unsafe`) with zero annotation boilerplate, printing `pure` or `[...]` per function.
 
 ---
 
@@ -46,9 +67,16 @@ includes = ["csrc"]
 
 ---
 
-## Native Testing
+## Native Testing, Contracts & Simulation
 
 ```noor
+fun divide(a: Int, b: Int) Int {
+    requires b != 0;
+    let q = a / b;
+    ensures q * b <= a;
+    return q;
+}
+
 test "basic arithmetic and assertions" {
     let x = 2 + 2;
     assert(x == 4);
@@ -58,6 +86,7 @@ test "basic arithmetic and assertions" {
 
 - Run `noor test --filter arithmetic` (or `-k arithmetic`) to run a subset of tests.
 - Run `noor test --asan` to execute all `test` blocks with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
+- Use `std/prop` for seeded property testing and replayable `Tape` shrinking (`for_all`, `check_tape`, `shrink_tape`, `shrink_int`), `std/caps` for deterministic in-memory handlers (`MemFs`, `FixedClock`, `FakeEnv`, `LoopbackHttp`), and `std/sim` (`SimWorld`) for deterministic simulation testing.
 
 ---
 

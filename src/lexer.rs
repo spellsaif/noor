@@ -95,6 +95,7 @@ pub enum TokenKind {
     DotDot,
     Comma,
     Colon,
+    At,
     Semicolon,
     Question,
     QuestionQuestion,
@@ -189,6 +190,7 @@ impl TokenKind {
             TokenKind::DotDot => "'..'".to_string(),
             TokenKind::Comma => "','".to_string(),
             TokenKind::Colon => "':'".to_string(),
+            TokenKind::At => "'@'".to_string(),
             TokenKind::Semicolon => "';'".to_string(),
             TokenKind::Question => "'?'".to_string(),
             TokenKind::QuestionQuestion => "'??'".to_string(),
@@ -269,6 +271,7 @@ impl Lexer {
                 ';' => TokenKind::Semicolon,
                 ':' => TokenKind::Colon,
                 ',' => TokenKind::Comma,
+                '@' => TokenKind::At,
                 '.' => {
                     if self.match_char('.') {
                         TokenKind::DotDot
@@ -813,9 +816,9 @@ mod tests {
 
     #[test]
     fn reports_unexpected_character_with_location() {
-        let err = tokenize("let x = @;").unwrap_err();
+        let err = tokenize("let x = $;").unwrap_err();
         assert!(err.contains("line 1, col 9"));
-        assert!(err.contains("'@'"));
+        assert!(err.contains("'$'"));
     }
 
     #[test]

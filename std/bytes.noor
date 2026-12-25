@@ -745,6 +745,60 @@ impl BytesView {
         });
         return ok;
     }
+
+    fun borrow_slice(in self, offset: Int, count: Int) BytesSlice {
+        mut s = offset;
+        if s < 0 {
+            s = 0;
+        }
+        if s > self.len {
+            s = self.len;
+        }
+        mut n = count;
+        if n < 0 {
+            n = 0;
+        }
+        if n > self.len - s {
+            n = self.len - s;
+        }
+        return BytesSlice {
+            start: self.start + s,
+            len: n,
+        };
+    }
+
+    fun view(in self) BytesSlice {
+        return BytesSlice {
+            start: self.start,
+            len: self.len,
+        };
+    }
+
+    fun read_byte(in self, in sl: BytesSlice, idx: Int) Option<Int> {
+        if idx < 0 || idx >= sl.len {
+            return None;
+        }
+        mut out = 0;
+        let abs_idx = sl.start + idx;
+        self.backing.with(fun(b) {
+            out = b.get(abs_idx) ?? 0;
+        });
+        return Some(out);
+    }
+
+    fun slice_to_byte_buf(in self, in sl: BytesSlice) ByteBuf {
+        mut out = ByteBuf.new();
+        let st = sl.start;
+        let ln = sl.len;
+        self.backing.with(fun(b) {
+            out = b.slice(st, ln);
+        });
+        return out;
+    }
+
+    fun slice_to_string(in self, in sl: BytesSlice) String {
+        return self.slice_to_byte_buf(sl).to_string();
+    }
 }
 
 struct StrView {
@@ -882,5 +936,170 @@ impl StrView {
             out = s.slice(Span.new(st, ln));
         });
         return out;
+    }
+
+    fun borrow_slice(in self, offset: Int, count: Int) StrSlice {
+        mut s = offset;
+        if s < 0 {
+            s = 0;
+        }
+        if s > self.len {
+            s = self.len;
+        }
+        mut n = count;
+        if n < 0 {
+            n = 0;
+        }
+        if n > self.len - s {
+            n = self.len - s;
+        }
+        return StrSlice {
+            start: self.start + s,
+            len: n,
+        };
+    }
+
+    fun view(in self) StrSlice {
+        return StrSlice {
+            start: self.start,
+            len: self.len,
+        };
+    }
+
+    fun read_byte(in self, in sl: StrSlice, idx: Int) Option<Int> {
+        if idx < 0 || idx >= sl.len {
+            return None;
+        }
+        mut out = 0;
+        let abs_idx = sl.start + idx;
+        self.backing.with(fun(s) {
+            out = s.byte_at(abs_idx);
+        });
+        return Some(out);
+    }
+
+    fun slice_to_string(in self, in sl: StrSlice) String {
+        mut out = "";
+        let st = sl.start;
+        let ln = sl.len;
+        self.backing.with(fun(s) {
+            out = s.slice(Span.new(st, ln));
+        });
+        return out;
+    }
+
+    fun slice_eq_str(in self, in sl: StrSlice, in other: String) Bool {
+        let olen = other.len();
+        if sl.len != olen {
+            return false;
+        }
+        mut ok = true;
+        let st = sl.start;
+        self.backing.with(fun(s) {
+            mut i = 0;
+            while i < olen {
+                if s.byte_at(st + i) != other.byte_at(i) {
+                    ok = false;
+                    break;
+                }
+                i += 1;
+            }
+        });
+        return ok;
+    }
+}
+
+// Zero-refcount, Copy byte-range views derived from `BytesView` / `StrView`.
+// Slicing never touches any `Shared<T>` atomic refcount and allocates zero heap memory.
+
+struct BytesSlice {
+    start: Int,
+    len: Int,
+}
+
+impl BytesSlice {
+    fun len(in self) Int {
+        return self.len;
+    }
+
+    fun is_empty(in self) Bool {
+        return self.len == 0;
+    }
+
+    fun try_slice(in self, offset: Int, count: Int) Option<BytesSlice> {
+        if offset < 0 || count < 0 || offset > self.len || count > self.len - offset {
+            return None;
+        }
+        return Some(BytesSlice {
+            start: self.start + offset,
+            len: count,
+        });
+    }
+
+    fun slice(in self, offset: Int, count: Int) BytesSlice {
+        mut s = offset;
+        if s < 0 {
+            s = 0;
+        }
+        if s > self.len {
+            s = self.len;
+        }
+        mut n = count;
+        if n < 0 {
+            n = 0;
+        }
+        if n > self.len - s {
+            n = self.len - s;
+        }
+        return BytesSlice {
+            start: self.start + s,
+            len: n,
+        };
+    }
+}
+
+struct StrSlice {
+    start: Int,
+    len: Int,
+}
+
+impl StrSlice {
+    fun len(in self) Int {
+        return self.len;
+    }
+
+    fun is_empty(in self) Bool {
+        return self.len == 0;
+    }
+
+    fun try_slice(in self, offset: Int, count: Int) Option<StrSlice> {
+        if offset < 0 || count < 0 || offset > self.len || count > self.len - offset {
+            return None;
+        }
+        return Some(StrSlice {
+            start: self.start + offset,
+            len: count,
+        });
+    }
+
+    fun slice(in self, offset: Int, count: Int) StrSlice {
+        mut s = offset;
+        if s < 0 {
+            s = 0;
+        }
+        if s > self.len {
+            s = self.len;
+        }
+        mut n = count;
+        if n < 0 {
+            n = 0;
+        }
+        if n > self.len - s {
+            n = self.len - s;
+        }
+        return StrSlice {
+            start: self.start + s,
+            len: n,
+        };
     }
 }
