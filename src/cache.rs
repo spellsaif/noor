@@ -814,6 +814,16 @@ impl IncrementalCache {
         }
     }
 
+    pub fn default_check_dir() -> Self {
+        if Path::new("build").is_dir() {
+            Self::default_dir()
+        } else {
+            Self {
+                dir: std::env::temp_dir().join("noor_check_cache"),
+            }
+        }
+    }
+
     pub fn at(dir: PathBuf) -> Self {
         Self { dir }
     }

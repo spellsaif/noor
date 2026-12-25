@@ -705,6 +705,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     }
 
     let cache = noor::cache::IncrementalCache::default_dir();
+    let check_cache = noor::cache::IncrementalCache::default_check_dir();
     let check_show_caps = match mode {
         Mode::Check { show_caps } => Some(show_caps),
         _ => None,
@@ -717,14 +718,14 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
             &extra_c_sources,
             if show_caps { "caps=1" } else { "" },
         );
-        if cache.is_check_cached(key) && !show_caps {
+        if check_cache.is_check_cached(key) && !show_caps {
             if error_format == ErrorFormat::Json {
                 let escaped = input_path
                     .replace('\\', "\\\\")
                     .replace('"', "\\\"");
                 println!("{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":0,\"cached\":true}}");
             } else {
-                println!("Checked '{input_path}' (ok, cached)");
+                println!("Checked '{input_path}' (ok) [cached]");
             }
             return Ok(0);
         }
@@ -775,13 +776,13 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
 
     if let Some(show_caps) = check_show_caps {
         let curr_defs = noor::cache::extract_def_fingerprints(&program);
-        let prev_defs = cache.load_def_fingerprints(Path::new(&input_path));
+        let prev_defs = check_cache.load_def_fingerprints(Path::new(&input_path));
         let def_diff = noor::cache::compute_def_diff(&prev_defs, &curr_defs);
         if typed.warnings.is_empty() {
             if let Some(key) = check_cache_key {
-                cache.record_check_ok(key);
+                check_cache.record_check_ok(key);
             }
-            cache.save_def_fingerprints(Path::new(&input_path), &curr_defs);
+            check_cache.save_def_fingerprints(Path::new(&input_path), &curr_defs);
         }
         if error_format == ErrorFormat::Json {
             let escaped = input_path
@@ -797,14 +798,14 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
             );
         } else if typed.warnings.is_empty() {
             println!(
-                "Checked '{input_path}' (ok, {} defs: {} cached, {} rechecked)",
+                "Checked '{input_path}' (ok) [{} defs: {} cached, {} rechecked]",
                 def_diff.total_defs,
                 def_diff.cached_defs,
                 def_diff.rechecked_defs.len()
             );
         } else {
             println!(
-                "Checked '{input_path}' (ok, {} warning{}, {} defs: {} cached, {} rechecked)",
+                "Checked '{input_path}' (ok, {} warning{}) [{} defs: {} cached, {} rechecked]",
                 typed.warnings.len(),
                 if typed.warnings.len() == 1 { "" } else { "s" },
                 def_diff.total_defs,
