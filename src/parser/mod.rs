@@ -93,6 +93,32 @@ impl Parser {
         let mut tests = Vec::new();
 
         while self.peek().kind != TokenKind::Eof {
+            let mut derives = Vec::new();
+            while self.peek().kind == TokenKind::At {
+                derives.extend(self.parse_derive_attr()?);
+            }
+            if !derives.is_empty() {
+                match self.peek().kind {
+                    TokenKind::Struct => {
+                        let mut s = self.parse_struct_def()?;
+                        s.derives = derives;
+                        structs.push(s);
+                    }
+                    TokenKind::Enum => {
+                        let mut e = self.parse_enum_def()?;
+                        e.derives = derives;
+                        enums.push(e);
+                    }
+                    ref other => {
+                        let tok = self.peek();
+                        return Err(format!(
+                            "line {}, col {}: '@derive' can only be applied to 'struct' or 'enum', found {}",
+                            tok.line, tok.col, other
+                        ));
+                    }
+                }
+                continue;
+            }
             match self.peek().kind {
                 TokenKind::Import => imports.push(self.parse_import_decl()?),
                 TokenKind::Extern => externs.push(self.parse_extern_func()?),
@@ -399,8 +425,33 @@ impl Parser {
             name,
             generic_params,
             fields,
+            derives: Vec::new(),
             span,
         })
+    }
+
+    fn parse_derive_attr(&mut self) -> Result<Vec<String>, String> {
+        self.expect(&TokenKind::At, "'@'")?;
+        let (attr_name, span) = self.expect_ident("attribute name after '@'")?;
+        if attr_name != "derive" {
+            return Err(format!(
+                "line {}, col {}: unknown attribute '@{attr_name}' (expected '@derive')",
+                span.line, span.col
+            ));
+        }
+        self.expect(&TokenKind::LParen, "'(' after '@derive'")?;
+        let mut names = Vec::new();
+        while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
+            let (name, _) = self.expect_ident("derive trait name (Eq, Clone, Debug, Json)")?;
+            names.push(name);
+            if self.peek().kind == TokenKind::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "')' after '@derive(...)'")?;
+        Ok(names)
     }
 
     fn parse_enum_def(&mut self) -> Result<EnumDef, String> {
@@ -448,6 +499,7 @@ impl Parser {
             name,
             generic_params,
             variants,
+            derives: Vec::new(),
             span,
         })
     }

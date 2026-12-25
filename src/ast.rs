@@ -82,6 +82,7 @@ pub struct StructDef {
     pub name: String,
     pub generic_params: Vec<GenericParam>,
     pub fields: Vec<FieldDef>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 
@@ -97,6 +98,7 @@ pub struct EnumDef {
     pub name: String,
     pub generic_params: Vec<GenericParam>,
     pub variants: Vec<VariantDef>,
+    pub derives: Vec<String>,
     pub span: Span,
 }
 

@@ -519,6 +519,17 @@ fn check_inner(program: &Program) -> Result<TypedProgram, String> {
             ),
         ));
     }
+    let has_derives = program.structs.iter().any(|s| !s.derives.is_empty())
+        || program.enums.iter().any(|e| !e.derives.is_empty());
+    let derived_owned;
+    let program = if has_derives {
+        let mut p = program.clone();
+        crate::derive::expand_derives(&mut p)?;
+        derived_owned = p;
+        &derived_owned
+    } else {
+        program
+    };
 
     let mut trait_defs: HashMap<String, &TraitDef> = HashMap::new();
     let mut struct_defs: HashMap<String, StructDef> = HashMap::new();
@@ -1082,6 +1093,7 @@ pub(super) fn builtin_enums() -> Vec<EnumDef> {
                     span: sp,
                 },
             ],
+            derives: Vec::new(),
             span: sp,
         },
         EnumDef {
@@ -1122,6 +1134,7 @@ pub(super) fn builtin_enums() -> Vec<EnumDef> {
                     span: sp,
                 },
             ],
+            derives: Vec::new(),
             span: sp,
         },
     ]

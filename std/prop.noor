@@ -1,0 +1,87 @@
+// Seeded property-based testing & counterexample shrinking (`import "std/prop";`).
+
+struct PropRng {
+    state: Int,
+}
+
+impl PropRng {
+    fun new(seed: Int) PropRng {
+        mut s = seed % 2147483647;
+        if s <= 0 {
+            s = s + 2147483646;
+        }
+        return PropRng { state: s };
+    }
+
+    fun next_raw(mut self) Int {
+        // Park-Miller LCG (overflow-safe in 64-bit signed Int).
+        self.state = (self.state * 48271) % 2147483647;
+        return self.state;
+    }
+
+    fun next_int(mut self, lo: Int, hi: Int) Int {
+        if hi <= lo {
+            return lo;
+        }
+        let span = hi - lo + 1;
+        let r = self.next_raw();
+        return lo + (r % span);
+    }
+
+    fun next_bool(mut self) Bool {
+        return (self.next_raw() % 2) == 0;
+    }
+
+    fun next_ascii_string(mut self, max_len: Int) String {
+        let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+        let alen = alphabet.len();
+        let n = self.next_int(0, max_len);
+        mut out = "";
+        mut i = 0;
+        while i < n {
+            let idx = self.next_int(0, alen - 1);
+            out = out + String.from_byte(alphabet.byte_at(idx));
+            i += 1;
+        }
+        return out;
+    }
+}
+
+/// Runs `trials` deterministic property checks starting from `seed`.
+/// Panics with the failing seed and trial index if `prop` returns `false`.
+fun for_all(seed: Int, trials: Int, prop: fun(Int, mut PropRng) Bool) {
+    mut rng = PropRng.new(seed);
+    mut i = 0;
+    while i < trials {
+        if !prop(i, mut rng) {
+            println("property failed: seed=" + seed.to_string() + " trial=" + i.to_string());
+            assert(false);
+        }
+        i += 1;
+    }
+}
+
+/// Shrinks a failing integer counterexample toward `target` using binary search.
+fun shrink_int(failing: Int, target: Int, prop: fun(Int) Bool) Int {
+    if !prop(target) {
+        return target;
+    }
+    mut good = target;
+    mut bad = failing;
+    while true {
+        mut diff = bad - good;
+        if diff < 0 {
+            diff = -diff;
+        }
+        if diff <= 1 {
+            break;
+        }
+        let mid = good + (bad - good) / 2;
+        if !prop(mid) {
+            bad = mid;
+        } else {
+            good = mid;
+        }
+    }
+    return bad;
+}

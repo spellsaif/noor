@@ -1,5 +1,6 @@
 use noor::{
-    codegen, compile_tests_to_c_filtered,
+    codegen::{self, EmitKind, TargetKind},
+    compile_tests_to_c_filtered,
     diag::{Diagnostic, ErrorFormat},
     ir, lexer, load_program_from_file_with_options,
     manifest::{ResolvedProject, find_manifest, resolve_project},
@@ -46,6 +47,8 @@ enum Mode {
         links: Vec<String>,
         output_path: Option<String>,
         emit_c: Option<Option<String>>,
+        emit_kind: EmitKind,
+        target: TargetKind,
     },
     Run {
         release: bool,
@@ -103,7 +106,7 @@ fn main() -> ExitCode {
 
 fn format_usage(bin: &str) -> String {
     format!(
-        "Usage:\n  {0} --version | -V\n  {0} --help | -h | help\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} lsp [--stdlib <dir>]\n  {0} check [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>] [-- <args>...]\n  {0} build [--emit-c[=<path>|-]] [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} test [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--json] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--json] [--error-format <text|json>] <file.noor>",
+        "Usage:\n  {0} --version | -V\n  {0} --help | -h | help\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} lsp [--stdlib <dir>]\n  {0} check [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>] [-- <args>...]\n  {0} build [--emit <exe|staticlib|cdylib|c>] [--target <host|wasm32|android-arm64|ios-arm64>] [--emit-c[=<path>|-]] [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} test [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--json] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--json] [--error-format <text|json>] <file.noor>",
         bin
     )
 }
@@ -139,6 +142,8 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
     let mut fmt_paths: Vec<String> = Vec::new();
     let mut output_path: Option<String> = None;
     let mut emit_c: Option<Option<String>> = None;
+    let mut emit_kind = EmitKind::Exe;
+    let mut target = TargetKind::Host;
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -154,6 +159,48 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
             "--check" if subcmd == "fmt" => fmt_check = true,
             "--no-restrict" => no_restrict = true,
             "--json" => error_format = ErrorFormat::Json,
+            "--emit" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected 'exe', 'staticlib', 'cdylib', or 'c' after '--emit'".to_string());
+                }
+                match args[idx].as_str() {
+                    "exe" => emit_kind = EmitKind::Exe,
+                    "staticlib" => emit_kind = EmitKind::StaticLib,
+                    "cdylib" => emit_kind = EmitKind::Cdylib,
+                    "c" => emit_c = Some(None),
+                    other => {
+                        return Err(format!(
+                            "unknown emit kind '{other}' (expected 'exe', 'staticlib', 'cdylib', or 'c')"
+                        ));
+                    }
+                }
+            }
+            arg if arg.starts_with("--emit=") => {
+                let v = arg.trim_start_matches("--emit=");
+                match v {
+                    "exe" => emit_kind = EmitKind::Exe,
+                    "staticlib" => emit_kind = EmitKind::StaticLib,
+                    "cdylib" => emit_kind = EmitKind::Cdylib,
+                    "c" => emit_c = Some(None),
+                    other => {
+                        return Err(format!(
+                            "unknown emit kind '{other}' (expected 'exe', 'staticlib', 'cdylib', or 'c')"
+                        ));
+                    }
+                }
+            }
+            "--target" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected target name after '--target'".to_string());
+                }
+                target = TargetKind::parse(&args[idx])?;
+            }
+            arg if arg.starts_with("--target=") => {
+                let v = arg.trim_start_matches("--target=");
+                target = TargetKind::parse(v)?;
+            }
             "--emit-c" => {
                 if idx + 1 < args.len() && args[idx + 1] == "-" {
                     idx += 1;
@@ -311,6 +358,8 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
             links,
             output_path,
             emit_c,
+            emit_kind,
+            target,
         },
     };
 
@@ -597,6 +646,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 &all_links,
                 &extra_c_sources,
                 &extra_c_includes,
+                EmitKind::Exe,
+                TargetKind::Host,
             )
             .map_err(Diagnostic::error)?;
             let status = Command::new(&bin_path)
@@ -651,6 +702,31 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         return Ok(0);
     }
 
+    let cache = noor::cache::IncrementalCache::default_dir();
+    let check_cache_key = if matches!(mode, Mode::Check) {
+        let key = noor::cache::compute_fingerprint(
+            "check",
+            Path::new(&input_path),
+            &program.module_files,
+            &extra_c_sources,
+            "",
+        );
+        if cache.is_check_cached(key) {
+            if error_format == ErrorFormat::Json {
+                let escaped = input_path
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
+                println!("{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":0,\"cached\":true}}");
+            } else {
+                println!("Checked '{input_path}' (ok, cached)");
+            }
+            return Ok(0);
+        }
+        Some(key)
+    } else {
+        None
+    };
+
     // Stage 3: Type Checker (AST -> TypedProgram)
     let entry_src = fs::read_to_string(&input_path).ok();
     let tc_res = if matches!(mode, Mode::Check) {
@@ -692,6 +768,11 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     ir.source_file = Some(input_path.clone());
 
     if matches!(mode, Mode::Check) {
+        if let Some(key) = check_cache_key
+            && typed.warnings.is_empty()
+        {
+            cache.record_check_ok(key);
+        }
         if error_format == ErrorFormat::Json {
             let escaped = input_path
                 .replace('\\', "\\\\")
@@ -723,6 +804,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         should_run,
         output_path,
         emit_c,
+        emit_kind,
+        target,
     ) = match mode {
             Mode::Build {
                 release,
@@ -733,6 +816,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 links,
                 output_path,
                 emit_c,
+                emit_kind,
+                target,
             } => (
                 release,
                 debug,
@@ -744,6 +829,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 false,
                 output_path,
                 emit_c,
+                emit_kind,
+                target,
             ),
             Mode::Run {
                 release,
@@ -764,6 +851,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 true,
                 None,
                 None,
+                EmitKind::Exe,
+                TargetKind::Host,
             ),
             _ => unreachable!(),
         };
@@ -774,6 +863,8 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         codegen::CodegenOptions {
             emit_restrict: !no_restrict,
             debug_info: debug,
+            emit_kind,
+            target,
         },
     );
 
@@ -848,8 +939,28 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
             })?;
         }
         custom
+    } else if target.is_wasm32() {
+        "build/out.wasm".to_string()
     } else {
-        format!("build/out{}", env::consts::EXE_SUFFIX)
+        match emit_kind {
+            EmitKind::Exe => format!("build/out{}", env::consts::EXE_SUFFIX),
+            EmitKind::StaticLib => {
+                if cfg!(target_os = "windows") {
+                    "build/out.lib".to_string()
+                } else {
+                    "build/libout.a".to_string()
+                }
+            }
+            EmitKind::Cdylib => {
+                if cfg!(target_os = "windows") {
+                    "build/out.dll".to_string()
+                } else if cfg!(target_os = "macos") {
+                    "build/libout.dylib".to_string()
+                } else {
+                    "build/libout.so".to_string()
+                }
+            }
+        }
     };
 
     let mut all_links = manifest_links;
@@ -862,23 +973,42 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         allocator
     };
 
-    compile_c(
-        &c_code,
-        c_path,
-        &bin_path,
-        eff_release,
-        debug,
-        false,
-        should_run,
-        use_pthread,
-        use_winsock,
-        eff_alloc,
-        eff_cc.as_deref(),
-        &all_links,
+    let build_flags = format!(
+        "release={eff_release};debug={debug};restrict={};emit={emit_kind:?};target={};cc={};links={}",
+        !no_restrict,
+        target.as_str(),
+        eff_cc.as_deref().unwrap_or(""),
+        all_links.join(","),
+    );
+    let build_cache_key = noor::cache::compute_fingerprint(
+        "build",
+        Path::new(&input_path),
+        &program.module_files,
         &extra_c_sources,
-        &extra_c_includes,
-    )
-    .map_err(Diagnostic::error)?;
+        &build_flags,
+    );
+    if !cache.is_build_cached(build_cache_key, Path::new(&bin_path)) {
+        compile_c(
+            &c_code,
+            c_path,
+            &bin_path,
+            eff_release,
+            debug,
+            false,
+            should_run,
+            use_pthread,
+            use_winsock,
+            eff_alloc,
+            eff_cc.as_deref(),
+            &all_links,
+            &extra_c_sources,
+            &extra_c_includes,
+            emit_kind,
+            target,
+        )
+        .map_err(Diagnostic::error)?;
+        cache.record_build_ok(build_cache_key, Path::new(&bin_path));
+    }
 
     if should_run {
         let status = Command::new(&bin_path)
@@ -952,9 +1082,52 @@ fn compile_c(
     links: &[String],
     extra_c_sources: &[PathBuf],
     extra_c_includes: &[PathBuf],
+    emit_kind: EmitKind,
+    target: TargetKind,
 ) -> Result<(), String> {
+    if target == TargetKind::Wasm32 {
+        return compile_wasm32(
+            c_path,
+            bin_path,
+            release,
+            debug,
+            cc_override,
+            extra_c_sources,
+            extra_c_includes,
+            emit_kind,
+        );
+    }
+    if target == TargetKind::AndroidArm64 {
+        return compile_android_arm64(
+            c_source,
+            c_path,
+            bin_path,
+            release,
+            debug,
+            use_pthread,
+            links,
+            extra_c_sources,
+            extra_c_includes,
+            emit_kind,
+        );
+    }
+    if target == TargetKind::IosArm64 {
+        return compile_ios_arm64(
+            c_source,
+            c_path,
+            bin_path,
+            release,
+            debug,
+            use_pthread,
+            links,
+            extra_c_sources,
+            extra_c_includes,
+            emit_kind,
+        );
+    }
+
     let alloc_args = allocator_link_args(allocator);
-    let can_use_tcc = extra_c_sources.is_empty() && !asan;
+    let can_use_tcc = extra_c_sources.is_empty() && !asan && emit_kind == EmitKind::Exe;
     let candidates: Vec<&str> = if let Some(cc) = cc_override {
         vec![cc]
     } else if prefer_tcc && !release && can_use_tcc {
@@ -984,6 +1157,79 @@ fn compile_c(
             }
         }
 
+        if emit_kind == EmitKind::StaticLib {
+            let mut obj_files: Vec<String> = Vec::new();
+            let main_obj = format!("{bin_path}.main.o");
+            let mut cmd = Command::new(compiler);
+            cmd.args(["-c", c_path, "-o", &main_obj]);
+            if !cfg!(target_os = "windows") {
+                cmd.arg("-fPIC");
+            }
+            for inc in extra_c_includes {
+                cmd.arg("-I").arg(inc);
+            }
+            if debug {
+                cmd.arg("-g");
+            }
+            if release && compiler != "tcc" {
+                cmd.args(["-O3", "-fno-math-errno"]);
+            }
+            match cmd.output() {
+                Ok(output) if output.status.success() => {}
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!("{compiler} failed to compile '{c_path}':\n{stderr}"));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("Failed to launch {compiler}: {e}")),
+            }
+            obj_files.push(main_obj);
+
+            for (i, src) in extra_c_sources.iter().enumerate() {
+                let obj = format!("{bin_path}.dep_{i}.o");
+                let mut dcmd = Command::new(compiler);
+                dcmd.arg("-c").arg(src).args(["-o", &obj]);
+                if !cfg!(target_os = "windows") {
+                    dcmd.arg("-fPIC");
+                }
+                for inc in extra_c_includes {
+                    dcmd.arg("-I").arg(inc);
+                }
+                if release && compiler != "tcc" {
+                    dcmd.args(["-O3", "-fno-math-errno"]);
+                }
+                let out = dcmd
+                    .output()
+                    .map_err(|e| format!("Failed to launch {compiler}: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "{compiler} failed to compile '{}':\n{stderr}",
+                        src.display()
+                    ));
+                }
+                obj_files.push(obj);
+            }
+
+            let _ = fs::remove_file(bin_path);
+            let mut ar = Command::new("ar");
+            ar.args(["rcs", bin_path]);
+            for obj in &obj_files {
+                ar.arg(obj);
+            }
+            let ar_out = ar
+                .output()
+                .map_err(|e| format!("Failed to launch 'ar' to create staticlib '{bin_path}': {e}"))?;
+            for obj in &obj_files {
+                let _ = fs::remove_file(obj);
+            }
+            if !ar_out.status.success() {
+                let stderr = String::from_utf8_lossy(&ar_out.stderr);
+                return Err(format!("ar failed to create '{bin_path}':\n{stderr}"));
+            }
+            return Ok(());
+        }
+
         let mut cmd = Command::new(compiler);
         cmd.arg(c_path);
         for src in extra_c_sources {
@@ -991,6 +1237,12 @@ fn compile_c(
         }
         for inc in extra_c_includes {
             cmd.arg("-I").arg(inc);
+        }
+        if emit_kind == EmitKind::Cdylib {
+            cmd.arg("-shared");
+            if !cfg!(target_os = "windows") {
+                cmd.arg("-fPIC");
+            }
         }
         cmd.args(["-o", bin_path]);
         if asan && compiler != "tcc" {
@@ -1041,4 +1293,197 @@ fn compile_c(
     }
 
     Err("No C compiler found. Install 'tcc', 'clang', or 'gcc' and make sure it is on your PATH.".to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_wasm32(
+    c_path: &str,
+    out_path: &str,
+    release: bool,
+    debug: bool,
+    cc_override: Option<&str>,
+    extra_c_sources: &[PathBuf],
+    extra_c_includes: &[PathBuf],
+    emit_kind: EmitKind,
+) -> Result<(), String> {
+    let candidates: Vec<&str> = if let Some(cc) = cc_override {
+        vec![cc]
+    } else {
+        vec!["emcc", "clang"]
+    };
+    let mut last_err = String::new();
+    for compiler in candidates {
+        let mut cmd = Command::new(compiler);
+        cmd.arg(c_path);
+        for src in extra_c_sources {
+            cmd.arg(src);
+        }
+        for inc in extra_c_includes {
+            cmd.arg("-I").arg(inc);
+        }
+        cmd.arg("-DNOOR_TARGET_WASM32");
+        if compiler == "clang" {
+            cmd.args(["--target=wasm32-unknown-unknown", "-nostdlib"]);
+            if emit_kind != EmitKind::Exe {
+                cmd.args(["-Wl,--no-entry", "-Wl,--export-all"]);
+            } else {
+                cmd.args(["-Wl,--export-all"]);
+            }
+        }
+        if debug {
+            cmd.arg("-g");
+        }
+        if release {
+            cmd.arg("-O3");
+        }
+        cmd.args(["-o", out_path]);
+        match cmd.output() {
+            Ok(output) if output.status.success() => return Ok(()),
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                last_err = format!(
+                    "{compiler} failed to compile wasm32 target '{c_path}':\n{stderr}"
+                );
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("Failed to launch {compiler}: {e}")),
+        }
+    }
+    if last_err.is_empty() {
+        Err("No WebAssembly compiler found. Install 'emcc' (Emscripten) or 'clang' with wasm32 target support.".to_string())
+    } else {
+        Err(last_err)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_android_arm64(
+    c_source: &str,
+    c_path: &str,
+    out_path: &str,
+    release: bool,
+    debug: bool,
+    use_pthread: bool,
+    links: &[String],
+    extra_c_sources: &[PathBuf],
+    extra_c_includes: &[PathBuf],
+    emit_kind: EmitKind,
+) -> Result<(), String> {
+    let ndk = env::var("ANDROID_NDK_HOME")
+        .or_else(|_| env::var("ANDROID_NDK_ROOT"))
+        .or_else(|_| env::var("NDK_HOME"))
+        .map_err(|_| {
+            "ANDROID_NDK_HOME (or ANDROID_NDK_ROOT / NDK_HOME) is not set; install the Android NDK to build for --target android-arm64".to_string()
+        })?;
+    let host_tag = if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    let ndk_clang = PathBuf::from(&ndk)
+        .join("toolchains/llvm/prebuilt")
+        .join(host_tag)
+        .join("bin/aarch64-linux-android24-clang");
+    let mut cmd = Command::new(&ndk_clang);
+    cmd.arg(c_path);
+    for src in extra_c_sources {
+        cmd.arg(src);
+    }
+    for inc in extra_c_includes {
+        cmd.arg("-I").arg(inc);
+    }
+    if emit_kind == EmitKind::Cdylib {
+        cmd.args(["-shared", "-fPIC"]);
+    } else if emit_kind == EmitKind::StaticLib {
+        cmd.args(["-c", "-fPIC"]);
+    }
+    if use_pthread {
+        cmd.arg("-lpthread");
+    }
+    if c_source.contains("<math.h>") {
+        cmd.arg("-lm");
+    }
+    for lib in links {
+        if lib.starts_with('-') {
+            cmd.arg(lib);
+        } else {
+            cmd.arg(format!("-l{lib}"));
+        }
+    }
+    if debug {
+        cmd.arg("-g");
+    }
+    if release {
+        cmd.args(["-O3", "-fno-math-errno"]);
+    }
+    cmd.args(["-o", out_path]);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to launch Android NDK clang '{}': {e}", ndk_clang.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("Android NDK clang failed for '{c_path}':\n{stderr}"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_ios_arm64(
+    c_source: &str,
+    c_path: &str,
+    out_path: &str,
+    release: bool,
+    debug: bool,
+    use_pthread: bool,
+    links: &[String],
+    extra_c_sources: &[PathBuf],
+    extra_c_includes: &[PathBuf],
+    emit_kind: EmitKind,
+) -> Result<(), String> {
+    if !cfg!(target_os = "macos") {
+        return Err("Cross-compiling for --target ios-arm64 requires macOS with Xcode SDK ('xcrun --sdk iphoneos clang').".to_string());
+    }
+    let mut cmd = Command::new("xcrun");
+    cmd.args(["--sdk", "iphoneos", "clang", "-arch", "arm64", c_path]);
+    for src in extra_c_sources {
+        cmd.arg(src);
+    }
+    for inc in extra_c_includes {
+        cmd.arg("-I").arg(inc);
+    }
+    if emit_kind == EmitKind::Cdylib {
+        cmd.args(["-shared", "-fPIC"]);
+    } else if emit_kind == EmitKind::StaticLib {
+        cmd.args(["-c", "-fPIC"]);
+    }
+    if use_pthread {
+        cmd.arg("-lpthread");
+    }
+    if c_source.contains("<math.h>") {
+        cmd.arg("-lm");
+    }
+    for lib in links {
+        if lib.starts_with('-') {
+            cmd.arg(lib);
+        } else {
+            cmd.arg(format!("-l{lib}"));
+        }
+    }
+    if debug {
+        cmd.arg("-g");
+    }
+    if release {
+        cmd.args(["-O3", "-fno-math-errno"]);
+    }
+    cmd.args(["-o", out_path]);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Failed to launch 'xcrun --sdk iphoneos clang': {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("iOS clang failed for '{c_path}':\n{stderr}"));
+    }
+    Ok(())
 }

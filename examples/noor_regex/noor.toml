@@ -1,0 +1,7 @@
+[package]
+name = "noor_regex"
+version = "0.1.0"
+
+[c_deps]
+sources = ["c/noor_regex.c"]
+includes = ["c"]

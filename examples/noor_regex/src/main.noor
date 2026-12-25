@@ -1,0 +1,26 @@
+extern fun noor_glob_match(pattern: Ptr, text: Ptr) CInt;
+
+fun is_match(in pattern: String, in text: String) Bool {
+    mut matched = 0;
+    pattern.with_cstr(fun(pp) {
+        text.with_cstr(fun(tp) {
+            unsafe {
+                matched = noor_glob_match(pp, tp) as Int;
+            }
+        });
+    });
+    return matched != 0;
+}
+
+fun main() {
+    assert(is_match("noor-*.noor", "noor-app.noor"));
+    assert(is_match("user_?", "user_1"));
+    assert(!is_match("*.rs", "main.noor"));
+    println("noor_regex ok");
+}
+
+test "glob matching via c_deps" {
+    assert(is_match("hello*", "hello world"));
+    assert(is_match("a?c", "abc"));
+    assert(!is_match("a?c", "abbc"));
+}

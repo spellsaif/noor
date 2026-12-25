@@ -30,6 +30,7 @@ const EMBEDDED_STD: &[(&str, &str)] = &[
     ("math", include_str!("../std/math.noor")),
     ("rand", include_str!("../std/rand.noor")),
     ("bytes", include_str!("../std/bytes.noor")),
+    ("prop", include_str!("../std/prop.noor")),
     ("string", include_str!("../std/string.noor")),
     ("cli", include_str!("../std/cli.noor")),
     ("crypto", include_str!("../std/crypto.noor")),
@@ -738,6 +739,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                 name: mangle(&s.name),
                 generic_params,
                 fields,
+                derives: s.derives.clone(),
                 span: s.span,
             });
         }
@@ -765,6 +767,7 @@ fn link_modules(modules: Vec<ParsedModule>) -> Result<Program, String> {
                 name: mangle(&e.name),
                 generic_params,
                 variants,
+                derives: e.derives.clone(),
                 span: e.span,
             });
         }

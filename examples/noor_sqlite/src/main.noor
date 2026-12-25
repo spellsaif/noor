@@ -1,0 +1,69 @@
+extern fun noor_sql_open_mem() Int;
+extern fun noor_sql_put(db_id: Int, key: Int, val: Int) Int;
+extern fun noor_sql_get(db_id: Int, key: Int) Int;
+extern fun noor_sql_count(db_id: Int) Int;
+extern fun noor_sql_close(db_id: Int) Int;
+
+struct SqlDb {
+    handle: Int,
+}
+
+impl SqlDb {
+    fun open_memory() SqlDb {
+        mut h = -1;
+        unsafe {
+            h = noor_sql_open_mem();
+        }
+        return SqlDb { handle: h };
+    }
+
+    fun put(in self, key: Int, val: Int) Bool {
+        mut rc = -1;
+        unsafe {
+            rc = noor_sql_put(self.handle, key, val);
+        }
+        return rc == 0;
+    }
+
+    fun get(in self, key: Int) Int {
+        mut val = -1;
+        unsafe {
+            val = noor_sql_get(self.handle, key);
+        }
+        return val;
+    }
+
+    fun count(in self) Int {
+        mut n = 0;
+        unsafe {
+            n = noor_sql_count(self.handle);
+        }
+        return n;
+    }
+
+    fun close(in self) {
+        unsafe {
+            noor_sql_close(self.handle);
+        }
+    }
+}
+
+fun main() {
+    let db = SqlDb.open_memory();
+    assert(db.put(1, 100));
+    assert(db.put(2, 200));
+    assert(db.put(1, 150));
+    assert(db.count() == 2);
+    assert(db.get(1) == 150);
+    assert(db.get(2) == 200);
+    db.close();
+    println("noor_sqlite ok");
+}
+
+test "sqlite shim round-trip" {
+    let db = SqlDb.open_memory();
+    assert(db.put(42, 999));
+    assert(db.get(42) == 999);
+    assert(db.count() == 1);
+    db.close();
+}

@@ -35,10 +35,56 @@ use crate::ast::*;
 use crate::ir::*;
 use crate::typecheck::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EmitKind {
+    #[default]
+    Exe,
+    StaticLib,
+    Cdylib,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetKind {
+    #[default]
+    Host,
+    Wasm32,
+    AndroidArm64,
+    IosArm64,
+}
+
+impl TargetKind {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s {
+            "host" | "native" => Ok(Self::Host),
+            "wasm32" | "wasm32-unknown-unknown" | "wasm" => Ok(Self::Wasm32),
+            "android-arm64" | "aarch64-linux-android" => Ok(Self::AndroidArm64),
+            "ios-arm64" | "aarch64-apple-ios" => Ok(Self::IosArm64),
+            other => Err(format!(
+                "unknown target '{other}' (expected 'host', 'wasm32', 'android-arm64', or 'ios-arm64')"
+            )),
+        }
+    }
+
+    pub fn is_wasm32(self) -> bool {
+        self == Self::Wasm32
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Wasm32 => "wasm32",
+            Self::AndroidArm64 => "android-arm64",
+            Self::IosArm64 => "ios-arm64",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodegenOptions {
     pub emit_restrict: bool,
     pub debug_info: bool,
+    pub emit_kind: EmitKind,
+    pub target: TargetKind,
 }
 
 impl Default for CodegenOptions {
@@ -46,6 +92,8 @@ impl Default for CodegenOptions {
         Self {
             emit_restrict: true,
             debug_info: false,
+            emit_kind: EmitKind::Exe,
+            target: TargetKind::Host,
         }
     }
 }
@@ -58,6 +106,12 @@ pub fn emit_program(program: &IrProgram) -> String {
 pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> String {
     let mut out = String::new();
 
+    if opts.target.is_wasm32() {
+        emit!(out, "#ifndef NOOR_TARGET_WASM32\n#define NOOR_TARGET_WASM32 1\n#endif\n");
+    }
+
+    emit!(out, "#if defined(_WIN32)\n#define NOOR_EXPORT __declspec(dllexport)\n#elif defined(__GNUC__) || defined(__clang__)\n#define NOOR_EXPORT __attribute__((visibility(\"default\")))\n#else\n#define NOOR_EXPORT\n#endif\n");
+
     emit!(out, "#ifdef _WIN32
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
 #undef _WIN32_WINNT
@@ -66,7 +120,7 @@ pub fn emit_program_with_options(program: &IrProgram, opts: CodegenOptions) -> S
 #endif
 ");
 
-    if uses_pthread(program) {
+    if uses_pthread(program) && !opts.target.is_wasm32() {
         emit!(out, "#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1099,31 +1153,130 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
         emitln!(out);
     }
 
-    // C entry point calling `noor_main`.
-    let main_ret = program
-        .functions
-        .iter()
-        .find(|f| f.c_name == "noor_main")
-        .map(|f| f.return_type)
-        .unwrap_or(Type::Void);
+    if opts.emit_kind == EmitKind::Exe {
+        // C entry point calling `noor_main`.
+        let main_ret = program
+            .functions
+            .iter()
+            .find(|f| f.c_name == "noor_main")
+            .map(|f| f.return_type)
+            .unwrap_or(Type::Void);
 
-    if has_args {
-        emit!(out, "int main(int __noor_main_argc, char **__noor_main_argv) {{
+        if has_args {
+            emit!(out, "int main(int __noor_main_argc, char **__noor_main_argv) {{
     __noor_argc = __noor_main_argc;
     __noor_argv = __noor_main_argv;
 ");
+        } else {
+            emitln!(out, "int main(void) {{");
+        }
+        if main_ret == Type::Int {
+            emitln!(out, "    return (int)noor_main();");
+        } else {
+            emitln!(out, "    noor_main();");
+            emitln!(out, "    return 0;");
+        }
+        emitln!(out, "}}");
     } else {
-        emitln!(out, "int main(void) {{");
+        // Library output: emit C-ABI `NOOR_EXPORT` wrappers for top-level C-ABI compatible functions.
+        emit_c_abi_exports(&mut out, program);
     }
-    if main_ret == Type::Int {
-        emitln!(out, "    return (int)noor_main();");
-    } else {
-        emitln!(out, "    noor_main();");
-        emitln!(out, "    return 0;");
-    }
-    emitln!(out, "}}");
 
     out
+}
+
+fn is_c_abi_primitive(ty: Type) -> bool {
+    matches!(
+        ty,
+        Type::Int
+            | Type::Float
+            | Type::Bool
+            | Type::Void
+            | Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::Float32
+            | Type::Ptr
+    )
+}
+
+fn is_reserved_c_symbol(name: &str) -> bool {
+    matches!(
+        name,
+        "main" | "malloc" | "realloc" | "free" | "memcpy" | "memset" | "memcmp" | "memchr"
+            | "printf" | "snprintf" | "fflush" | "abort" | "exit" | "abs" | "labs"
+            | "sin" | "cos" | "tan" | "sqrt" | "pow" | "log" | "exp" | "floor" | "ceil"
+    )
+}
+
+fn emit_c_abi_exports(out: &mut String, program: &IrProgram) {
+    emitln!(out, "/* C-ABI library exports */");
+    for func in &program.functions {
+        if func.is_async
+            || func.name == "main"
+            || func.name.starts_with("__noor_")
+            || func.name.starts_with("noor_")
+            || func.name.contains("::")
+            || func.name.contains('.')
+            || func.name.contains('$')
+        {
+            continue;
+        }
+        if !is_c_abi_primitive(func.return_type) {
+            continue;
+        }
+        let all_in_c_abi = func.params.iter().all(|p| {
+            matches!(
+                p,
+                IrParam::Value {
+                    mode: ParamMode::In,
+                    ty,
+                    ..
+                } if is_c_abi_primitive(*ty)
+            )
+        });
+        if !all_in_c_abi {
+            continue;
+        }
+        let export_name = if is_reserved_c_symbol(&func.name) {
+            format!("noor_export_{}", func.name)
+        } else {
+            func.name.clone()
+        };
+        let ret = c_type(func.return_type, program);
+        let param_decls = if func.params.is_empty() {
+            "void".to_string()
+        } else {
+            func.params
+                .iter()
+                .map(|p| match p {
+                    IrParam::Value { c_name, ty, .. } => format!("{} {c_name}", c_type(*ty, program)),
+                    IrParam::Callback { .. } => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let call_args = func
+            .params
+            .iter()
+            .map(|p| match p {
+                IrParam::Value { c_name, .. } => c_name.clone(),
+                IrParam::Callback { .. } => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        emitln!(out, "NOOR_EXPORT {ret} {export_name}({param_decls}) {{");
+        if func.return_type == Type::Void {
+            emitln!(out, "    {}({call_args});", func.c_name);
+        } else {
+            emitln!(out, "    return {}({call_args});", func.c_name);
+        }
+        emitln!(out, "}}");
+    }
 }
 
 
