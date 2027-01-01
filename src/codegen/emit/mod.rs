@@ -913,18 +913,24 @@ pub(super) fn collect_pattern_checks(
         } => {
             let e = &program.enums[enum_id.0];
             let v = &e.variants[*variant_idx];
-            if let Some(handle_ty) = is_handle_niche_option(e) {
+            if let Some(niche) = niche_option_kind(e) {
+                let zero = niche.zero_gen();
                 if v.name == "Some" {
-                    conds.push(format!("{access}.gen != 0U"));
+                    conds.push(format!("{access}.gen != {zero}"));
                     if let Some(sub_pat) = sub.first() {
-                        let hc = c_type(handle_ty, program);
-                        let sub_access = format!(
-                            "((({hc}){{ .idx = ({access}).idx, .gen = ({access}).gen }}))"
-                        );
+                        let inner_c = c_type(niche.inner_ty(), program);
+                        let sub_access = match niche {
+                            NicheOptionKind::Handle(_) => format!(
+                                "((({inner_c}){{ .idx = ({access}).idx, .gen = ({access}).gen }}))"
+                            ),
+                            NicheOptionKind::ArenaRef(_) => format!(
+                                "((({inner_c}){{ .gen = ({access}).gen, .chunk = ({access}).chunk, .off = ({access}).off }}))"
+                            ),
+                        };
                         collect_pattern_checks(sub_pat, &sub_access, program, conds, bindings);
                     }
                 } else {
-                    conds.push(format!("{access}.gen == 0U"));
+                    conds.push(format!("{access}.gen == {zero}"));
                 }
                 return;
             }

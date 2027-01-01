@@ -1007,6 +1007,57 @@ impl StrView {
         });
         return ok;
     }
+
+    fun find_byte_in_slice(in self, in sl: StrSlice, needle: Int, start: Int) Int {
+        if needle < 0 || needle > 255 {
+            return -1;
+        }
+        mut off = start;
+        if off < 0 {
+            off = 0;
+        }
+        if off >= sl.len {
+            return -1;
+        }
+        let abs_start = sl.start + off;
+        let abs_end = sl.start + sl.len;
+        mut found = -1;
+        self.backing.with(fun(s) {
+            let hit = s.find_byte(needle, abs_start);
+            if hit >= 0 && hit < abs_end {
+                found = hit - sl.start;
+            }
+        });
+        return found;
+    }
+
+    fun trim_slice(in self, in sl: StrSlice) StrSlice {
+        mut lo = 0;
+        mut hi = sl.len;
+        let base = sl.start;
+        self.backing.with(fun(s) {
+            while lo < hi {
+                let b = s.byte_at(base + lo);
+                if b == 32 || b == 9 || b == 13 || b == 10 {
+                    lo += 1;
+                } else {
+                    break;
+                }
+            }
+            while hi > lo {
+                let b = s.byte_at(base + hi - 1);
+                if b == 32 || b == 9 || b == 13 || b == 10 {
+                    hi -= 1;
+                } else {
+                    break;
+                }
+            }
+        });
+        return StrSlice {
+            start: base + lo,
+            len: hi - lo,
+        };
+    }
 }
 
 // Zero-refcount, Copy byte-range views derived from `BytesView` / `StrView`.

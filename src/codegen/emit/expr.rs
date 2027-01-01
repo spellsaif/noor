@@ -743,7 +743,7 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
         } => {
             let e = &program.enums[enum_id.0];
             let v = &e.variants[*variant_idx];
-            if is_handle_niche_option(e).is_some() {
+            if niche_option_kind(e).is_some() {
                 if v.name == "Some" {
                     let val_c = emit_expr(&fields[0], program);
                     emit_option_some_c(*enum_id, &val_c, program)
@@ -1099,11 +1099,12 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             };
             let e = &program.enums[eid.0];
             let expr_c = emit_expr(expr, program);
-            if is_handle_niche_option(e).is_some() {
+            if let Some(niche) = niche_option_kind(e) {
+                let zero = niche.zero_gen();
                 if *tag == 0 {
-                    format!("(({expr_c}).gen != 0U)")
+                    format!("(({expr_c}).gen != {zero})")
                 } else {
-                    format!("(({expr_c}).gen == 0U)")
+                    format!("(({expr_c}).gen == {zero})")
                 }
             } else {
                 let vname = &e.variants[*tag].name;
@@ -1120,12 +1121,17 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             };
             let e = &program.enums[eid.0];
             let expr_c = emit_expr(expr, program);
-            if let Some(handle_ty) = is_handle_niche_option(e) {
-                let h_c_ty = c_type(handle_ty, program);
+            if let Some(niche) = niche_option_kind(e) {
+                let inner_c = c_type(niche.inner_ty(), program);
                 let ec = &e.c_name;
-                format!(
-                    "(__extension__ ({{ noor_{ec} __nh = ({expr_c}); ({h_c_ty}){{ .idx = __nh.idx, .gen = __nh.gen }}; }}))"
-                )
+                match niche {
+                    NicheOptionKind::Handle(_) => format!(
+                        "(__extension__ ({{ noor_{ec} __nh = ({expr_c}); ({inner_c}){{ .idx = __nh.idx, .gen = __nh.gen }}; }}))"
+                    ),
+                    NicheOptionKind::ArenaRef(_) => format!(
+                        "(__extension__ ({{ noor_{ec} __nr = ({expr_c}); ({inner_c}){{ .gen = __nr.gen, .chunk = __nr.chunk, .off = __nr.off }}; }}))"
+                    ),
+                }
             } else {
                 let vname = &e.variants[*variant_idx].name;
                 format!("(({expr_c}).payload.v_{vname}.f{field_idx})")

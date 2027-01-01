@@ -160,26 +160,11 @@ fun matches_at(in s: String, in needle: String, pos: Int) Bool {
 }
 
 fun index_of_from(in s: String, in needle: String, start: Int) Option<Int> {
-    let n = s.len();
-    let m = needle.len();
-    mut pos = start;
+    let pos = s.find(needle, start);
     if pos < 0 {
-        pos = 0;
-    }
-    if m == 0 {
-        if pos <= n {
-            return Some(pos);
-        }
         return None;
     }
-    let limit = n - m;
-    while pos <= limit {
-        if s.byte_at(pos) == needle.byte_at(0) && matches_at(s, needle, pos) {
-            return Some(pos);
-        }
-        pos += 1;
-    }
-    return None;
+    return Some(pos);
 }
 
 fun index_of(in s: String, in needle: String) Option<Int> {
