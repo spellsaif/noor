@@ -782,6 +782,10 @@ pub enum TypedExprKind {
     ListNew {
         list_id: ListId,
     },
+    ListWithCapacity {
+        list_id: ListId,
+        cap: Box<TypedExpr>,
+    },
     ListLit {
         list_id: ListId,
         items: Vec<TypedExpr>,
@@ -800,6 +804,17 @@ pub enum TypedExprKind {
     ListPop {
         list: Box<TypedExpr>,
         option_enum: EnumId,
+    },
+    ListReserve {
+        list: Box<TypedExpr>,
+        additional: Box<TypedExpr>,
+    },
+    ListClear {
+        list: Box<TypedExpr>,
+    },
+    ListTruncate {
+        list: Box<TypedExpr>,
+        new_len: Box<TypedExpr>,
     },
     ListTryGet {
         list: Box<TypedExpr>,

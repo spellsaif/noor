@@ -419,6 +419,11 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let lc = &program.lists[list_id.0].c_name;
             format!("noor_list_new_{lc}()")
         }
+        IrExprKind::ListWithCapacity { list_id, cap } => {
+            let lc = &program.lists[list_id.0].c_name;
+            let cap_c = emit_expr(cap, program);
+            format!("noor_list_with_capacity_{lc}({cap_c})")
+        }
         IrExprKind::ListLit { list_id, items } => {
             let l = &program.lists[list_id.0];
             if items.is_empty() {
@@ -461,6 +466,23 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let ptr = emit_place_addr(list, program);
             format!("noor_list_pop_{lc}({ptr})")
         }
+        IrExprKind::ListReserve { list, additional } => {
+            let lc = container_c_name(list, program);
+            let ptr = emit_place_addr(list, program);
+            let add_c = emit_expr(additional, program);
+            format!("noor_list_reserve_{lc}({ptr}, {add_c})")
+        }
+        IrExprKind::ListClear { list } => {
+            let lc = container_c_name(list, program);
+            let ptr = emit_place_addr(list, program);
+            format!("noor_list_clear_{lc}({ptr})")
+        }
+        IrExprKind::ListTruncate { list, new_len } => {
+            let lc = container_c_name(list, program);
+            let ptr = emit_place_addr(list, program);
+            let len_c = emit_expr(new_len, program);
+            format!("noor_list_truncate_{lc}({ptr}, {len_c})")
+        }
         IrExprKind::ListSwap { list, i, j } => {
             let lc = container_c_name(list, program);
             let i_c = emit_expr(i, program);
@@ -500,7 +522,16 @@ pub(in crate::codegen) fn emit_expr(expr: &IrExpr, program: &IrProgram) -> Strin
             let ptr = emit_place_addr(list, program);
             let mid_c = emit_expr(mid, program);
             let cb_c = emit_call_arg_c(callback, program);
-            format!("noor_list_with_split_mut_{lc}({ptr}, {mid_c}, {cb_c})")
+            let is_view = matches!(
+                callback.as_ref(),
+                IrCallArg::CallbackLiteral { cb_id, .. } if super::opt::is_split_view_cb(*cb_id)
+            );
+            let helper = if is_view {
+                "noor_list_with_split_mut_view"
+            } else {
+                "noor_list_with_split_mut"
+            };
+            format!("{helper}_{lc}({ptr}, {mid_c}, {cb_c})")
         }
         IrExprKind::ArenaAlloc {
             arena,

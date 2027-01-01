@@ -51,6 +51,15 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::ListNew { list_id: *list_id }
             }
 
+            TypedExprKind::ListWithCapacity { list_id, cap } => {
+                is_owned_rvalue = true;
+                let ir_cap = self.lower_expr(cap, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListWithCapacity {
+                    list_id: *list_id,
+                    cap: Box::new(ir_cap),
+                }
+            }
+
             TypedExprKind::ListLit { list_id, items } => {
                 is_owned_rvalue = true;
                 let mut ir_items = Vec::with_capacity(items.len());
@@ -126,6 +135,52 @@ impl<'a> LowerCtx<'a> {
                 IrExprKind::ListPop {
                     list: Box::new(ir_list),
                     option_enum: *option_enum,
+                }
+            }
+
+            TypedExprKind::ListReserve { list, additional } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "{}: cannot call `.reserve()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
+                        ));
+                    }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_add = self.lower_expr(additional, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListReserve {
+                    list: Box::new(ir_list),
+                    additional: Box::new(ir_add),
+                }
+            }
+
+            TypedExprKind::ListClear { list } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "{}: cannot call `.clear()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
+                        ));
+                    }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListClear {
+                    list: Box::new(ir_list),
+                }
+            }
+
+            TypedExprKind::ListTruncate { list, new_len } => {
+                if let Some((root, _)) = self.extract_root_for_assign(list)
+                    && self.active_for_borrows.get(&root).copied().unwrap_or(0) > 0 {
+                        return Err(format!(
+                            "{}: cannot call `.truncate()` on '{}' while it is borrowed by a `for` loop",
+                            self.err_prefix(), self.locals[root.0].name
+                        ));
+                    }
+                let ir_list = self.lower_expr(list, false, pre, post_writes, temp_drops)?;
+                let ir_len = self.lower_expr(new_len, false, pre, post_writes, temp_drops)?;
+                IrExprKind::ListTruncate {
+                    list: Box::new(ir_list),
+                    new_len: Box::new(ir_len),
                 }
             }
 

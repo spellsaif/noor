@@ -651,6 +651,8 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
     let non_resizing_lists = compute_non_resizing_list_params(program);
     let slice_abi = compute_slice_abi_params(program, &non_resizing_lists);
     let _slice_abi_guard = enter_slice_abi(slice_abi);
+    let split_view_cbs = compute_non_resizing_split_callbacks(program, &non_resizing_lists);
+    let _split_view_guard = enter_split_view_cbs(split_view_cbs);
 
     // Forward declarations for all user functions, callbacks, and thread entrypoints.
     for func in &program.functions {

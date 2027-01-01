@@ -278,10 +278,10 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 }
 
                 if name == "List" {
-                    if method != "new" || !method_type_args.is_empty() || !args.is_empty() {
+                    if !matches!(method, "new" | "with_capacity") || !method_type_args.is_empty() {
                         return Err(err(
                             span,
-                            "`List` only supports `List<T>.new()` as an associated constructor",
+                            "`List` only supports `List<T>.new()` and `List<T>.with_capacity(cap)` as associated constructors",
                         ));
                     }
                     let elem_ty = if !receiver_type_args.is_empty() {
@@ -300,13 +300,36 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                     } else {
                         return Err(err(
                             span,
-                            "cannot infer element type for `List.new()`; use `List<T>.new()`",
+                            &format!(
+                                "cannot infer element type for `List.{method}(...)`; use `List<T>.{method}(...)`"
+                            ),
                         ));
                     };
                     if elem_ty == Type::Arena {
                         return Err(err(span, "cannot store scoped `Arena` inside `List`"));
                     }
                     let lid = self.mono.instantiate_list(elem_ty);
+                    if method == "with_capacity" {
+                        let cap = self.check_one_val_arg(
+                            "List.with_capacity",
+                            ParamMode::In,
+                            "cap",
+                            Type::Int,
+                            args,
+                            None,
+                            span,
+                        )?;
+                        return Ok(TypedExpr {
+                            kind: TypedExprKind::ListWithCapacity {
+                                list_id: lid,
+                                cap: Box::new(cap),
+                            },
+                            ty: Type::List(lid),
+                        });
+                    }
+                    if !args.is_empty() {
+                        return Err(err(span, "`List.new` expects 0 arguments"));
+                    }
                     return Ok(TypedExpr {
                         kind: TypedExprKind::ListNew { list_id: lid },
                         ty: Type::List(lid),

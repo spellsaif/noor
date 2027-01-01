@@ -10,16 +10,7 @@ impl<'a> LowerCtx<'a> {
         temp_drops: &mut Vec<IrStmt>,
         is_owned_rvalue: &mut bool,
     ) -> Result<IrExprKind, String> {
-        macro_rules! lb {
-            ($e:expr) => {
-                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
-            };
-            (move $e:expr) => {
-                Box::new(self.lower_expr($e, true, pre, post_writes, temp_drops)?)
-            };
-        }
-        let ty = expr.ty;
-        let kind = match &expr.kind {
+        match &expr.kind {
             TypedExprKind::BuiltinCall { op, args } => {
                 if op.returns_owned() {
                     *is_owned_rvalue = true;
@@ -28,12 +19,116 @@ impl<'a> LowerCtx<'a> {
                 for a in args {
                     ir_args.push(self.lower_expr(a, false, pre, post_writes, temp_drops)?);
                 }
-                IrExprKind::BuiltinCall {
+                Ok(IrExprKind::BuiltinCall {
                     op: *op,
                     args: ir_args,
-                }
+                })
             }
+            TypedExprKind::ArenaAlloc { .. }
+            | TypedExprKind::ArenaGet { .. }
+            | TypedExprKind::ArenaSet { .. }
+            | TypedExprKind::ArenaWithMut { .. } => {
+                self.lower_arena_expr(expr, pre, post_writes, temp_drops)
+            }
+            TypedExprKind::MapNew { .. }
+            | TypedExprKind::MapLen { .. }
+            | TypedExprKind::MapKeys { .. }
+            | TypedExprKind::MapContains { .. }
+            | TypedExprKind::MapInsert { .. }
+            | TypedExprKind::MapRemove { .. }
+            | TypedExprKind::MapWith { .. }
+            | TypedExprKind::MapWithMut { .. }
+            | TypedExprKind::MapUpsert { .. } => {
+                self.lower_map_expr(expr, pre, post_writes, temp_drops, is_owned_rvalue)
+            }
+            TypedExprKind::PoolNew { .. }
+            | TypedExprKind::PoolLen { .. }
+            | TypedExprKind::PoolInsert { .. }
+            | TypedExprKind::PoolContains { .. }
+            | TypedExprKind::PoolRemove { .. }
+            | TypedExprKind::PoolGet { .. }
+            | TypedExprKind::PoolTryGet { .. }
+            | TypedExprKind::ListTryGet { .. }
+            | TypedExprKind::MapTryGet { .. }
+            | TypedExprKind::PoolWith { .. }
+            | TypedExprKind::PoolWithMut { .. }
+            | TypedExprKind::PoolWithPairMut { .. } => self.lower_pool_and_try_get_expr(
+                expr,
+                consume_value,
+                pre,
+                post_writes,
+                temp_drops,
+                is_owned_rvalue,
+            ),
+            TypedExprKind::SharedNew { .. }
+            | TypedExprKind::SharedWith { .. }
+            | TypedExprKind::SharedGet { .. }
+            | TypedExprKind::SharedDowngrade { .. }
+            | TypedExprKind::SharedStrongCount { .. }
+            | TypedExprKind::SharedWeakCount { .. }
+            | TypedExprKind::WeakUpgrade { .. }
+            | TypedExprKind::WeakStrongCount { .. }
+            | TypedExprKind::WeakWeakCount { .. }
+            | TypedExprKind::MutexNew { .. }
+            | TypedExprKind::MutexLock { .. }
+            | TypedExprKind::MutexGet { .. }
+            | TypedExprKind::RwLockNew { .. }
+            | TypedExprKind::RwLockRead { .. }
+            | TypedExprKind::RwLockWrite { .. }
+            | TypedExprKind::RwLockGet { .. } => {
+                self.lower_sync_expr(expr, pre, post_writes, temp_drops, is_owned_rvalue)
+            }
+            TypedExprKind::SpawnThread { .. }
+            | TypedExprKind::ThreadJoin { .. }
+            | TypedExprKind::ChannelNew { .. }
+            | TypedExprKind::ChannelBounded { .. }
+            | TypedExprKind::ChannelSender { .. }
+            | TypedExprKind::ChannelReceiver { .. }
+            | TypedExprKind::ChannelSend { .. }
+            | TypedExprKind::ChannelRecv { .. }
+            | TypedExprKind::ChannelClose { .. }
+            | TypedExprKind::SenderSend { .. }
+            | TypedExprKind::SenderClose { .. }
+            | TypedExprKind::ReceiverRecv { .. } => {
+                self.lower_thread_channel_expr(expr, pre, post_writes, temp_drops, is_owned_rvalue)
+            }
+            TypedExprKind::Print { .. }
+            | TypedExprKind::Println { .. }
+            | TypedExprKind::Assert { .. }
+            | TypedExprKind::StringWithCstr { .. }
+            | TypedExprKind::StringWithBytes { .. }
+            | TypedExprKind::ExternCall { .. }
+            | TypedExprKind::Await { .. }
+            | TypedExprKind::BlockOn { .. }
+            | TypedExprKind::YieldNow { .. }
+            | TypedExprKind::SleepMs { .. }
+            | TypedExprKind::JoinFutures { .. }
+            | TypedExprKind::SelectFutures { .. }
+            | TypedExprKind::SpawnTask { .. } => {
+                self.lower_io_and_async_expr(expr, pre, post_writes, temp_drops, is_owned_rvalue)
+            }
+            TypedExprKind::TryResult { .. } | TypedExprKind::TryOption { .. } => {
+                self.lower_try_expr(expr, pre, post_writes, temp_drops, is_owned_rvalue)
+            }
+            TypedExprKind::DynCoerce { .. }
+            | TypedExprKind::BoxDynNew { .. }
+            | TypedExprKind::DynMethodCall { .. }
+            | TypedExprKind::ClosureNew { .. }
+            | TypedExprKind::ClosureCall { .. } => {
+                self.lower_dyn_and_closure_expr(expr, pre, post_writes, temp_drops, is_owned_rvalue)
+            }
+            _ => unreachable!("lower_builtin_expr called on core expr"),
+        }
+    }
 
+    fn lower_arena_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+    ) -> Result<IrExprKind, String> {
+        let kind = match &expr.kind {
             TypedExprKind::ArenaAlloc {
                 arena,
                 elem_ty,
@@ -94,6 +189,25 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            _ => unreachable!("lower_arena_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_map_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        macro_rules! lb {
+            ($e:expr) => {
+                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
+            };
+        }
+        let kind = match &expr.kind {
             TypedExprKind::MapNew { map_id } => {
                 *is_owned_rvalue = true;
                 IrExprKind::MapNew { map_id: *map_id }
@@ -192,6 +306,27 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            _ => unreachable!("lower_map_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_pool_and_try_get_expr(
+        &mut self,
+        expr: &TypedExpr,
+        consume_value: bool,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        macro_rules! lb {
+            ($e:expr) => {
+                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
+            };
+        }
+        let ty = expr.ty;
+        let kind = match &expr.kind {
             TypedExprKind::PoolNew { pool_id } => {
                 *is_owned_rvalue = true;
                 IrExprKind::PoolNew { pool_id: *pool_id }
@@ -364,6 +499,25 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            _ => unreachable!("lower_pool_and_try_get_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_sync_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        macro_rules! lb {
+            ($e:expr) => {
+                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
+            };
+        }
+        let kind = match &expr.kind {
             TypedExprKind::SharedNew { shared_id, val } => {
                 let ir_val = self.lower_expr(val, !val.ty.is_copy(), pre, post_writes, temp_drops)?;
                 *is_owned_rvalue = true;
@@ -464,6 +618,26 @@ impl<'a> LowerCtx<'a> {
 
             TypedExprKind::RwLockGet { expr } => IrExprKind::RwLockGet { expr: lb!(expr) },
 
+            _ => unreachable!("lower_sync_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_thread_channel_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        macro_rules! lb {
+            ($e:expr) => {
+                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
+            };
+        }
+        let ty = expr.ty;
+        let kind = match &expr.kind {
             TypedExprKind::SpawnThread {
                 thread_id,
                 captures,
@@ -664,6 +838,25 @@ impl<'a> LowerCtx<'a> {
                 }
             }
 
+            _ => unreachable!("lower_thread_channel_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_io_and_async_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        macro_rules! lb {
+            ($e:expr) => {
+                Box::new(self.lower_expr($e, false, pre, post_writes, temp_drops)?)
+            };
+        }
+        let kind = match &expr.kind {
             TypedExprKind::Print { arg } => IrExprKind::Print { arg: lb!(arg) },
 
             TypedExprKind::Println { arg } => IrExprKind::Println { arg: lb!(arg) },
@@ -795,6 +988,20 @@ impl<'a> LowerCtx<'a> {
                     future_id: *future_id,
                 }
             }
+            _ => unreachable!("lower_io_and_async_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_try_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        let kind = match &expr.kind {
             TypedExprKind::TryResult {
                 expr: inner,
                 src_enum,
@@ -913,6 +1120,21 @@ impl<'a> LowerCtx<'a> {
                     field_idx: 0,
                 }
             }
+            _ => unreachable!("lower_try_expr called on unexpected expr"),
+        };
+        Ok(kind)
+    }
+
+    fn lower_dyn_and_closure_expr(
+        &mut self,
+        expr: &TypedExpr,
+        pre: &mut Vec<IrStmt>,
+        post_writes: &mut Vec<IrStmt>,
+        temp_drops: &mut Vec<IrStmt>,
+        is_owned_rvalue: &mut bool,
+    ) -> Result<IrExprKind, String> {
+        let ty = expr.ty;
+        let kind = match &expr.kind {
             TypedExprKind::DynCoerce {
                 dyn_id,
                 vtable_idx,
@@ -1124,7 +1346,7 @@ impl<'a> LowerCtx<'a> {
                     args: ir_args,
                 }
             }
-            _ => unreachable!("lower_builtin_expr called on core expr"),
+            _ => unreachable!("lower_dyn_and_closure_expr called on unexpected expr"),
         };
         Ok(kind)
     }
