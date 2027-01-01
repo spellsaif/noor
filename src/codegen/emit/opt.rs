@@ -1160,8 +1160,9 @@ fn emit_hoisted_counted_loop(
 
     // 3. Coalesce accesses that share `(list_c_name, base_terms, stride, shift_r)` into
     //    a single range check covering `[d_min, d_max]`.
+    type CheckKey = (String, Vec<(String, i64)>, i64, u32);
     let mut check_groups: Vec<CoalescedCheck<'_>> = Vec::new();
-    let mut check_index: HashMap<(String, Vec<(String, i64)>, i64, u32), usize> = HashMap::new();
+    let mut check_index: HashMap<CheckKey, usize> = HashMap::new();
     for acc in &accesses {
         let base_terms: Vec<(&IrExpr, String, i64)> = acc
             .index
@@ -1570,9 +1571,7 @@ fn parse_affine_expr<'a>(
                 }
             }
             BinaryOp::Shr => {
-                let Some(sh) = parse_const_int(right) else {
-                    return None;
-                };
+                let sh = parse_const_int(right)?;
                 if !(0..64).contains(&sh) {
                     return None;
                 }

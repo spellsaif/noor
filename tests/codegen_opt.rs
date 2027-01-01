@@ -54,7 +54,7 @@ fn assert_panics_with(src: &str, expected: &str) {
     );
 }
 
-fn extract_fast_loop_section<'a>(fn_body: &'a str) -> &'a str {
+fn extract_fast_loop_section(fn_body: &str) -> &str {
     let start = fn_body
         .find("if (NOOR_LIKELY(__noor_ok_")
         .unwrap_or_else(|| panic!("expected hoisted BCE fast path in:\n{fn_body}"));
