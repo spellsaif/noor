@@ -84,27 +84,14 @@ fun trim_ascii(in s: String) String {
 }
 
 fun find_byte(in s: String, needle: Int, start: Int) Int {
-    let n = s.len();
-    mut i = start;
-    while i < n {
-        if s.byte_at(i) == needle {
-            return i;
-        }
-        i += 1;
+    if needle < 0 || needle > 255 {
+        return -1;
     }
-    return -1;
+    return s.find_byte(needle, start);
 }
 
 fun find_crlfcrlf(in s: String) Int {
-    let n = s.len();
-    mut i = 0;
-    while i + 3 < n {
-        if s.byte_at(i) == 13 && s.byte_at(i + 1) == 10 && s.byte_at(i + 2) == 13 && s.byte_at(i + 3) == 10 {
-            return i;
-        }
-        i += 1;
-    }
-    return -1;
+    return s.find("\r\n\r\n", 0);
 }
 
 fun parse_nonneg_int(in s: String) Option<Int> {

@@ -4,38 +4,63 @@ use super::*;
 pub(super) fn emit_option_none_c(opt_eid: EnumId, program: &IrProgram) -> String {
     let e = &program.enums[opt_eid.0];
     let opt_c = &e.c_name;
-    if is_handle_niche_option(e).is_some() {
-        format!("((noor_{opt_c}){{ .idx = 0U, .gen = 0U }})")
-    } else {
-        format!("((noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }})")
+    match niche_option_kind(e) {
+        Some(NicheOptionKind::Handle(_)) => {
+            format!("((noor_{opt_c}){{ .idx = 0U, .gen = 0U }})")
+        }
+        Some(NicheOptionKind::ArenaRef(_)) => {
+            format!("((noor_{opt_c}){{ .gen = 0ULL, .chunk = 0U, .off = 0U }})")
+        }
+        None => format!("((noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_None }})"),
     }
 }
 
 pub(super) fn emit_option_some_c(opt_eid: EnumId, val_c: &str, program: &IrProgram) -> String {
     let e = &program.enums[opt_eid.0];
     let opt_c = &e.c_name;
-    if let Some(handle_ty) = is_handle_niche_option(e) {
-        let h_c_ty = c_type(handle_ty, program);
-        format!(
-            "(__extension__ ({{ {h_c_ty} __nh = ({val_c}); ((noor_{opt_c}){{ .idx = __nh.idx, .gen = __nh.gen }}); }}))"
-        )
-    } else {
-        format!(
+    match niche_option_kind(e) {
+        Some(NicheOptionKind::Handle(handle_ty)) => {
+            let h_c_ty = c_type(handle_ty, program);
+            format!(
+                "(__extension__ ({{ {h_c_ty} __nh = ({val_c}); ((noor_{opt_c}){{ .idx = __nh.idx, .gen = __nh.gen }}); }}))"
+            )
+        }
+        Some(NicheOptionKind::ArenaRef(ref_ty)) => {
+            let r_c_ty = c_type(ref_ty, program);
+            format!(
+                "(__extension__ ({{ {r_c_ty} __nr = ({val_c}); ((noor_{opt_c}){{ .gen = __nr.gen, .chunk = __nr.chunk, .off = __nr.off }}); }}))"
+            )
+        }
+        None => format!(
             "((noor_{opt_c}){{ .tag = noor_{opt_c}_Tag_Some, .payload = {{ .v_Some = {{ .f0 = {val_c} }} }} }})"
-        )
+        ),
     }
 }
 
 pub(super) fn emit_enum_def(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
-    if is_handle_niche_option(e).is_some() {
-        // Niche optimization: generation 0 marks `None`, keeping `Option<Handle<T>>` 8 bytes.
-        emitln!(out, "struct noor_{} {{", e.c_name);
-        emit!(out, "    unsigned int idx;
+    match niche_option_kind(e) {
+        Some(NicheOptionKind::Handle(_)) => {
+            // Niche optimization: generation 0 marks `None`, keeping `Option<Handle<T>>` 8 bytes.
+            emitln!(out, "struct noor_{} {{", e.c_name);
+            emit!(out, "    unsigned int idx;
     unsigned int gen;
 }};
 
 ");
-        return;
+            return;
+        }
+        Some(NicheOptionKind::ArenaRef(_)) => {
+            // Niche optimization: generation 0 marks `None`, keeping `Option<ArenaRef<T>>` 16 bytes.
+            emitln!(out, "struct noor_{} {{", e.c_name);
+            emit!(out, "    unsigned long long gen;
+    unsigned int chunk;
+    unsigned int off;
+}};
+
+");
+            return;
+        }
+        None => {}
     }
 
     emitln!(out, "typedef enum {{");
@@ -178,7 +203,7 @@ pub(super) fn emit_struct_drop_helper(out: &mut String, s: &MonoStructDef, progr
 }
 
 pub(super) fn emit_enum_drop_helper(out: &mut String, e: &MonoEnumDef, program: &IrProgram) {
-    if is_handle_niche_option(e).is_some() {
+    if niche_option_kind(e).is_some() {
         return;
     }
     emitln!(
@@ -274,7 +299,7 @@ pub(super) fn emit_enum_clone_helper(out: &mut String, e: &MonoEnumDef, program:
         "static inline noor_{0} noor_clone_{0}(noor_{0} v) {{",
         e.c_name
     );
-    if is_handle_niche_option(e).is_some() {
+    if niche_option_kind(e).is_some() {
         emit!(out, "    return v;
 }}
 

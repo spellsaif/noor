@@ -953,3 +953,88 @@ fn rejects_non_copy_try_get_and_aliased_with_projection() {
         "aliasing violation",
     );
 }
+
+#[test]
+fn asan_option_arenaref_niche_layout_and_matching() {
+    let src = r#"
+        struct Item {
+            val: Int,
+            next: Option<ArenaRef<Item>>,
+        }
+
+        fun main() {
+            with a = Arena.new() {
+                let first = a.alloc(Item { val: 10, next: None });
+                let second = a.alloc(Item { val: 20, next: Some(first) });
+                let empty: ArenaRef<Item>? = None;
+                let picked = empty ?? second;
+                if let r = Some(picked) {
+                    println(a.get(r).val);
+                }
+                match a.get(second).next {
+                    case Some(prev) {
+                        println(a.get(prev).val);
+                    }
+                    case None {
+                        println(-1);
+                    }
+                }
+                match a.get(first).next {
+                    case Some(_) {
+                        println(999);
+                    }
+                    case None {
+                        println(0);
+                    }
+                }
+                match empty {
+                    case Some(_) {
+                        println(888);
+                    }
+                    case None {
+                        println(1);
+                    }
+                }
+            }
+        }
+    "#;
+    let c_code = noor::compile_to_c(src).expect("compile Option<ArenaRef<Item>>");
+    assert!(
+        c_code.contains("struct noor_Option__ArenaRef__Item {\n    unsigned long long gen;\n    unsigned int chunk;\n    unsigned int off;\n};"),
+        "expected niche-packed 16-byte Option<ArenaRef<Item>> struct:\n{c_code}"
+    );
+    let checked = format!(
+        "{c_code}\n_Static_assert(sizeof(noor_Option__ArenaRef__Item) == 16 && sizeof(noor_ArenaRef__Item) == 16, \"Option<ArenaRef<T>> niche must be 16 bytes\");\n"
+    );
+    let id = common::TEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    let c_path = dir.join(format!("noor_arenaref_niche_{pid}_{id}.c"));
+    let bin_path = dir.join(format!("noor_arenaref_niche_{pid}_{id}.{}", exe_ext()));
+    let _guard = common::TempFiles {
+        c_path: c_path.clone(),
+        bin_path: bin_path.clone(),
+    };
+    std::fs::write(&c_path, &checked).expect("write niche C");
+    compile_c_file(
+        &c_path,
+        &bin_path,
+        &checked,
+        Some("-fsanitize=address,undefined"),
+        None,
+    );
+    let out = std::process::Command::new(&bin_path)
+        .output()
+        .expect("run niche binary");
+    assert!(
+        out.status.success(),
+        "niche binary failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "20\n10\n0\n1\n"
+    );
+}
+

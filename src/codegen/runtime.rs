@@ -541,17 +541,41 @@ pub(super) fn collect_used_clones(program: &IrProgram) -> HashSet<Type> {
     set
 }
 
-pub(super) fn is_handle_niche_option(e: &MonoEnumDef) -> Option<Type> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NicheOptionKind {
+    Handle(Type),
+    ArenaRef(Type),
+}
+
+impl NicheOptionKind {
+    pub(super) fn inner_ty(self) -> Type {
+        match self {
+            Self::Handle(ty) | Self::ArenaRef(ty) => ty,
+        }
+    }
+
+    pub(super) fn zero_gen(self) -> &'static str {
+        match self {
+            Self::Handle(_) => "0U",
+            Self::ArenaRef(_) => "0ULL",
+        }
+    }
+}
+
+pub(super) fn niche_option_kind(e: &MonoEnumDef) -> Option<NicheOptionKind> {
     if e.drop_fn.is_none()
         && e.c_name.starts_with("Option__")
         && e.variants.len() == 2
         && e.variants[0].name == "Some"
         && e.variants[0].fields.len() == 1
-        && matches!(e.variants[0].fields[0], Type::Handle(_))
         && e.variants[1].name == "None"
         && e.variants[1].fields.is_empty()
     {
-        Some(e.variants[0].fields[0])
+        match e.variants[0].fields[0] {
+            ty @ Type::Handle(_) => Some(NicheOptionKind::Handle(ty)),
+            ty @ Type::ArenaRef(_) => Some(NicheOptionKind::ArenaRef(ty)),
+            _ => None,
+        }
     } else {
         None
     }

@@ -4162,3 +4162,67 @@ fn asan_std_http_async_server_and_client() {
         "http-async-asan-ok\n"
     );
 }
+
+#[test]
+fn asan_std_strview_slice_find_and_trim() {
+    let dir = std::env::temp_dir().join(format!("noor_strview_slices_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let entry_path = dir.join("main.noor");
+    let src = r#"
+import "std/bytes" { StrView };
+import "std/string";
+import "std/http";
+
+fun main() {
+    let raw = "  GET /hello?a=1 HTTP/1.1\r\nHost: example.com\r\n\r\nbody  ";
+    let raw_owned = raw.clone();
+    let sv = StrView.from_string(move raw_owned);
+    let inner = sv.borrow_slice(0, 27);
+    let trimmed = sv.trim_slice(inner);
+    println(sv.slice_to_string(trimmed));
+    println(sv.find_byte_in_slice(trimmed, 32, 0));
+    println(sv.find_byte_in_slice(trimmed, 63, 0));
+    println(sv.find_byte_in_slice(trimmed, 58, 0));
+    println(sv.find_byte_in_slice(trimmed, 32, -5));
+    println(sv.find_byte_in_slice(trimmed, 999, 0));
+
+    let ws_only = sv.borrow_slice(0, 2);
+    println(sv.trim_slice(ws_only).len());
+
+    match string.index_of_from(raw, "Host:", 10) {
+        case Some(idx) { println(idx); }
+        case None { println(-1); }
+    }
+    match string.index_of_from(raw, "missing", 0) {
+        case Some(_) { println(999); }
+        case None { println(-1); }
+    }
+    println(http.find_crlfcrlf(raw));
+}
+"#;
+    fs::write(&entry_path, src).expect("write main.noor");
+    let c_code = noor::compile_file_to_c(&entry_path).expect("compile strview slice test");
+    assert!(
+        c_code.contains("noor_str_find_byte(") && c_code.contains("noor_str_find("),
+        "expected SIMD find helpers to be emitted"
+    );
+    let c_path = dir.join("out.c");
+    let bin_path = dir.join(format!("out.{}", exe_ext()));
+    fs::write(&c_path, &c_code).expect("write out.c");
+    compile_c_file(&c_path, &bin_path, &c_code, Some("-fsanitize=address,undefined"), None);
+
+    let out = Command::new(&bin_path).output().expect("run binary");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        out.status.success(),
+        "strview slice test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+        "GET /hello?a=1 HTTP/1.1\n3\n10\n-1\n3\n-1\n0\n27\n-1\n44\n"
+    );
+}
+
