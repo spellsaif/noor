@@ -210,3 +210,63 @@ NOOR_UNUSED static inline unsigned char noor_shr_u8(unsigned char a, unsigned ch
     if (NOOR_UNLIKELY(b >= 8U)) noor_panic("shift amount out of range");
     return (unsigned char)((unsigned int)a >> (unsigned int)b);
 }
+
+NOOR_UNUSED static inline int noor_checked_add_i64(long long a, long long b, long long *out) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return !__builtin_add_overflow(a, b, out);
+#else
+    long long r = (long long)((unsigned long long)a + (unsigned long long)b);
+    if (NOOR_UNLIKELY(((a ^ r) & (b ^ r)) < 0LL)) return 0;
+    *out = r;
+    return 1;
+#endif
+}
+
+NOOR_UNUSED static inline int noor_checked_mul_i64(long long a, long long b, long long *out) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__TINYC__)
+    return !__builtin_mul_overflow(a, b, out);
+#else
+    if (a == 0LL || b == 0LL) {
+        *out = 0LL;
+        return 1;
+    }
+    if (NOOR_UNLIKELY((a == -1LL && b == (-9223372036854775807LL - 1LL)) ||
+                      (b == -1LL && a == (-9223372036854775807LL - 1LL)))) {
+        return 0;
+    }
+    long long r = (long long)((unsigned long long)a * (unsigned long long)b);
+    if (NOOR_UNLIKELY(r / b != a)) return 0;
+    *out = r;
+    return 1;
+#endif
+}
+
+NOOR_UNUSED static inline int noor_bce_range_ok(
+    long long base,
+    long long start,
+    long long lim,
+    long long stride,
+    unsigned int shift_r,
+    long long d_min,
+    long long d_max,
+    long long len
+) {
+    if (NOOR_UNLIKELY(start < 0LL || start >= lim || len <= 0LL || shift_r >= 64U)) return 0;
+    long long q_min = (long long)((unsigned long long)start >> shift_r);
+    long long q_max = (long long)((unsigned long long)(lim - 1LL) >> shift_r);
+    long long lo_mul = 0LL, hi_mul = 0LL;
+    if (stride >= 0LL) {
+        if (NOOR_UNLIKELY(!noor_checked_mul_i64(q_min, stride, &lo_mul))) return 0;
+        if (NOOR_UNLIKELY(!noor_checked_mul_i64(q_max, stride, &hi_mul))) return 0;
+    } else {
+        if (NOOR_UNLIKELY(!noor_checked_mul_i64(q_max, stride, &lo_mul))) return 0;
+        if (NOOR_UNLIKELY(!noor_checked_mul_i64(q_min, stride, &hi_mul))) return 0;
+    }
+    long long min_t = 0LL, max_t = 0LL, min_idx = 0LL, max_idx = 0LL;
+    if (NOOR_UNLIKELY(!noor_checked_add_i64(base, lo_mul, &min_t))) return 0;
+    if (NOOR_UNLIKELY(!noor_checked_add_i64(base, hi_mul, &max_t))) return 0;
+    if (NOOR_UNLIKELY(!noor_checked_add_i64(min_t, d_min, &min_idx))) return 0;
+    if (NOOR_UNLIKELY(!noor_checked_add_i64(max_t, d_max, &max_idx))) return 0;
+    return min_idx >= 0LL && max_idx < len;
+}
+

@@ -43,6 +43,62 @@ pub(in crate::codegen) fn emit_safe_cast(inner_ty: Type, target_ty: Type, inner_
     format!("(({ct})({inner_c}))")
 }
 
+fn parse_literal_shift(raw: &str, bit_width: u32) -> Option<u32> {
+    let mut s = raw.trim();
+    loop {
+        let unwrapped = strip_outer_parens(s).trim();
+        if unwrapped.len() < s.len() {
+            s = unwrapped;
+            continue;
+        }
+        // Unwrap a single leading standard C integer cast prefix like `(int)` or `(unsigned int)`.
+        if let Some(rest) = s.strip_prefix('(')
+            && let Some(close) = rest.find(')')
+        {
+            let cast_ty = rest[..close].trim();
+            if matches!(
+                cast_ty,
+                "signed char"
+                    | "unsigned char"
+                    | "short"
+                    | "unsigned short"
+                    | "int"
+                    | "unsigned int"
+                    | "long"
+                    | "unsigned long"
+                    | "long long"
+                    | "unsigned long long"
+            ) {
+                s = rest[close + 1..].trim();
+                continue;
+            }
+        }
+        break;
+    }
+    let digits = s
+        .strip_suffix("ULL")
+        .or_else(|| s.strip_suffix("LL"))
+        .or_else(|| s.strip_suffix("UL"))
+        .or_else(|| s.strip_suffix('U'))
+        .or_else(|| s.strip_suffix('L'))
+        .unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = digits.parse::<u32>().ok()?;
+    if val < bit_width { Some(val) } else { None }
+}
+
+fn int_bit_width_for_shift(ty: Type) -> Option<u32> {
+    match ty {
+        Type::Int | Type::UInt64 => Some(64),
+        Type::Int32 | Type::UInt32 => Some(32),
+        Type::Int16 | Type::UInt16 => Some(16),
+        Type::Int8 | Type::UInt8 => Some(8),
+        _ => None,
+    }
+}
+
 pub(in crate::codegen) fn emit_safe_binary(op: BinaryOp, left_ty: Type, l_c: &str, r_c: &str) -> String {
     match op {
         BinaryOp::Div if left_ty.is_int() => match left_ty {
@@ -82,28 +138,63 @@ pub(in crate::codegen) fn emit_safe_binary(op: BinaryOp, left_ty: Type, l_c: &st
                 _ => unreachable!(),
             }
         }
-        BinaryOp::Shl => match left_ty {
-            Type::Int => format!("noor_shl_i64({l_c}, {r_c})"),
-            Type::Int32 => format!("noor_shl_i32({l_c}, {r_c})"),
-            Type::Int16 => format!("noor_shl_i16({l_c}, {r_c})"),
-            Type::Int8 => format!("noor_shl_i8({l_c}, {r_c})"),
-            Type::UInt64 => format!("noor_shl_u64({l_c}, {r_c})"),
-            Type::UInt32 => format!("noor_shl_u32({l_c}, {r_c})"),
-            Type::UInt16 => format!("noor_shl_u16({l_c}, {r_c})"),
-            Type::UInt8 => format!("noor_shl_u8({l_c}, {r_c})"),
-            _ => unreachable!(),
-        },
-        BinaryOp::Shr => match left_ty {
-            Type::Int => format!("noor_shr_i64({l_c}, {r_c})"),
-            Type::Int32 => format!("noor_shr_i32({l_c}, {r_c})"),
-            Type::Int16 => format!("noor_shr_i16({l_c}, {r_c})"),
-            Type::Int8 => format!("noor_shr_i8({l_c}, {r_c})"),
-            Type::UInt64 => format!("noor_shr_u64({l_c}, {r_c})"),
-            Type::UInt32 => format!("noor_shr_u32({l_c}, {r_c})"),
-            Type::UInt16 => format!("noor_shr_u16({l_c}, {r_c})"),
-            Type::UInt8 => format!("noor_shr_u8({l_c}, {r_c})"),
-            _ => unreachable!(),
-        },
+        BinaryOp::Shl => {
+            if let Some(bw) = int_bit_width_for_shift(left_ty)
+                && let Some(sh) = parse_literal_shift(r_c, bw)
+            {
+                return match left_ty {
+                    Type::Int => format!("((long long)((unsigned long long)({l_c}) << {sh}U))"),
+                    Type::Int32 => format!("((int)((unsigned int)({l_c}) << {sh}U))"),
+                    Type::Int16 => format!("((short)((unsigned int)(unsigned short)({l_c}) << {sh}U))"),
+                    Type::Int8 => format!("((signed char)((unsigned int)(unsigned char)({l_c}) << {sh}U))"),
+                    Type::UInt64 => format!("((unsigned long long)({l_c}) << {sh}U)"),
+                    Type::UInt32 => format!("((unsigned int)({l_c}) << {sh}U)"),
+                    Type::UInt16 => format!("((unsigned short)((unsigned int)({l_c}) << {sh}U))"),
+                    Type::UInt8 => format!("((unsigned char)((unsigned int)({l_c}) << {sh}U))"),
+                    _ => unreachable!(),
+                };
+            }
+            match left_ty {
+                Type::Int => format!("noor_shl_i64({l_c}, {r_c})"),
+                Type::Int32 => format!("noor_shl_i32({l_c}, {r_c})"),
+                Type::Int16 => format!("noor_shl_i16({l_c}, {r_c})"),
+                Type::Int8 => format!("noor_shl_i8({l_c}, {r_c})"),
+                Type::UInt64 => format!("noor_shl_u64({l_c}, {r_c})"),
+                Type::UInt32 => format!("noor_shl_u32({l_c}, {r_c})"),
+                Type::UInt16 => format!("noor_shl_u16({l_c}, {r_c})"),
+                Type::UInt8 => format!("noor_shl_u8({l_c}, {r_c})"),
+                _ => unreachable!(),
+            }
+        }
+        BinaryOp::Shr => {
+            if let Some(bw) = int_bit_width_for_shift(left_ty)
+                && let Some(sh) = parse_literal_shift(r_c, bw)
+            {
+                return match left_ty {
+                    // Arithmetic (sign-extending) right shift matching noor_shr_i* semantics.
+                    Type::Int => format!("((long long)({l_c}) >> {sh}U)"),
+                    Type::Int32 => format!("((int)({l_c}) >> {sh}U)"),
+                    Type::Int16 => format!("((short)((int)({l_c}) >> {sh}U))"),
+                    Type::Int8 => format!("((signed char)((int)({l_c}) >> {sh}U))"),
+                    Type::UInt64 => format!("((unsigned long long)({l_c}) >> {sh}U)"),
+                    Type::UInt32 => format!("((unsigned int)({l_c}) >> {sh}U)"),
+                    Type::UInt16 => format!("((unsigned short)((unsigned int)({l_c}) >> {sh}U))"),
+                    Type::UInt8 => format!("((unsigned char)((unsigned int)({l_c}) >> {sh}U))"),
+                    _ => unreachable!(),
+                };
+            }
+            match left_ty {
+                Type::Int => format!("noor_shr_i64({l_c}, {r_c})"),
+                Type::Int32 => format!("noor_shr_i32({l_c}, {r_c})"),
+                Type::Int16 => format!("noor_shr_i16({l_c}, {r_c})"),
+                Type::Int8 => format!("noor_shr_i8({l_c}, {r_c})"),
+                Type::UInt64 => format!("noor_shr_u64({l_c}, {r_c})"),
+                Type::UInt32 => format!("noor_shr_u32({l_c}, {r_c})"),
+                Type::UInt16 => format!("noor_shr_u16({l_c}, {r_c})"),
+                Type::UInt8 => format!("noor_shr_u8({l_c}, {r_c})"),
+                _ => unreachable!(),
+            }
+        }
         BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
             let op_c = match op {
                 BinaryOp::BitAnd => "&",
@@ -1325,3 +1416,47 @@ fn emit_builtin_call(op: BuiltinOp, args: &[IrExpr], ret_ty: Type, program: &IrP
         _ => unreachable!("handled by simple_fn above"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_literal_shift_variants() {
+        assert_eq!(parse_literal_shift("0LL", 64), Some(0));
+        assert_eq!(parse_literal_shift("8LL", 64), Some(8));
+        assert_eq!(parse_literal_shift("63ULL", 64), Some(63));
+        assert_eq!(parse_literal_shift("64LL", 64), None);
+        assert_eq!(parse_literal_shift("((int)(8LL))", 32), Some(8));
+        assert_eq!(parse_literal_shift("((int)31LL)", 32), Some(31));
+        assert_eq!(parse_literal_shift("((int)(32LL))", 32), None);
+        assert_eq!(parse_literal_shift("(((unsigned int)((int)(7LL))))", 8), Some(7));
+        assert_eq!(parse_literal_shift("((unsigned char)(8ULL))", 8), None);
+        assert_eq!(parse_literal_shift("((int)(-1LL))", 32), None);
+        assert_eq!(parse_literal_shift("((unsigned char)(257LL))", 64), None);
+        assert_eq!(parse_literal_shift("noor_s", 64), None);
+        assert_eq!(parse_literal_shift("((int)(noor_s))", 32), None);
+        assert_eq!(parse_literal_shift("(int)(1LL) + 2LL", 32), None);
+    }
+
+    #[test]
+    fn emit_safe_binary_folds_only_in_range_constant_shifts() {
+        assert_eq!(
+            emit_safe_binary(BinaryOp::Shr, Type::Int32, "x", "((int)(8LL))"),
+            "((int)(x) >> 8U)"
+        );
+        assert_eq!(
+            emit_safe_binary(BinaryOp::Shl, Type::Int, "x", "16LL"),
+            "((long long)((unsigned long long)(x) << 16U))"
+        );
+        assert_eq!(
+            emit_safe_binary(BinaryOp::Shr, Type::Int32, "x", "((int)(32LL))"),
+            "noor_shr_i32(x, ((int)(32LL)))"
+        );
+        assert_eq!(
+            emit_safe_binary(BinaryOp::Shr, Type::Int32, "x", "noor_s"),
+            "noor_shr_i32(x, noor_s)"
+        );
+    }
+}
+
