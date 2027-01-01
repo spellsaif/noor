@@ -215,13 +215,21 @@ extern void *memchr(const void *s, int c, noor_usize n);
     if !program.externs.is_empty() {
         emitln!(out);
         for ext in &program.externs {
-            let ret_c = abi_c_type(ext.return_abi);
+            let uses_struct = matches!(ext.return_abi, ExternAbiType::Struct(_))
+                || ext
+                    .params
+                    .iter()
+                    .any(|(_, abi, _)| matches!(abi, ExternAbiType::Struct(_)));
+            if uses_struct {
+                continue;
+            }
+            let ret_c = abi_c_type(ext.return_abi, program);
             let params_c = if ext.params.is_empty() {
                 "void".to_string()
             } else {
                 ext.params
                     .iter()
-                    .map(|(_, abi, _)| abi_c_type(*abi).to_string())
+                    .map(|(_, abi, _)| abi_c_type(*abi, program))
                     .collect::<Vec<_>>()
                     .join(", ")
             };
@@ -653,6 +661,28 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
     let _slice_abi_guard = enter_slice_abi(slice_abi);
     let split_view_cbs = compute_non_resizing_split_callbacks(program, &non_resizing_lists);
     let _split_view_guard = enter_split_view_cbs(split_view_cbs);
+
+    for ext in &program.externs {
+        let uses_struct = matches!(ext.return_abi, ExternAbiType::Struct(_))
+            || ext
+                .params
+                .iter()
+                .any(|(_, abi, _)| matches!(abi, ExternAbiType::Struct(_)));
+        if !uses_struct {
+            continue;
+        }
+        let ret_c = abi_c_type(ext.return_abi, program);
+        let params_c = if ext.params.is_empty() {
+            "void".to_string()
+        } else {
+            ext.params
+                .iter()
+                .map(|(_, abi, _)| abi_c_type(*abi, program))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        emitln!(out, "extern {ret_c} {}({params_c});", ext.name);
+    }
 
     // Forward declarations for all user functions, callbacks, and thread entrypoints.
     for func in &program.functions {

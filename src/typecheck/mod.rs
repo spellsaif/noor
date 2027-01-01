@@ -652,50 +652,8 @@ fn check_inner(program: &Program) -> Result<TypedProgram, String> {
         func_defs.insert(f.name.clone(), f);
     }
 
-    for ext in &program.externs {
-        if matches!(
-            ext.name.as_str(),
-            "println" | "spawn_thread" | "read_file" | "write_file" | "read_line" | "args"
-        ) {
-            return Err(err(
-                ext.span,
-                &format!("cannot declare extern function with built-in name '{}'", ext.name),
-            ));
-        }
-        if func_defs.contains_key(&ext.name) || extern_funcs.contains_key(&ext.name) {
-            return Err(err(
-                ext.span,
-                &format!("duplicate extern function definition '{}'", ext.name),
-            ));
-        }
-        let mut typed_params = Vec::with_capacity(ext.params.len());
-        for p in &ext.params {
-            if p.is_self {
-                return Err(err(p.span, "extern functions cannot take `self`"));
-            }
-            if p.mode != ParamMode::In {
-                return Err(err(
-                    p.span,
-                    "extern function parameters must use `in` mode (use `Ptr` for C out-pointers)",
-                ));
-            }
-            let ty_ref = p.ty.as_ref().expect("non-self extern param has type");
-            let (abi, noor_ty) = resolve_extern_abi_type(ty_ref, false)?;
-            typed_params.push((p.name.clone(), abi, noor_ty));
-        }
-        let (ret_abi, ret_ty) = match &ext.return_type {
-            Some(rt) => resolve_extern_abi_type(rt, true)?,
-            None => (ExternAbiType::Void, Type::Void),
-        };
-        let typed = TypedExternFunc {
-            name: ext.name.clone(),
-            params: typed_params,
-            return_abi: ret_abi,
-            return_type: ret_ty,
-        };
-        extern_funcs.insert(ext.name.clone(), typed.clone());
-        typed_externs.push(typed);
-    }
+    // Extern functions are resolved after `MonoCtx` is constructed so plain value structs
+    // can be monomorphized and validated recursively for FFI layout safety.
 
     let mut impl_entries: HashMap<(ImplTargetKey, String), Vec<ImplEntry<'_>>> = HashMap::new();
     let mut trait_impls: HashMap<String, Vec<&ImplBlock>> = HashMap::new();
@@ -819,13 +777,14 @@ fn check_inner(program: &Program) -> Result<TypedProgram, String> {
         eval_const_def(&c.name, &const_defs, &mut const_values, &mut const_visiting)?;
     }
 
+    let empty_externs: HashMap<String, TypedExternFunc> = HashMap::new();
     let mut mono = MonoCtx {
         trait_defs: &trait_defs,
         trait_impls: &trait_impls,
         struct_defs: &struct_defs,
         enum_defs: &enum_defs,
         func_defs: &func_defs,
-        extern_funcs: &extern_funcs,
+        extern_funcs: &empty_externs,
         const_values: &const_values,
         impl_entries: &impl_entries,
         module_files: &program.module_files,
@@ -873,6 +832,52 @@ fn check_inner(program: &Program) -> Result<TypedProgram, String> {
         json_decode_cache: HashMap::new(),
         depth: 0,
     };
+
+    for ext in &program.externs {
+        if matches!(
+            ext.name.as_str(),
+            "println" | "spawn_thread" | "read_file" | "write_file" | "read_line" | "args"
+        ) {
+            return Err(err(
+                ext.span,
+                &format!("cannot declare extern function with built-in name '{}'", ext.name),
+            ));
+        }
+        if func_defs.contains_key(&ext.name) || extern_funcs.contains_key(&ext.name) {
+            return Err(err(
+                ext.span,
+                &format!("duplicate extern function definition '{}'", ext.name),
+            ));
+        }
+        let mut typed_params = Vec::with_capacity(ext.params.len());
+        for p in &ext.params {
+            if p.is_self {
+                return Err(err(p.span, "extern functions cannot take `self`"));
+            }
+            if p.mode != ParamMode::In {
+                return Err(err(
+                    p.span,
+                    "extern function parameters must use `in` mode (use `Ptr` for C out-pointers)",
+                ));
+            }
+            let ty_ref = p.ty.as_ref().expect("non-self extern param has type");
+            let (abi, noor_ty) = resolve_extern_abi_type(ty_ref, false, &mut mono)?;
+            typed_params.push((p.name.clone(), abi, noor_ty));
+        }
+        let (ret_abi, ret_ty) = match &ext.return_type {
+            Some(rt) => resolve_extern_abi_type(rt, true, &mut mono)?,
+            None => (ExternAbiType::Void, Type::Void),
+        };
+        let typed = TypedExternFunc {
+            name: ext.name.clone(),
+            params: typed_params,
+            return_abi: ret_abi,
+            return_type: ret_ty,
+        };
+        extern_funcs.insert(ext.name.clone(), typed.clone());
+        typed_externs.push(typed);
+    }
+    mono.extern_funcs = &extern_funcs;
 
     if let Some(m) = main_fn
         && m.generic_params.is_empty()
@@ -1342,7 +1347,70 @@ pub(super) fn validate_generic_params(params: &[GenericParam]) -> Result<(), Str
     Ok(())
 }
 
-pub(super) fn resolve_extern_abi_type(ty_ref: &TypeRef, allow_void: bool) -> Result<(ExternAbiType, Type), String> {
+fn validate_ffi_safe_struct(
+    sid: StructId,
+    span: Span,
+    mono: &mut MonoCtx<'_>,
+    visited: &mut HashSet<StructId>,
+) -> Result<(), String> {
+    if !visited.insert(sid) {
+        return Ok(());
+    }
+    let display_name = mono.mono_structs[sid.0].display_name.clone();
+    let has_drop = mono.mono_structs[sid.0].drop_fn.is_some()
+        || mono.mono_structs[sid.0].needs_drop
+        || mono
+            .find_impl_method(Type::Struct(sid), "drop", &[], span)?
+            .is_some();
+    if has_drop {
+        return Err(err(
+            span,
+            &format!(
+                "struct '{display_name}' cannot be used in extern FFI (must have no `drop` destructor or owned fields)"
+            ),
+        ));
+    }
+    let fields: Vec<(String, Type)> = mono.mono_structs[sid.0]
+        .fields
+        .iter()
+        .map(|f| (f.name.clone(), f.ty))
+        .collect();
+    for (f_name, f_ty) in fields {
+        match f_ty {
+            Type::Int
+            | Type::Int32
+            | Type::Int16
+            | Type::Int8
+            | Type::UInt64
+            | Type::UInt32
+            | Type::UInt16
+            | Type::UInt8
+            | Type::Float
+            | Type::Float32
+            | Type::Bool
+            | Type::Ptr => {}
+            Type::Struct(nested_id) => {
+                validate_ffi_safe_struct(nested_id, span, mono, visited)?;
+            }
+            other => {
+                return Err(err(
+                    span,
+                    &format!(
+                        "struct '{display_name}' cannot be used in extern FFI: field '{f_name}' has non-FFI type '{}'",
+                        mono.format_type(other)
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn resolve_extern_abi_type(
+    ty_ref: &TypeRef,
+    allow_void: bool,
+    mono: &mut MonoCtx<'_>,
+) -> Result<(ExternAbiType, Type), String> {
     let (name, args) = match &ty_ref.kind {
         TypeRefKind::Named { name, args } => (name.as_str(), args),
         TypeRefKind::Callback { .. } => {
@@ -1360,24 +1428,41 @@ pub(super) fn resolve_extern_abi_type(ty_ref: &TypeRef, allow_void: bool) -> Res
     }
     match name {
         "Int" | "Int64" => Ok((ExternAbiType::Int, Type::Int)),
+        "Int32" => Ok((ExternAbiType::Int32, Type::Int32)),
+        "Int16" => Ok((ExternAbiType::Int16, Type::Int16)),
+        "Int8" => Ok((ExternAbiType::Int8, Type::Int8)),
+        "UInt64" => Ok((ExternAbiType::UInt64, Type::UInt64)),
+        "UInt32" => Ok((ExternAbiType::UInt32, Type::UInt32)),
+        "UInt16" => Ok((ExternAbiType::UInt16, Type::UInt16)),
+        "UInt8" => Ok((ExternAbiType::UInt8, Type::UInt8)),
         "CInt" => Ok((ExternAbiType::CInt, Type::Int)),
         "CUsize" => Ok((ExternAbiType::CUsize, Type::Int)),
         "Float" | "Float64" => Ok((ExternAbiType::Float, Type::Float)),
+        "Float32" => Ok((ExternAbiType::Float32, Type::Float32)),
         "Bool" => Ok((ExternAbiType::Bool, Type::Bool)),
         "Ptr" => Ok((ExternAbiType::Ptr, Type::Ptr)),
-        "CStr" => {
-            if allow_void {
-                // Returning `const char *` maps to `Ptr` in Noor (`Ptr.to_string()` inside `unsafe`).
-                Ok((ExternAbiType::CStr, Type::Ptr))
-            } else {
-                Ok((ExternAbiType::CStr, Type::Ptr))
-            }
-        }
+        "CStr" => Ok((ExternAbiType::CStr, Type::Ptr)),
         "Void" if allow_void => Ok((ExternAbiType::Void, Type::Void)),
-        other => Err(err(
-            ty_ref.span,
-            &format!("unsupported extern FFI type '{other}' (expected Int, CInt, CUsize, Float, Bool, Ptr, or CStr)"),
-        )),
+        other => {
+            if let Some(sdef) = mono.struct_defs.get(other) {
+                if !sdef.generic_params.is_empty() {
+                    return Err(err(
+                        ty_ref.span,
+                        &format!("generic struct '{other}' cannot be used in extern FFI"),
+                    ));
+                }
+                let sid = mono.instantiate_struct(other, &[], ty_ref.span)?;
+                let mut visited = HashSet::new();
+                validate_ffi_safe_struct(sid, ty_ref.span, mono, &mut visited)?;
+                return Ok((ExternAbiType::Struct(sid), Type::Struct(sid)));
+            }
+            Err(err(
+                ty_ref.span,
+                &format!(
+                    "unsupported extern FFI type '{other}' (expected Int8..Int64, UInt8..UInt64, CInt, CUsize, Float32, Float64, Bool, Ptr, CStr, or a plain value struct)"
+                ),
+            ))
+        }
     }
 }
 

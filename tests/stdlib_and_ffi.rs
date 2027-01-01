@@ -4226,3 +4226,189 @@ fun main() {
     );
 }
 
+#[test]
+fn asan_extern_sized_numeric_and_struct_ffi() {
+    let dir = std::env::temp_dir().join(format!("noor_ffi_structs_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+
+    let c_helper = r#"
+#include <stdint.h>
+
+typedef struct {
+    int32_t x;
+    int32_t y;
+} Vec2;
+
+typedef struct {
+    Vec2 origin;
+    uint16_t w;
+    uint16_t h;
+} Rect;
+
+int8_t test_i8(int8_t a, int8_t b) { return (int8_t)(a + b); }
+int16_t test_i16(int16_t a, int16_t b) { return (int16_t)(a - b); }
+int32_t test_i32(int32_t a, int32_t b) { return a * b; }
+uint8_t test_u8(uint8_t a, uint8_t b) { return (uint8_t)(a ^ b); }
+uint16_t test_u16(uint16_t a, uint16_t b) { return (uint16_t)(a + b); }
+uint32_t test_u32(uint32_t a, uint32_t b) { return a + b; }
+uint64_t test_u64(uint64_t a, uint64_t b) { return a + b; }
+float test_f32(float a, float b) { return a * b; }
+
+Vec2 vec2_add(Vec2 a, Vec2 b) {
+    Vec2 out;
+    out.x = a.x + b.x;
+    out.y = a.y + b.y;
+    return out;
+}
+
+Rect rect_shift(Rect r, int32_t dx, int32_t dy) {
+    r.origin.x += dx;
+    r.origin.y += dy;
+    return r;
+}
+
+uint32_t rect_area(Rect r) {
+    return (uint32_t)r.w * (uint32_t)r.h;
+}
+"#;
+    let noor_src = r#"
+struct Vec2 {
+    x: Int32,
+    y: Int32,
+}
+
+struct Rect {
+    origin: Vec2,
+    w: UInt16,
+    h: UInt16,
+}
+
+extern fun test_i8(a: Int8, b: Int8) Int8;
+extern fun test_i16(a: Int16, b: Int16) Int16;
+extern fun test_i32(a: Int32, b: Int32) Int32;
+extern fun test_u8(a: UInt8, b: UInt8) UInt8;
+extern fun test_u16(a: UInt16, b: UInt16) UInt16;
+extern fun test_u32(a: UInt32, b: UInt32) UInt32;
+extern fun test_u64(a: UInt64, b: UInt64) UInt64;
+extern fun test_f32(a: Float32, b: Float32) Float32;
+extern fun vec2_add(a: Vec2, b: Vec2) Vec2;
+extern fun rect_shift(r: Rect, dx: Int32, dy: Int32) Rect;
+extern fun rect_area(r: Rect) UInt32;
+
+fun main() {
+    unsafe {
+        println(test_i8(-10 as Int8, 3 as Int8) as Int);
+        println(test_i16(1000 as Int16, 250 as Int16) as Int);
+        println(test_i32(-12 as Int32, 7 as Int32) as Int);
+        println(test_u8(0xF0 as UInt8, 0x0F as UInt8) as Int);
+        println(test_u16(60000 as UInt16, 5000 as UInt16) as Int);
+        println(test_u32(100000 as UInt32, 23456 as UInt32) as Int);
+        println(test_u64(10000000000 as UInt64, 42 as UInt64));
+        println(test_f32(1.5 as Float32, 4.0 as Float32));
+        let a = Vec2 { x: 10 as Int32, y: 20 as Int32 };
+        let b = Vec2 { x: -3 as Int32, y: 5 as Int32 };
+        let c = vec2_add(a, b);
+        println("{},{}", c.x as Int, c.y as Int);
+        let r = Rect { origin: c, w: 30 as UInt16, h: 40 as UInt16 };
+        let r2 = rect_shift(r, 100 as Int32, -5 as Int32);
+        println("{},{},{}", r2.origin.x as Int, r2.origin.y as Int, rect_area(r2) as Int);
+    }
+}
+"#;
+    let c_code = noor::compile_to_c(noor_src).expect("compile sized/struct externs");
+    let noor_c_path = dir.join("noor_prog.c");
+    let helper_c_path = dir.join("helper.c");
+    let bin_path = dir.join(format!("ffi_test.{}", exe_ext()));
+    fs::write(&noor_c_path, &c_code).expect("write noor_prog.c");
+    fs::write(&helper_c_path, c_helper).expect("write helper.c");
+
+    let cc_out = if cfg!(windows) {
+        Command::new("gcc")
+            .args(["-Wall", "-Wextra", "-Werror", "-O0"])
+            .arg(&noor_c_path)
+            .arg(&helper_c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("invoke gcc")
+    } else {
+        Command::new("clang")
+            .args([
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-O0",
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=undefined",
+                "-fno-omit-frame-pointer",
+            ])
+            .arg(&noor_c_path)
+            .arg(&helper_c_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .output()
+            .expect("invoke clang")
+    };
+    assert!(
+        cc_out.status.success(),
+        "C compile failed:\nstderr: {}\nC code:\n{c_code}",
+        String::from_utf8_lossy(&cc_out.stderr)
+    );
+
+    let run = Command::new(&bin_path).output().expect("run ffi test");
+    let _ = fs::remove_dir_all(&dir);
+    assert!(
+        run.status.success(),
+        "FFI binary failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "-7\n750\n-84\n255\n65000\n123456\n10000000042\n6\n7,25\n107,20,1200\n"
+    );
+}
+
+#[test]
+fn rejects_non_ffi_extern_structs() {
+    assert_compile_fails(
+        "extern_struct_with_string",
+        r#"
+        struct Bad { name: String }
+        extern fun f(b: Bad);
+        fun main() {}
+        "#,
+        "cannot be used in extern FFI",
+    );
+    assert_compile_fails(
+        "extern_struct_with_drop",
+        r#"
+        struct Bad { id: Int }
+        impl Bad { fun drop(mut self) {} }
+        extern fun f(b: Bad);
+        fun main() {}
+        "#,
+        "cannot be used in extern FFI",
+    );
+    assert_compile_fails(
+        "extern_struct_with_enum",
+        r#"
+        enum Tag { A, B }
+        struct Bad { t: Tag }
+        extern fun f(b: Bad);
+        fun main() {}
+        "#,
+        "non-FFI type",
+    );
+    assert_compile_fails(
+        "extern_generic_struct",
+        r#"
+        struct Boxed<T> { v: T }
+        extern fun f(b: Boxed);
+        fun main() {}
+        "#,
+        "generic struct 'Boxed' cannot be used in extern FFI",
+    );
+}
+

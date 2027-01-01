@@ -30,16 +30,25 @@ pub(super) fn emit_arena_runtime(out: &mut String, has_string: bool) {
     emitln!(out);
 }
 
-pub(super) fn abi_c_type(abi: ExternAbiType) -> &'static str {
+pub(super) fn abi_c_type(abi: ExternAbiType, program: &IrProgram) -> String {
     match abi {
-        ExternAbiType::Int => "long long",
-        ExternAbiType::CInt => "int",
-        ExternAbiType::CUsize => "noor_usize",
-        ExternAbiType::Float => "double",
-        ExternAbiType::Bool => "_Bool",
-        ExternAbiType::Ptr => "void *",
-        ExternAbiType::CStr => "const char *",
-        ExternAbiType::Void => "void",
+        ExternAbiType::Int => "long long".to_string(),
+        ExternAbiType::Int32 => "int".to_string(),
+        ExternAbiType::Int16 => "short".to_string(),
+        ExternAbiType::Int8 => "signed char".to_string(),
+        ExternAbiType::UInt64 => "unsigned long long".to_string(),
+        ExternAbiType::UInt32 => "unsigned int".to_string(),
+        ExternAbiType::UInt16 => "unsigned short".to_string(),
+        ExternAbiType::UInt8 => "unsigned char".to_string(),
+        ExternAbiType::CInt => "int".to_string(),
+        ExternAbiType::CUsize => "noor_usize".to_string(),
+        ExternAbiType::Float => "double".to_string(),
+        ExternAbiType::Float32 => "float".to_string(),
+        ExternAbiType::Bool => "_Bool".to_string(),
+        ExternAbiType::Ptr => "void *".to_string(),
+        ExternAbiType::CStr => "const char *".to_string(),
+        ExternAbiType::Struct(sid) => format!("noor_{}", program.structs[sid.0].c_name),
+        ExternAbiType::Void => "void".to_string(),
     }
 }
 

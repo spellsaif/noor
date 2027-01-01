@@ -138,12 +138,21 @@ impl Type {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExternAbiType {
     Int,
+    Int32,
+    Int16,
+    Int8,
+    UInt64,
+    UInt32,
+    UInt16,
+    UInt8,
     CInt,
     CUsize,
     Float,
+    Float32,
     Bool,
     Ptr,
     CStr,
+    Struct(StructId),
     Void,
 }
 
