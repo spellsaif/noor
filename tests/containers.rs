@@ -1038,3 +1038,196 @@ fn asan_option_arenaref_niche_layout_and_matching() {
     );
 }
 
+#[test]
+fn asan_list_with_capacity_reserve_clear_truncate() {
+    let src = r#"
+        fun main() {
+            mut nums: List<Int> = List<Int>.with_capacity(8);
+            println(nums.len());
+            nums.reserve(32);
+            nums.reserve(0);
+            for i in 0..10 {
+                nums.push(i * 10);
+            }
+            println(nums.len());
+            nums.truncate(100);
+            println(nums.len());
+            nums.truncate(4);
+            println(nums.len());
+            println(nums[3]);
+            nums.clear();
+            println(nums.len());
+            nums.push(777);
+            println(nums[0]);
+
+            // Zero capacity works cleanly without allocation.
+            mut empty: List<Int> = List<Int>.with_capacity(0);
+            empty.push(42);
+            println(empty[0]);
+
+            // Non-trivial heap String elements must drop deterministically on truncate/clear.
+            mut strs = List<String>.with_capacity(4);
+            strs.push("alpha_long_heap_allocated_string_payload_0");
+            strs.push("bravo_long_heap_allocated_string_payload_1");
+            strs.push("charlie_long_heap_allocated_string_payload_2");
+            strs.push("delta_long_heap_allocated_string_payload_3");
+            strs.truncate(2);
+            println(strs.len());
+            println(strs[1]);
+            strs.clear();
+            println(strs.len());
+            strs.push("reused_long_heap_allocated_string_payload_4");
+            println(strs[0]);
+        }
+    "#;
+    assert_eq!(
+        run_asan_ok(src),
+        concat!(
+            "0\n10\n10\n4\n30\n0\n777\n42\n2\n",
+            "bravo_long_heap_allocated_string_payload_1\n0\n",
+            "reused_long_heap_allocated_string_payload_4\n"
+        )
+    );
+
+    for (name, bad_src, expected) in [
+        (
+            "with_capacity_negative",
+            "fun main() { let _x = List<Int>.with_capacity(-1); }",
+            "non-negative capacity",
+        ),
+        (
+            "reserve_negative",
+            "fun main() { mut x: List<Int> = [1]; x.reserve(-5); }",
+            "non-negative count",
+        ),
+        (
+            "truncate_negative",
+            "fun main() { mut x: List<Int> = [1]; x.truncate(-1); }",
+            "non-negative length",
+        ),
+    ] {
+        let out = compile_and_run_asan(bad_src);
+        assert!(!out.status.success(), "{name} should panic");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(combined.contains(expected), "{name}: got:\n{combined}");
+    }
+
+    assert_compile_fails(
+        "list_clear_immutable",
+        "fun main() { let xs = [1, 2]; xs.clear(); }",
+        "immutable",
+    );
+    assert_compile_fails(
+        "list_clear_in_for",
+        "fun main() { mut xs = [1, 2]; for x in xs { xs.clear(); println(x); } }",
+        "borrowed by a `for` loop",
+    );
+    assert_compile_fails(
+        "list_reserve_in_for",
+        "fun main() { mut xs = [1, 2]; for x in xs { xs.reserve(4); println(x); } }",
+        "borrowed by a `for` loop",
+    );
+    assert_compile_fails(
+        "list_truncate_in_for",
+        "fun main() { mut xs = [1, 2]; for x in xs { xs.truncate(0); println(x); } }",
+        "borrowed by a `for` loop",
+    );
+}
+
+#[test]
+fn asan_list_with_split_mut_zero_copy_fast_path() {
+    let src_view = r#"
+        fun add_one(mut xs: List<Int>) {
+            for i in 0..xs.len() {
+                xs[i] += 1;
+            }
+        }
+
+        fun main() {
+            mut nums = [10, 20, 30, 40, 50];
+            nums.with_split_mut(2, fun(mut left, mut right) {
+                left.swap(0, 1);
+                add_one(mut right);
+            });
+            println("{},{},{},{},{}", nums[0], nums[1], nums[2], nums[3], nums[4]);
+
+            // Boundary splits on empty and non-empty lists (zero UB on NULL/end pointers).
+            mut empty: List<Int> = [];
+            empty.with_split_mut(0, fun(mut l, mut r) {
+                println("{},{}", l.len(), r.len());
+            });
+            nums.with_split_mut(0, fun(mut l, mut r) {
+                r[0] = 99;
+                println("{},{}", l.len(), r.len());
+            });
+            nums.with_split_mut(5, fun(mut l, mut r) {
+                l[4] = 88;
+                println("{},{}", l.len(), r.len());
+            });
+            println("{},{}", nums[0], nums[4]);
+
+            // Non-trivial String overwrite inside zero-copy split.
+            mut words = [
+                "left_old_long_heap_string_payload_alpha",
+                "right_old_long_heap_string_payload_bravo"
+            ];
+            words.with_split_mut(1, fun(mut l, mut r) {
+                l[0] = "left_new_long_heap_string_payload_gamma";
+                r[0] = "right_new_long_heap_string_payload_delta";
+            });
+            println(words[0]);
+            println(words[1]);
+        }
+    "#;
+    let c_code = noor::compile_to_c(src_view).expect("compile");
+    let main_body = c_code
+        .split("void noor_main(void) {")
+        .nth(1)
+        .expect("noor_main definition");
+    assert!(
+        main_body.contains("noor_list_with_split_mut_view_List__Int("),
+        "expected non-resizing with_split_mut to use zero-copy view helper:\n{main_body}"
+    );
+    assert!(
+        !main_body.contains("noor_list_with_split_mut_List__Int("),
+        "expected no allocating with_split_mut calls in noor_main:\n{main_body}"
+    );
+    assert_eq!(
+        run_asan_ok(src_view),
+        concat!(
+            "20,10,31,41,51\n",
+            "0,0\n",
+            "0,5\n",
+            "5,0\n",
+            "99,88\n",
+            "left_new_long_heap_string_payload_gamma\n",
+            "right_new_long_heap_string_payload_delta\n"
+        )
+    );
+
+    // Resizing callbacks (push/clear/truncate) must still use the allocating path.
+    let src_resize = r#"
+        fun main() {
+            mut xs = [1, 2, 3, 4];
+            xs.with_split_mut(2, fun(mut l, mut r) {
+                l.clear();
+                r.push(99);
+            });
+            println("{},{},{}", xs.len(), xs[0], xs[2]);
+        }
+    "#;
+    let c_resize = noor::compile_to_c(src_resize).expect("compile");
+    let resize_main = c_resize
+        .split("void noor_main(void) {")
+        .nth(1)
+        .expect("noor_main definition");
+    assert!(
+        resize_main.contains("noor_list_with_split_mut_List__Int("),
+        "expected resizing with_split_mut to keep allocating path:\n{resize_main}"
+    );
+    assert_eq!(run_asan_ok(src_resize), "3,3,99\n");
+}

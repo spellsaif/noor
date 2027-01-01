@@ -16,6 +16,8 @@ pub fn find_in_expr<T>(
         | IrExprKind::Println { arg: base }
         | IrExprKind::Assert { cond: base, .. }
         | IrExprKind::ListLen { expr: base }
+        | IrExprKind::ListWithCapacity { cap: base, .. }
+        | IrExprKind::ListClear { list: base }
         | IrExprKind::EnumVariantTagIs { expr: base, .. }
         | IrExprKind::EnumVariantField { expr: base, .. }
         | IrExprKind::ListPop { list: base, .. }
@@ -55,6 +57,8 @@ pub fn find_in_expr<T>(
         | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
         | IrExprKind::Index { base: left, index: right }
         | IrExprKind::ListPush { list: left, item: right }
+        | IrExprKind::ListReserve { list: left, additional: right }
+        | IrExprKind::ListTruncate { list: left, new_len: right }
         | IrExprKind::ArenaAlloc { arena: left, val: right, .. }
         | IrExprKind::ArenaGet { arena: left, r: right, .. }
         | IrExprKind::MapContains { map: left, key: right }

@@ -324,6 +324,10 @@ pub enum IrExprKind {
     ListNew {
         list_id: ListId,
     },
+    ListWithCapacity {
+        list_id: ListId,
+        cap: Box<IrExpr>,
+    },
     ListLit {
         list_id: ListId,
         items: Vec<IrExpr>,
@@ -368,6 +372,17 @@ pub enum IrExprKind {
     ListPop {
         list: Box<IrExpr>,
         option_enum: EnumId,
+    },
+    ListReserve {
+        list: Box<IrExpr>,
+        additional: Box<IrExpr>,
+    },
+    ListClear {
+        list: Box<IrExpr>,
+    },
+    ListTruncate {
+        list: Box<IrExpr>,
+        new_len: Box<IrExpr>,
     },
     ListTryGet {
         list: Box<IrExpr>,

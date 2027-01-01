@@ -522,13 +522,18 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
     if let Some(canon) = canonical_list_for(l.id, program) {
         let canon_lc = &program.lists[canon.0].c_name;
         emit!(out, "#define noor_list_new_{lc} noor_list_new_{canon_lc}
+#define noor_list_with_capacity_{lc} noor_list_with_capacity_{canon_lc}
 #define noor_list_push_{lc} noor_list_push_{canon_lc}
+#define noor_list_reserve_{lc} noor_list_reserve_{canon_lc}
+#define noor_list_clear_{lc} noor_list_clear_{canon_lc}
+#define noor_list_truncate_{lc} noor_list_truncate_{canon_lc}
 #define noor_list_at_{lc} noor_list_at_{canon_lc}
 #define noor_slice_at_{lc} noor_slice_at_{canon_lc}
 #define noor_list_swap_{lc} noor_list_swap_{canon_lc}
 #define noor_slice_swap_{lc} noor_slice_swap_{canon_lc}
 #define noor_list_with_pair_mut_{lc} noor_list_with_pair_mut_{canon_lc}
 #define noor_list_with_split_mut_{lc} noor_list_with_split_mut_{canon_lc}
+#define noor_list_with_split_mut_view_{lc} noor_list_with_split_mut_view_{canon_lc}
 ");
 
         let pop_opt: Option<EnumId> = find_list_pop_enum(l.id, program);
@@ -554,6 +559,16 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
         "NOOR_UNUSED static inline noor_{lc} noor_list_new_{lc}(void) {{ return (noor_{lc}){{ 0, 0, 0 }}; }}"
     );
 
+    emit!(out, "NOOR_UNUSED static inline noor_{lc} noor_list_with_capacity_{lc}(long long cap) {{
+    if (NOOR_UNLIKELY(cap < 0LL)) noor_panic(\"List.with_capacity expects a non-negative capacity\");
+    if (cap == 0LL) return (noor_{lc}){{ 0, 0, 0 }};
+    if (NOOR_UNLIKELY((noor_usize)cap > ((noor_usize)-1) / sizeof({elem_c}))) noor_panic(\"out of memory\");
+    {elem_c} *data = ({elem_c} *)malloc((noor_usize)cap * sizeof({elem_c}));
+    if (NOOR_UNLIKELY(!data)) noor_panic(\"out of memory\");
+    return (noor_{lc}){{ data, 0LL, cap }};
+}}
+");
+
     emit!(out, "NOOR_UNUSED static inline void noor_list_push_{lc}(noor_{lc} *l, {elem_c} item) {{
     if (l->len == l->cap) {{
         long long new_cap = (l->cap == 0LL) ? 4LL : (l->cap * 2LL);
@@ -565,6 +580,58 @@ pub(super) fn emit_list_runtime_helpers(out: &mut String, l: &MonoListDef, progr
     l->data[l->len++] = item;
 }}
 ");
+
+    emit!(out, "NOOR_UNUSED static inline void noor_list_reserve_{lc}(noor_{lc} *l, long long additional) {{
+    if (NOOR_UNLIKELY(additional < 0LL)) noor_panic(\"List.reserve expects a non-negative count\");
+    if (additional == 0LL) return;
+    if (NOOR_UNLIKELY(l->len > (9223372036854775807LL - additional))) noor_panic(\"out of memory\");
+    long long needed = l->len + additional;
+    if (needed <= l->cap) return;
+    long long new_cap = (l->cap == 0LL) ? 4LL : l->cap;
+    while (new_cap < needed) {{
+        if (new_cap > (9223372036854775807LL / 2LL)) {{ new_cap = needed; break; }}
+        new_cap *= 2LL;
+    }}
+    if (NOOR_UNLIKELY((noor_usize)new_cap > ((noor_usize)-1) / sizeof({elem_c}))) noor_panic(\"out of memory\");
+    {elem_c} *np = ({elem_c} *)realloc(l->data, (noor_usize)new_cap * sizeof({elem_c}));
+    if (NOOR_UNLIKELY(!np)) noor_panic(\"out of memory\");
+    l->data = np;
+    l->cap = new_cap;
+}}
+");
+
+    emitln!(
+        out,
+        "NOOR_UNUSED static inline void noor_list_clear_{lc}(noor_{lc} *l) {{"
+    );
+    if type_needs_drop(l.elem_ty, program) {
+        let helper = drop_fn_name(l.elem_ty, program);
+        emit!(out, "    for (long long i = l->len - 1LL; i >= 0LL; i--) {{
+        {helper}(&l->data[i]);
+    }}
+");
+    }
+    emitln!(out, "    l->len = 0LL;");
+    emitln!(out, "}}");
+
+    emitln!(
+        out,
+        "NOOR_UNUSED static inline void noor_list_truncate_{lc}(noor_{lc} *l, long long new_len) {{"
+    );
+    emitln!(
+        out,
+        "    if (NOOR_UNLIKELY(new_len < 0LL)) noor_panic(\"List.truncate expects a non-negative length\");"
+    );
+    emitln!(out, "    if (new_len >= l->len) return;");
+    if type_needs_drop(l.elem_ty, program) {
+        let helper = drop_fn_name(l.elem_ty, program);
+        emit!(out, "    for (long long i = l->len - 1LL; i >= new_len; i--) {{
+        {helper}(&l->data[i]);
+    }}
+");
+    }
+    emitln!(out, "    l->len = new_len;");
+    emitln!(out, "}}");
 
     emit!(out, "NOOR_UNUSED static inline {elem_c} *noor_list_at_{lc}(const noor_{lc} *l, long long idx) {{
     if (NOOR_UNLIKELY((unsigned long long)idx >= (unsigned long long)l->len)) noor_panic(\"list index out of bounds\");
@@ -594,6 +661,16 @@ NOOR_UNUSED static inline void noor_slice_swap_{lc}({elem_c} *data, long long le
     if (NOOR_UNLIKELY((unsigned long long)i >= (unsigned long long)l->len || (unsigned long long)j >= (unsigned long long)l->len)) noor_panic(\"list index out of bounds\");
     if (NOOR_UNLIKELY(i == j)) noor_panic(\"with_pair_mut indices must be distinct\");
     __cb(__env, &l->data[i], &l->data[j]);
+}}
+");
+
+    emit!(out, "NOOR_UNUSED static inline void noor_list_with_split_mut_view_{lc}(noor_{lc} *l, long long mid, void *__env, void (*__cb)(void *, noor_{lc} *, noor_{lc} *)) {{
+    if (NOOR_UNLIKELY(mid < 0LL || mid > l->len)) noor_panic(\"with_split_mut index out of bounds\");
+    long long n_left = mid;
+    long long n_right = l->len - mid;
+    noor_{lc} left = {{ n_left > 0LL ? l->data : 0, n_left, n_left }};
+    noor_{lc} right = {{ n_right > 0LL ? l->data + mid : 0, n_right, n_right }};
+    __cb(__env, &left, &right);
 }}
 ");
 

@@ -90,6 +90,56 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                         ty: Type::Enum(opt_eid),
                     });
                 }
+                "reserve" => {
+                    let self_place = self.require_mut_receiver(receiver, "List", "reserve")?;
+                    let additional = self.check_one_val_arg(
+                        &format!("{target_name}.reserve"),
+                        ParamMode::In,
+                        "additional",
+                        Type::Int,
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListReserve {
+                            list: Box::new(typed_receiver),
+                            additional: Box::new(additional),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "clear" => {
+                    if !args.is_empty() {
+                        return Err(err(span, "`List.clear` expects 0 arguments"));
+                    }
+                    self.require_mut_receiver(receiver, "List", "clear")?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListClear {
+                            list: Box::new(typed_receiver),
+                        },
+                        ty: Type::Void,
+                    });
+                }
+                "truncate" => {
+                    let self_place = self.require_mut_receiver(receiver, "List", "truncate")?;
+                    let new_len = self.check_one_val_arg(
+                        &format!("{target_name}.truncate"),
+                        ParamMode::In,
+                        "new_len",
+                        Type::Int,
+                        args,
+                        Some(self_place),
+                        span,
+                    )?;
+                    return Ok(TypedExpr {
+                        kind: TypedExprKind::ListTruncate {
+                            list: Box::new(typed_receiver),
+                            new_len: Box::new(new_len),
+                        },
+                        ty: Type::Void,
+                    });
+                }
                 "try_get" => {
                     if !elem_ty.is_copy() {
                         return Err(err(
@@ -257,7 +307,8 @@ impl<'a, 'b> FuncChecker<'a, 'b> {
                 _ => {
                     const LIST_METHODS: &[&str] = &[
                         "len", "is_empty", "push", "pop", "clear", "reserve",
-                        "swap", "with_pair_mut", "with_split_mut", "clone",
+                        "truncate", "try_get", "swap", "with_pair_mut",
+                        "with_split_mut", "clone",
                     ];
                     let sug = crate::diag::closest_match(method, LIST_METHODS.iter().copied());
                     return Err(err(

@@ -238,6 +238,8 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
         | IrExprKind::ListLen { expr: e }
+        | IrExprKind::ListWithCapacity { cap: e, .. }
+        | IrExprKind::ListClear { list: e }
         | IrExprKind::ListPop { list: e, .. }
         | IrExprKind::EnumVariantTagIs { expr: e, .. }
         | IrExprKind::EnumVariantField { expr: e, .. } => collect_awaits_in_expr(e, awaits),
@@ -247,6 +249,8 @@ fn collect_awaits_in_expr(expr: &IrExpr, awaits: &mut Vec<(usize, FutureId)>) {
             }
         }
         IrExprKind::Binary { left, right, .. }
+        | IrExprKind::ListReserve { list: left, additional: right }
+        | IrExprKind::ListTruncate { list: left, new_len: right }
         | IrExprKind::ListTryGet { list: left, index: right, .. }
         | IrExprKind::MapTryGet { map: left, key: right, .. }
         | IrExprKind::PoolTryGet { pool: left, handle: right, .. }
@@ -659,6 +663,8 @@ impl<'a> PollEmitter<'a> {
         | IrExprKind::Println { arg: e }
         | IrExprKind::Assert { cond: e, .. }
             | IrExprKind::ListLen { expr: e }
+            | IrExprKind::ListWithCapacity { cap: e, .. }
+            | IrExprKind::ListClear { list: e }
             | IrExprKind::ListPop { list: e, .. }
             | IrExprKind::Await { future: e, .. }
             | IrExprKind::BlockOn { future: e, .. }
@@ -713,6 +719,8 @@ impl<'a> PollEmitter<'a> {
                 val: f2,
             }
             | IrExprKind::ListPush { list: f1, item: f2 }
+            | IrExprKind::ListReserve { list: f1, additional: f2 }
+            | IrExprKind::ListTruncate { list: f1, new_len: f2 }
             | IrExprKind::MapContains { map: f1, key: f2 }
             | IrExprKind::PoolInsert {
                 pool: f1,

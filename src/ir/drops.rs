@@ -547,6 +547,8 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
             ..
         } => typed_expr_has_try(left) || typed_expr_has_try(right),
         TypedExprKind::ListLen { expr: e }
+        | TypedExprKind::ListWithCapacity { cap: e, .. }
+        | TypedExprKind::ListClear { list: e }
         | TypedExprKind::ListPop { list: e, .. }
         | TypedExprKind::FieldAccess { base: e, .. }
         | TypedExprKind::Unary { expr: e, .. }
@@ -566,6 +568,8 @@ pub(super) fn typed_expr_has_try(expr: &TypedExpr) -> bool {
         | TypedExprKind::StringWithBytes { s: a, callback: b, .. }
         | TypedExprKind::JoinFutures { f1: a, f2: b, .. }
         | TypedExprKind::SelectFutures { f1: a, f2: b, .. }
+        | TypedExprKind::ListReserve { list: a, additional: b }
+        | TypedExprKind::ListTruncate { list: a, new_len: b }
         | TypedExprKind::ListTryGet { list: a, index: b, .. }
         | TypedExprKind::MapTryGet { map: a, key: b, .. }
         | TypedExprKind::PoolTryGet { pool: a, handle: b, .. }

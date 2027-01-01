@@ -10,6 +10,7 @@ struct EmitFastCtx {
     fast_lists: HashMap<String, String>,
     fast_strings: HashMap<String, (String, String)>,
     slice_abi: HashMap<String, HashSet<usize>>,
+    split_view_cbs: HashSet<usize>,
 }
 
 thread_local! {
@@ -209,6 +210,82 @@ pub(in crate::codegen) fn is_slice_abi_param(fn_c_name: &str, param_idx: usize) 
             .get(fn_c_name)
             .is_some_and(|set| set.contains(&param_idx))
     })
+}
+
+pub(in crate::codegen) struct SplitViewCbsGuard {
+    prev: HashSet<usize>,
+}
+
+impl Drop for SplitViewCbsGuard {
+    fn drop(&mut self) {
+        FAST_CTX.with(|ctx| {
+            ctx.borrow_mut().split_view_cbs = std::mem::take(&mut self.prev);
+        });
+    }
+}
+
+pub(in crate::codegen) fn enter_split_view_cbs(cbs: HashSet<usize>) -> SplitViewCbsGuard {
+    let prev = FAST_CTX.with(|ctx| std::mem::replace(&mut ctx.borrow_mut().split_view_cbs, cbs));
+    SplitViewCbsGuard { prev }
+}
+
+pub(in crate::codegen) fn is_split_view_cb(cb_id: usize) -> bool {
+    FAST_CTX.with(|ctx| ctx.borrow().split_view_cbs.contains(&cb_id))
+}
+
+/// Identifies lifted `List.with_split_mut` callbacks whose two `mut List<T>` parameters
+/// (`left` and `right`) can never be resized or replaced, enabling zero-copy,
+/// zero-allocation stack sub-slice views instead of heap-allocating and copying both halves.
+pub(in crate::codegen) fn compute_non_resizing_split_callbacks(
+    program: &IrProgram,
+    non_resizing: &HashMap<String, HashSet<String>>,
+) -> HashSet<usize> {
+    let mut fn_param_info: FnParamInfo<'_> = HashMap::new();
+    for func in &program.functions {
+        if func.is_async {
+            continue;
+        }
+        let mut pinfo = Vec::with_capacity(func.params.len());
+        for p in &func.params {
+            match p {
+                IrParam::Value {
+                    c_name, mode, ty, ..
+                } => pinfo.push(Some((c_name.as_str(), *mode, *ty))),
+                IrParam::Callback { .. } => pinfo.push(None),
+            }
+        }
+        fn_param_info.insert(func.c_name.as_str(), pinfo);
+    }
+
+    let mut result = HashSet::new();
+    for cb in &program.callbacks {
+        if cb.params.len() != 2 {
+            continue;
+        }
+        let (
+            IrParam::Value {
+                c_name: p0,
+                mode: ParamMode::Mut,
+                ty: Type::List(_),
+                ..
+            },
+            IrParam::Value {
+                c_name: p1,
+                mode: ParamMode::Mut,
+                ty: Type::List(_),
+                ..
+            },
+        ) = (&cb.params[0], &cb.params[1])
+        else {
+            continue;
+        };
+        if !param_may_resize_in_stmts(&cb.body, p0, &fn_param_info, non_resizing)
+            && !param_may_resize_in_stmts(&cb.body, p1, &fn_param_info, non_resizing)
+        {
+            result.insert(cb.id);
+        }
+    }
+    result
 }
 
 /// Whole-program fixed-point refinement of `non_resizing`: identifies internal
