@@ -824,11 +824,159 @@ fn param_may_resize_in_expr(
 // Optimization 2: Counted-loop bounds-check hoisting with `restrict` fast path
 // ============================================================================
 
+#[derive(Clone)]
+struct AffineExpr<'a> {
+    /// Sum of loop-invariant `(expr, scale)` terms.
+    base_terms: Vec<(&'a IrExpr, i64)>,
+    /// Multiplicative stride applied to `(j >> shift_r)`. `0` if independent of `j`.
+    stride: i64,
+    /// Non-negative right shift applied to `j` (in `0..64`).
+    shift_r: u32,
+    /// Constant displacement added after `base + (j >> shift_r) * stride`.
+    const_disp: i64,
+}
+
+impl<'a> AffineExpr<'a> {
+    fn constant(val: i64) -> Self {
+        Self {
+            base_terms: Vec::new(),
+            stride: 0,
+            shift_r: 0,
+            const_disp: val,
+        }
+    }
+
+    fn induction(shift_r: u32) -> Self {
+        Self {
+            base_terms: Vec::new(),
+            stride: 1,
+            shift_r,
+            const_disp: 0,
+        }
+    }
+
+    fn invariant(expr: &'a IrExpr) -> Self {
+        Self {
+            base_terms: vec![(expr, 1)],
+            stride: 0,
+            shift_r: 0,
+            const_disp: 0,
+        }
+    }
+
+    fn checked_neg(&self) -> Option<Self> {
+        let mut base_terms = Vec::with_capacity(self.base_terms.len());
+        for &(e, s) in &self.base_terms {
+            base_terms.push((e, s.checked_neg()?));
+        }
+        Some(Self {
+            base_terms,
+            stride: self.stride.checked_neg()?,
+            shift_r: self.shift_r,
+            const_disp: self.const_disp.checked_neg()?,
+        })
+    }
+
+    fn checked_scale(&self, k: i64) -> Option<Self> {
+        if k == 0 {
+            return Some(Self::constant(0));
+        }
+        let mut base_terms = Vec::with_capacity(self.base_terms.len());
+        for &(e, s) in &self.base_terms {
+            base_terms.push((e, s.checked_mul(k)?));
+        }
+        Some(Self {
+            base_terms,
+            stride: self.stride.checked_mul(k)?,
+            shift_r: self.shift_r,
+            const_disp: self.const_disp.checked_mul(k)?,
+        })
+    }
+
+    fn checked_add(&self, other: &Self) -> Option<Self> {
+        let const_disp = self.const_disp.checked_add(other.const_disp)?;
+        let (stride, shift_r) = if self.stride == 0 {
+            (other.stride, other.shift_r)
+        } else if other.stride == 0 {
+            (self.stride, self.shift_r)
+        } else if self.shift_r == other.shift_r {
+            (self.stride.checked_add(other.stride)?, self.shift_r)
+        } else {
+            return None;
+        };
+        let mut base_terms = Vec::with_capacity(self.base_terms.len() + other.base_terms.len());
+        base_terms.extend_from_slice(&self.base_terms);
+        base_terms.extend_from_slice(&other.base_terms);
+        Some(Self {
+            base_terms,
+            stride,
+            shift_r,
+            const_disp,
+        })
+    }
+}
+
 struct AffineAccess<'a> {
     list_c_name: String,
     list_is_mut_param: bool,
     list_id: ListId,
-    offset_expr: Option<&'a IrExpr>,
+    index: AffineExpr<'a>,
+}
+
+struct CoalescedCheck<'a> {
+    list_c_name: String,
+    list_is_mut_param: bool,
+    base_terms: Vec<(&'a IrExpr, String, i64)>,
+    stride: i64,
+    shift_r: u32,
+    d_min: i64,
+    d_max: i64,
+}
+
+fn fmt_i64_c(n: i64) -> String {
+    if n == i64::MIN {
+        "(-9223372036854775807LL - 1LL)".to_string()
+    } else {
+        format!("{n}LL")
+    }
+}
+
+fn int_bit_width(ty: Type) -> Option<u32> {
+    match ty {
+        Type::Int | Type::UInt64 => Some(64),
+        Type::Int32 | Type::UInt32 => Some(32),
+        Type::Int16 | Type::UInt16 => Some(16),
+        Type::Int8 | Type::UInt8 => Some(8),
+        _ => None,
+    }
+}
+
+fn parse_const_int(expr: &IrExpr) -> Option<i64> {
+    match &expr.kind {
+        IrExprKind::Int(n) => Some(*n),
+        IrExprKind::Unary {
+            op: crate::ast::UnaryOp::Neg,
+            expr: inner,
+        } => parse_const_int(inner)?.checked_neg(),
+        IrExprKind::Cast {
+            expr: inner,
+            target_ty,
+        } if target_ty.is_int() && inner.ty.is_int() => {
+            let val = parse_const_int(inner)?;
+            match target_ty {
+                Type::Int => Some(val),
+                Type::Int32 => i32::try_from(val).ok().map(i64::from),
+                Type::Int16 => i16::try_from(val).ok().map(i64::from),
+                Type::Int8 => i8::try_from(val).ok().map(i64::from),
+                Type::UInt64 => Some(val).filter(|&v| v >= 0),
+                Type::UInt32 => u32::try_from(val).ok().map(i64::from),
+                Type::UInt16 => u16::try_from(val).ok().map(i64::from),
+                Type::UInt8 => u8::try_from(val).ok().map(i64::from),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Attempts to emit a counted `while (j < limit) { ...; j += 1; }` loop with a
@@ -963,8 +1111,17 @@ fn emit_hoisted_counted_loop(
     // 1. Collect all scalar vars modified in `core_body`, and ensure `core_body` is
     //    pure/straight-line (no calls, no early exits, no resizing, no nested loops).
     let mut modified_vars: HashSet<String> = HashSet::new();
+    let mut reassigned_vars: HashSet<String> = HashSet::new();
+    let mut affine_env: HashMap<String, AffineExpr<'_>> = HashMap::new();
     let mut accesses: Vec<AffineAccess<'_>> = Vec::new();
-    if !analyze_hoistable_stmts(core_body, j_name, &mut modified_vars, &mut accesses) {
+    if !analyze_hoistable_stmts(
+        core_body,
+        j_name,
+        &mut modified_vars,
+        &mut reassigned_vars,
+        &mut affine_env,
+        &mut accesses,
+    ) {
         return false;
     }
     if accesses.is_empty() {
@@ -978,12 +1135,13 @@ fn emit_hoisted_counted_loop(
     if !is_pure_invariant(limit_expr, j_name, &modified_vars) {
         return false;
     }
-    // Every offset expression in `accesses` must be pure & loop-invariant.
+    // Every base term in `accesses` must be pure & loop-invariant with respect to the
+    // complete set of variables modified anywhere in `core_body`.
     for acc in &accesses {
-        if let Some(off) = acc.offset_expr
-            && !is_pure_invariant(off, j_name, &modified_vars)
-        {
-            return false;
+        for &(bt_expr, _) in &acc.index.base_terms {
+            if !is_pure_invariant(bt_expr, j_name, &modified_vars) {
+                return false;
+            }
         }
         // The list variable itself must not be reassigned in `core_body`.
         if modified_vars.contains(&acc.list_c_name) {
@@ -1000,14 +1158,56 @@ fn emit_hoisted_counted_loop(
         }
     }
 
+    // 3. Coalesce accesses that share `(list_c_name, base_terms, stride, shift_r)` into
+    //    a single range check covering `[d_min, d_max]`.
+    type CheckKey = (String, Vec<(String, i64)>, i64, u32);
+    let mut check_groups: Vec<CoalescedCheck<'_>> = Vec::new();
+    let mut check_index: HashMap<CheckKey, usize> = HashMap::new();
+    for acc in &accesses {
+        let base_terms: Vec<(&IrExpr, String, i64)> = acc
+            .index
+            .base_terms
+            .iter()
+            .map(|&(e, scale)| (e, emit_expr(e, program), scale))
+            .collect();
+        let key = (
+            acc.list_c_name.clone(),
+            base_terms
+                .iter()
+                .map(|(_, c, scale)| (c.clone(), *scale))
+                .collect::<Vec<_>>(),
+            acc.index.stride,
+            acc.index.shift_r,
+        );
+        if let Some(&idx) = check_index.get(&key) {
+            let group = &mut check_groups[idx];
+            group.d_min = group.d_min.min(acc.index.const_disp);
+            group.d_max = group.d_max.max(acc.index.const_disp);
+        } else {
+            let idx = check_groups.len();
+            check_index.insert(key, idx);
+            check_groups.push(CoalescedCheck {
+                list_c_name: acc.list_c_name.clone(),
+                list_is_mut_param: acc.list_is_mut_param,
+                base_terms,
+                stride: acc.index.stride,
+                shift_r: acc.index.shift_r,
+                d_min: acc.index.const_disp,
+                d_max: acc.index.const_disp,
+            });
+        }
+    }
+
     let loop_id = *temp_counter;
     *temp_counter += 1;
     let pad = "    ".repeat(indent);
     let pad1 = "    ".repeat(indent + 1);
     let pad2 = "    ".repeat(indent + 2);
+    let pad3 = "    ".repeat(indent + 3);
     let restrict_kw = if opts.emit_restrict { "restrict " } else { "" };
 
     let lim_var = format!("__noor_lim_{loop_id}");
+    let ok_var = format!("__noor_ok_{loop_id}");
     let limit_c = emit_expr(limit_expr, program);
 
     emitln!(out, "{pad}{{");
@@ -1016,39 +1216,72 @@ fn emit_hoisted_counted_loop(
         emitln!(out, "{pad1}long long {j_name} = {start_c};");
     }
     emitln!(out, "{pad1}long long {lim_var} = {limit_c};");
+    emitln!(out, "{pad1}int {ok_var} = 0;");
+    // Zero-iteration & non-negative induction guard: only evaluate base expressions
+    // and perform hoisted checks when the loop will actually execute.
+    emitln!(out, "{pad1}if ({j_name} >= 0LL && {j_name} < {lim_var}) {{");
+    emitln!(out, "{pad2}{ok_var} = 1;");
 
-    // Emit pre-loop invariant offset temps and build the mathematically airtight range check.
-    let mut checks: Vec<String> = vec![format!("{j_name} >= 0LL"), format!("{j_name} < {lim_var}")];
-    let mut seen_checks: HashSet<(String, Option<String>)> = HashSet::new();
-    for (idx, acc) in accesses.iter().enumerate() {
-        let len_expr = if acc.list_is_mut_param {
-            if is_cached_slice(&acc.list_c_name) {
-                format!("{}__len", acc.list_c_name)
+    for (g_idx, group) in check_groups.iter().enumerate() {
+        let len_expr = if group.list_is_mut_param {
+            if is_cached_slice(&group.list_c_name) {
+                format!("{}__len", group.list_c_name)
             } else {
-                format!("{}->len", acc.list_c_name)
+                format!("{}->len", group.list_c_name)
             }
         } else {
-            format!("{}.len", acc.list_c_name)
+            format!("{}.len", group.list_c_name)
         };
-        let off_c = acc.offset_expr.map(|e| emit_expr(e, program));
-        if !seen_checks.insert((acc.list_c_name.clone(), off_c.clone())) {
+        let is_trivial_stride1 = group.base_terms.is_empty()
+            && group.stride == 1
+            && group.shift_r == 0
+            && group.d_min == 0
+            && group.d_max == 0;
+        if is_trivial_stride1 {
+            emitln!(
+                out,
+                "{pad2}if ({ok_var}) {ok_var} = ((unsigned long long)({lim_var} - 1LL) < (unsigned long long){len_expr});"
+            );
             continue;
         }
-        if let Some(off_str) = off_c {
-            let off_var = format!("__noor_off_{loop_id}_{idx}");
-            emitln!(out, "{pad1}long long {off_var} = {off_str};");
-            checks.push(format!("{off_var} >= 0LL"));
-            checks.push(format!(
-                "((unsigned long long){off_var} + (unsigned long long)({lim_var} - 1LL)) < (unsigned long long){len_expr}"
-            ));
+        emitln!(out, "{pad2}if ({ok_var}) {{");
+        let base_var = format!("__noor_base_{loop_id}_{g_idx}");
+        if group.base_terms.is_empty() {
+            emitln!(out, "{pad3}long long {base_var} = 0LL;");
+        } else if group.base_terms.len() == 1 && group.base_terms[0].2 == 1 {
+            let expr_c = &group.base_terms[0].1;
+            emitln!(out, "{pad3}long long {base_var} = {expr_c};");
         } else {
-            checks.push(format!(
-                "(unsigned long long)({lim_var} - 1LL) < (unsigned long long){len_expr}"
-            ));
+            emitln!(out, "{pad3}long long {base_var} = 0LL;");
+            for (t_idx, (_, expr_c, scale)) in group.base_terms.iter().enumerate() {
+                let term_var = format!("__noor_bt_{loop_id}_{g_idx}_{t_idx}");
+                emitln!(out, "{pad3}long long {term_var} = {expr_c};");
+                if *scale != 1 {
+                    let scale_c = fmt_i64_c(*scale);
+                    emitln!(
+                        out,
+                        "{pad3}if ({ok_var} && !noor_checked_mul_i64({term_var}, {scale_c}, &{term_var})) {ok_var} = 0;"
+                    );
+                }
+                emitln!(
+                    out,
+                    "{pad3}if ({ok_var} && !noor_checked_add_i64({base_var}, {term_var}, &{base_var})) {ok_var} = 0;"
+                );
+            }
         }
+        let stride_c = fmt_i64_c(group.stride);
+        let d_min_c = fmt_i64_c(group.d_min);
+        let d_max_c = fmt_i64_c(group.d_max);
+        emitln!(
+            out,
+            "{pad3}if ({ok_var}) {ok_var} = noor_bce_range_ok({base_var}, {j_name}, {lim_var}, {stride_c}, {}U, {d_min_c}, {d_max_c}, {len_expr});",
+            group.shift_r
+        );
+        emitln!(out, "{pad2}}}");
     }
+    emitln!(out, "{pad1}}}");
 
-    emitln!(out, "{pad1}if (NOOR_LIKELY({})) {{", checks.join(" && "));
+    emitln!(out, "{pad1}if (NOOR_LIKELY({ok_var})) {{");
 
     // Bind `restrict` data pointers for each unique list.
     let mut fast_map: HashMap<String, String> = HashMap::new();
@@ -1132,6 +1365,8 @@ fn analyze_hoistable_stmts<'a>(
     stmts: &'a [IrStmt],
     j_name: &str,
     modified_vars: &mut HashSet<String>,
+    reassigned_vars: &mut HashSet<String>,
+    affine_env: &mut HashMap<String, AffineExpr<'a>>,
     accesses: &mut Vec<AffineAccess<'a>>,
 ) -> bool {
     for stmt in stmts {
@@ -1145,10 +1380,18 @@ fn analyze_hoistable_stmts<'a>(
                 if !drop_flags.is_empty() {
                     return false;
                 }
-                modified_vars.insert(c_name.clone());
-                if !analyze_hoistable_expr(value, j_name, accesses) {
+                if !analyze_hoistable_expr(value, j_name, modified_vars, affine_env, accesses) {
                     return false;
                 }
+                if value.ty == Type::Int
+                    && !reassigned_vars.contains(c_name)
+                    && let Some(aff) = parse_affine_expr(value, j_name, modified_vars, affine_env)
+                {
+                    affine_env.insert(c_name.clone(), aff);
+                } else {
+                    affine_env.remove(c_name);
+                }
+                modified_vars.insert(c_name.clone());
             }
             IrStmt::Assign {
                 target,
@@ -1162,15 +1405,23 @@ fn analyze_hoistable_stmts<'a>(
                 match &target.kind {
                     IrExprKind::Var { c_name, .. } => {
                         modified_vars.insert(c_name.clone());
+                        reassigned_vars.insert(c_name.clone());
+                        affine_env.remove(c_name);
                     }
                     IrExprKind::Index { .. } => {
-                        if !analyze_hoistable_expr(target, j_name, accesses) {
+                        if !analyze_hoistable_expr(
+                            target,
+                            j_name,
+                            modified_vars,
+                            affine_env,
+                            accesses,
+                        ) {
                             return false;
                         }
                     }
                     _ => return false,
                 }
-                if !analyze_hoistable_expr(value, j_name, accesses) {
+                if !analyze_hoistable_expr(value, j_name, modified_vars, affine_env, accesses) {
                     return false;
                 }
             }
@@ -1180,17 +1431,34 @@ fn analyze_hoistable_stmts<'a>(
                 then_body,
                 else_body,
             } => {
-                if !analyze_hoistable_expr(cond, j_name, accesses) {
+                if !analyze_hoistable_expr(cond, j_name, modified_vars, affine_env, accesses) {
                     return false;
                 }
-                if !analyze_hoistable_stmts(then_body, j_name, modified_vars, accesses) {
+                let mut then_env = affine_env.clone();
+                if !analyze_hoistable_stmts(
+                    then_body,
+                    j_name,
+                    modified_vars,
+                    reassigned_vars,
+                    &mut then_env,
+                    accesses,
+                ) {
                     return false;
                 }
-                if let Some(eb) = else_body
-                    && !analyze_hoistable_stmts(eb, j_name, modified_vars, accesses)
-                {
-                    return false;
+                if let Some(eb) = else_body {
+                    let mut else_env = affine_env.clone();
+                    if !analyze_hoistable_stmts(
+                        eb,
+                        j_name,
+                        modified_vars,
+                        reassigned_vars,
+                        &mut else_env,
+                        accesses,
+                    ) {
+                        return false;
+                    }
                 }
+                affine_env.retain(|k, _| !reassigned_vars.contains(k));
             }
             _ => return false,
         }
@@ -1201,6 +1469,8 @@ fn analyze_hoistable_stmts<'a>(
 fn analyze_hoistable_expr<'a>(
     expr: &'a IrExpr,
     j_name: &str,
+    modified_vars: &HashSet<String>,
+    affine_env: &HashMap<String, AffineExpr<'a>>,
     accesses: &mut Vec<AffineAccess<'a>>,
 ) -> bool {
     match &expr.kind {
@@ -1209,11 +1479,11 @@ fn analyze_hoistable_expr<'a>(
         | IrExprKind::Bool(_)
         | IrExprKind::Var { .. } => true,
         IrExprKind::Unary { expr: inner, .. } | IrExprKind::Cast { expr: inner, .. } => {
-            analyze_hoistable_expr(inner, j_name, accesses)
+            analyze_hoistable_expr(inner, j_name, modified_vars, affine_env, accesses)
         }
         IrExprKind::Binary { left, right, .. } => {
-            analyze_hoistable_expr(left, j_name, accesses)
-                && analyze_hoistable_expr(right, j_name, accesses)
+            analyze_hoistable_expr(left, j_name, modified_vars, affine_env, accesses)
+                && analyze_hoistable_expr(right, j_name, modified_vars, affine_env, accesses)
         }
         IrExprKind::Index { base, index } => {
             let Type::List(lid) = base.ty else {
@@ -1226,48 +1496,107 @@ fn analyze_hoistable_expr<'a>(
             else {
                 return false;
             };
-            // Match `j` or `base_off + j` or `j + base_off`.
-            let offset_expr = match &index.kind {
-                IrExprKind::Var {
-                    c_name: idx_name,
-                    is_mut_param: false,
-                } if idx_name == j_name => None,
-                IrExprKind::Binary {
-                    op: BinaryOp::Add,
-                    left,
-                    right,
-                } => {
-                    if matches!(
-                        &right.kind,
-                        IrExprKind::Var {
-                            c_name: idx_name,
-                            is_mut_param: false,
-                        } if idx_name == j_name
-                    ) {
-                        Some(left.as_ref())
-                    } else if matches!(
-                        &left.kind,
-                        IrExprKind::Var {
-                            c_name: idx_name,
-                            is_mut_param: false,
-                        } if idx_name == j_name
-                    ) {
-                        Some(right.as_ref())
-                    } else {
-                        return false;
-                    }
-                }
-                _ => return false,
+            let Some(affine_idx) = parse_affine_expr(index, j_name, modified_vars, affine_env)
+            else {
+                return false;
             };
             accesses.push(AffineAccess {
                 list_c_name: c_name.clone(),
                 list_is_mut_param: *is_mut_param,
                 list_id: lid,
-                offset_expr,
+                index: affine_idx,
             });
             true
         }
         _ => false,
+    }
+}
+
+fn parse_affine_expr<'a>(
+    expr: &'a IrExpr,
+    j_name: &str,
+    modified_vars: &HashSet<String>,
+    affine_env: &HashMap<String, AffineExpr<'a>>,
+) -> Option<AffineExpr<'a>> {
+    if expr.ty != Type::Int {
+        return None;
+    }
+    if let Some(c) = parse_const_int(expr) {
+        return Some(AffineExpr::constant(c));
+    }
+    match &expr.kind {
+        IrExprKind::Var {
+            c_name,
+            is_mut_param: false,
+        } if c_name == j_name => Some(AffineExpr::induction(0)),
+        IrExprKind::Var { c_name, .. } => {
+            if let Some(aff) = affine_env.get(c_name) {
+                return Some(aff.clone());
+            }
+            if !modified_vars.contains(c_name) {
+                return Some(AffineExpr::invariant(expr));
+            }
+            None
+        }
+        IrExprKind::Unary {
+            op: crate::ast::UnaryOp::Neg,
+            expr: inner,
+        } => parse_affine_expr(inner, j_name, modified_vars, affine_env)?.checked_neg(),
+        IrExprKind::Cast {
+            expr: inner,
+            target_ty: Type::Int,
+        } if inner.ty == Type::Int => {
+            parse_affine_expr(inner, j_name, modified_vars, affine_env)
+        }
+        IrExprKind::Binary { op, left, right } => match op {
+            BinaryOp::Add => {
+                let l = parse_affine_expr(left, j_name, modified_vars, affine_env)?;
+                let r = parse_affine_expr(right, j_name, modified_vars, affine_env)?;
+                l.checked_add(&r)
+            }
+            BinaryOp::Sub => {
+                let l = parse_affine_expr(left, j_name, modified_vars, affine_env)?;
+                let r = parse_affine_expr(right, j_name, modified_vars, affine_env)?.checked_neg()?;
+                l.checked_add(&r)
+            }
+            BinaryOp::Mul => {
+                if let Some(k) = parse_const_int(right) {
+                    parse_affine_expr(left, j_name, modified_vars, affine_env)?.checked_scale(k)
+                } else if let Some(k) = parse_const_int(left) {
+                    parse_affine_expr(right, j_name, modified_vars, affine_env)?.checked_scale(k)
+                } else if is_pure_invariant(expr, j_name, modified_vars) {
+                    Some(AffineExpr::invariant(expr))
+                } else {
+                    None
+                }
+            }
+            BinaryOp::Shr => {
+                let sh = parse_const_int(right)?;
+                if !(0..64).contains(&sh) {
+                    return None;
+                }
+                let lhs = parse_affine_expr(left, j_name, modified_vars, affine_env)?;
+                if lhs.base_terms.is_empty() && lhs.const_disp == 0 && lhs.stride == 1 {
+                    let total_sh = lhs.shift_r.checked_add(sh as u32)?;
+                    if total_sh < 64 {
+                        return Some(AffineExpr::induction(total_sh));
+                    }
+                    return None;
+                }
+                if is_pure_invariant(expr, j_name, modified_vars) {
+                    return Some(AffineExpr::invariant(expr));
+                }
+                None
+            }
+            _ => {
+                if is_pure_invariant(expr, j_name, modified_vars) {
+                    Some(AffineExpr::invariant(expr))
+                } else {
+                    None
+                }
+            }
+        },
+        _ => None,
     }
 }
 
@@ -1278,9 +1607,22 @@ fn is_pure_invariant(expr: &IrExpr, j_name: &str, modified_vars: &HashSet<String
         IrExprKind::Unary { expr: inner, .. } | IrExprKind::Cast { expr: inner, .. } => {
             is_pure_invariant(inner, j_name, modified_vars)
         }
-        IrExprKind::Binary { left, right, .. } => {
-            is_pure_invariant(left, j_name, modified_vars)
-                && is_pure_invariant(right, j_name, modified_vars)
+        IrExprKind::Binary { op, left, right } => {
+            if !is_pure_invariant(left, j_name, modified_vars)
+                || !is_pure_invariant(right, j_name, modified_vars)
+            {
+                return false;
+            }
+            match op {
+                BinaryOp::Div | BinaryOp::Mod => false,
+                BinaryOp::Shl | BinaryOp::Shr => {
+                    let bits = int_bit_width(left.ty);
+                    bits.is_some_and(|bw| {
+                        parse_const_int(right).is_some_and(|c| c >= 0 && (c as u64) < (bw as u64))
+                    })
+                }
+                _ => true,
+            }
         }
         _ => false,
     }
