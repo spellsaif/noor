@@ -6,6 +6,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.4.2] - 2027-01-02
+
+### Added
+
+- **Generalized Loop BCE & Constant Shift Folding (`PR #31`)**:
+  - Extended `AffineAccess`/`AffineExpr` bounds-check elimination with `stride`, `shift_r`, `const_disp`, affine local aliases, coalesced checks, overflow-safe range helpers, zero-iteration guards, and mutation disqualification.
+  - Lowered in-range constant shifts directly to native C `<<` / `>>` while retaining panic-checked helpers for dynamic shifts.
+- **`List<T>` Capacity Control & Zero-Copy `with_split_mut` (`PR #32`)**:
+  - Added `List<T>.with_capacity(cap)`, `.reserve(additional)`, `.clear()`, and `.truncate(new_len)` with reverse-order drops for non-trivial elements and `for`-loop borrow safety.
+  - Added a zero-copy `with_split_mut` view fast path when callback slices are proven non-resizing.
+- **Sized Numeric & Plain-Struct C FFI (`PR #33`)**:
+  - Extended `extern fun` ABI types with `Int8`, `Int16`, `Int32`, `UInt8`, `UInt16`, `UInt32`, `UInt64`, `Float32`, and plain value structs (rejecting generic, owned-field, or custom-`drop` structs).
+- **`Option<ArenaRef<T>>` Niche Packing & Slice Stdlib (`PR #34`)**:
+  - Packed `Option<ArenaRef<T>>` into 16 bytes using `gen == 0ULL` as `None`.
+  - Adopted SIMD `String.find_byte`/`String.find` in `std/http.noor` and `std/string.noor`, and added `StrView.find_byte_in_slice` and `StrView.trim_slice` in `std/bytes.noor`.
+- **Capability Budgets, Counted-Loop BCE Upgrades, Exe Tree-Shaking, `x86-64-v3`, and `noor guide` (`PR #35`)**:
+  - Added `Capability::Ffi`, method-call/extern inference, `noor check --deny-caps <Caps>`, and JSON `caps` output under `noor check --caps --json`.
+  - Extended counted-loop BCE to inclusive `j <= limit` loops, positive invariant `j += step` strides, struct field accesses, and pure `std/math` calls.
+  - Added reachable-function tree-shaking (including `AsyncScopeSpawn` and unreachable async frame/poll pruning) with internal `static` linkage for executable builds.
+  - Enabled `-march=x86-64-v3` on x86_64 release builds (opt-out via `NOOR_CPU=generic`).
+  - Added `skills/noor/SKILL.md` and the `noor guide` CLI command.
+
+### Fixed
+
+- Split `LowerCtx::lower_builtin_expr` into small helper methods (`src/ir/lower/builtins.rs`) to shrink its debug stack frame from ~83 KB to <1 KB and prevent debug test stack overflows (`PR #32`).
+
 ## [0.4.1] - 2026-12-25
 
 ### Added
