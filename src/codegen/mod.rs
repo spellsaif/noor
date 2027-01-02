@@ -684,8 +684,19 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
         emitln!(out, "extern {ret_c} {}({params_c});", ext.name);
     }
 
+    let reachable_fns: Option<HashSet<String>> = if opts.emit_kind == EmitKind::Exe {
+        Some(compute_reachable_functions(program))
+    } else {
+        None
+    };
+
     // Forward declarations for all user functions, callbacks, and thread entrypoints.
     for func in &program.functions {
+        if let Some(ref rf) = reachable_fns
+            && !rf.contains(&func.c_name)
+        {
+            continue;
+        }
         emitln!(out, "{};", emit_signature(func, program, opts));
     }
     for cb in &program.callbacks {
@@ -1180,6 +1191,11 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
 
     // Function and method definitions.
     for func in &program.functions {
+        if let Some(ref rf) = reachable_fns
+            && !rf.contains(&func.c_name)
+        {
+            continue;
+        }
         if func.is_async {
             async_emit::emit_async_function(&mut out, func, program, opts);
         } else {
@@ -1434,6 +1450,86 @@ pub(super) fn mut_ptr_qual(ty: Type, program: &IrProgram, opts: CodegenOptions) 
     } else {
         ""
     }
+}
+
+fn collect_callees_in_stmts(stmts: &[IrStmt], out: &mut HashSet<String>) {
+    let _ = crate::ir::visit::find_in_stmts(
+        stmts,
+        &mut |s| {
+            if let IrStmt::AsyncScopeSpawn { fn_c_name, .. } = s {
+                out.insert(fn_c_name.clone());
+            }
+            None::<()>
+        },
+        &mut |_| None::<()>,
+    );
+    let _ = crate::ir::visit::find_in_stmts(stmts, &mut |_| None::<()>, &mut |e| {
+        if let IrExprKind::Call { c_callee, .. } = &e.kind {
+            out.insert(c_callee.clone());
+        }
+        None::<()>
+    });
+}
+
+fn compute_reachable_functions(program: &IrProgram) -> HashSet<String> {
+    let mut reachable = HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let enqueue = |name: String, r: &mut HashSet<String>, q: &mut std::collections::VecDeque<String>| {
+        if r.insert(name.clone()) {
+            q.push_back(name);
+        }
+    };
+
+    if program.functions.iter().any(|f| f.c_name == "noor_main") {
+        enqueue("noor_main".to_string(), &mut reachable, &mut queue);
+    } else {
+        // No main entrypoint (e.g. library or test harness without noor_main): keep all.
+        return program.functions.iter().map(|f| f.c_name.clone()).collect();
+    }
+
+    for st in &program.structs {
+        if let Some(df) = &st.drop_fn {
+            enqueue(df.clone(), &mut reachable, &mut queue);
+        }
+    }
+    for vt in &program.vtables {
+        for m in &vt.method_c_names {
+            enqueue(m.clone(), &mut reachable, &mut queue);
+        }
+    }
+    let mut seed_calls = HashSet::new();
+    for cb in &program.callbacks {
+        collect_callees_in_stmts(&cb.body, &mut seed_calls);
+    }
+    for th in &program.lifted_threads {
+        collect_callees_in_stmts(&th.body, &mut seed_calls);
+    }
+    for sp in &program.lifted_scope_spawns {
+        collect_callees_in_stmts(&sp.body, &mut seed_calls);
+    }
+    for cl in &program.lifted_closures {
+        collect_callees_in_stmts(&cl.body, &mut seed_calls);
+    }
+    for c in seed_calls {
+        enqueue(c, &mut reachable, &mut queue);
+    }
+
+    let fn_map: std::collections::HashMap<&str, &IrFunction> = program
+        .functions
+        .iter()
+        .map(|f| (f.c_name.as_str(), f))
+        .collect();
+
+    while let Some(cur) = queue.pop_front() {
+        if let Some(func) = fn_map.get(cur.as_str()) {
+            let mut found = HashSet::new();
+            collect_callees_in_stmts(&func.body, &mut found);
+            for callee in found {
+                enqueue(callee, &mut reachable, &mut queue);
+            }
+        }
+    }
+    reachable
 }
 
 #[cfg(test)]

@@ -26,9 +26,13 @@ enum Mode {
     Init,
     Fmt { check: bool, paths: Vec<String> },
     Lsp,
+    Guide,
     Tokens,
     Ast,
-    Check { show_caps: bool },
+    Check {
+        show_caps: bool,
+        deny_caps: Vec<noor::caps::Capability>,
+    },
     Test {
         release: bool,
         asan: bool,
@@ -106,7 +110,7 @@ fn main() -> ExitCode {
 
 fn format_usage(bin: &str) -> String {
     format!(
-        "Usage:\n  {0} --version | -V\n  {0} --help | -h | help\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} lsp [--stdlib <dir>]\n  {0} check [--caps] [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>] [-- <args>...]\n  {0} build [--emit <exe|staticlib|cdylib|c>] [--target <host|wasm32|android-arm64|ios-arm64>] [--emit-c[=<path>|-]] [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} test [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--json] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--json] [--error-format <text|json>] <file.noor>",
+        "Usage:\n  {0} --version | -V\n  {0} --help | -h | help\n  {0} init [dir]\n  {0} fmt [--check] [<file.noor|dir>...]\n  {0} lsp [--stdlib <dir>]\n  {0} guide\n  {0} check [--caps] [--deny-caps <Cap1,Cap2,...>] [--json] [--error-format <text|json>] [--stdlib <dir>] [<file.noor|dir>]\n  {0} run [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>] [-- <args>...]\n  {0} build [--emit <exe|staticlib|cdylib|c>] [--target <host|wasm32|android-arm64|ios-arm64>] [--emit-c[=<path>|-]] [-o|--output <path>] [--release] [--debug|-g] [--no-restrict] [--json] [--error-format <text|json>] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <tcc|clang|gcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} test [--filter|-k <pattern>] [--asan] [--release] [--no-restrict] [--json] [--allocator <system|jemalloc|tcmalloc|mimalloc>] [--cc <clang|gcc|tcc>] [--stdlib <dir>] [--link <lib>]... [<file.noor|dir>]\n  {0} [--tokens | --ast] [--stdlib <dir>] [--json] [--error-format <text|json>] <file.noor>",
         bin
     )
 }
@@ -120,7 +124,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
 
     let mut idx = 1;
     let mut subcmd = "build";
-    if matches!(args[idx].as_str(), "run" | "build" | "check" | "test" | "init" | "fmt" | "lsp") {
+    if matches!(args[idx].as_str(), "run" | "build" | "check" | "test" | "init" | "fmt" | "lsp" | "guide") {
         subcmd = args[idx].as_str();
         idx += 1;
     }
@@ -145,6 +149,7 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
     let mut emit_kind = EmitKind::Exe;
     let mut target = TargetKind::Host;
     let mut show_caps = false;
+    let mut deny_caps: Vec<noor::caps::Capability> = Vec::new();
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -159,6 +164,25 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
             "--asan" => asan = true,
             "--check" if subcmd == "fmt" => fmt_check = true,
             "--caps" if subcmd == "check" => show_caps = true,
+            "--deny-caps" if subcmd == "check" => {
+                idx += 1;
+                if idx >= args.len() {
+                    return Err("expected capability list after '--deny-caps'".to_string());
+                }
+                for cap in noor::caps::parse_cap_list(&args[idx])? {
+                    if !deny_caps.contains(&cap) {
+                        deny_caps.push(cap);
+                    }
+                }
+            }
+            arg if subcmd == "check" && arg.starts_with("--deny-caps=") => {
+                let spec = arg.trim_start_matches("--deny-caps=");
+                for cap in noor::caps::parse_cap_list(spec)? {
+                    if !deny_caps.contains(&cap) {
+                        deny_caps.push(cap);
+                    }
+                }
+            }
             "--no-restrict" => no_restrict = true,
             "--json" => error_format = ErrorFormat::Json,
             "--emit" => {
@@ -326,13 +350,16 @@ fn parse_cli(args: &[String]) -> Result<(Mode, Option<PathBuf>, ErrorFormat, Opt
     if subcmd == "lsp" {
         return Ok((Mode::Lsp, stdlib_dir, error_format, None));
     }
+    if subcmd == "guide" {
+        return Ok((Mode::Guide, stdlib_dir, error_format, None));
+    }
     if inspect_mode.is_some() && input_path.is_none() {
         return Err(usage());
     }
     let mode = match inspect_mode {
         Some("tokens") => Mode::Tokens,
         Some("ast") => Mode::Ast,
-        _ if subcmd == "check" => Mode::Check { show_caps },
+        _ if subcmd == "check" => Mode::Check { show_caps, deny_caps },
         _ if subcmd == "test" => Mode::Test {
             release,
             asan,
@@ -522,6 +549,10 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
         noor::lsp::run_stdio_server(stdlib_dir).map_err(Diagnostic::error)?;
         return Ok(0);
     }
+    if matches!(mode, Mode::Guide) {
+        print!("{}", include_str!("../skills/noor/SKILL.md"));
+        return Ok(0);
+    }
 
     let project = load_project_context(input_opt.as_deref()).map_err(Diagnostic::error)?;
     let mut load_opts = LoadOptions {
@@ -706,11 +737,11 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
 
     let cache = noor::cache::IncrementalCache::default_dir();
     let check_cache = noor::cache::IncrementalCache::default_check_dir();
-    let check_show_caps = match mode {
-        Mode::Check { show_caps } => Some(show_caps),
+    let check_opts = match &mode {
+        Mode::Check { show_caps, deny_caps } => Some((*show_caps, deny_caps.clone())),
         _ => None,
     };
-    let check_cache_key = if let Some(show_caps) = check_show_caps {
+    let check_cache_key = if let Some((show_caps, ref deny_caps)) = check_opts {
         let key = noor::cache::compute_fingerprint(
             "check",
             Path::new(&input_path),
@@ -718,7 +749,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
             &extra_c_sources,
             if show_caps { "caps=1" } else { "" },
         );
-        if check_cache.is_check_cached(key) && !show_caps {
+        if check_cache.is_check_cached(key) && !show_caps && deny_caps.is_empty() {
             if error_format == ErrorFormat::Json {
                 let escaped = input_path
                     .replace('\\', "\\\\")
@@ -736,7 +767,7 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
 
     // Stage 3: Type Checker (AST -> TypedProgram)
     let entry_src = fs::read_to_string(&input_path).ok();
-    let tc_res = if check_show_caps.is_some() {
+    let tc_res = if check_opts.is_some() {
         typecheck::check_all_with_tests(&program)
     } else {
         typecheck::check_all(&program)
@@ -774,7 +805,28 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
     let mut ir = ir::lower_and_check(&typed).map_err(wrap_err)?;
     ir.source_file = Some(input_path.clone());
 
-    if let Some(show_caps) = check_show_caps {
+    if let Some((show_caps, deny_caps)) = check_opts {
+        let inferred_caps = if show_caps || !deny_caps.is_empty() {
+            Some(noor::caps::infer_capabilities(&program))
+        } else {
+            None
+        };
+        if let Some(ref caps) = inferred_caps {
+            let violations = noor::caps::check_denied_capabilities(caps, &deny_caps);
+            if !violations.is_empty() {
+                let details: Vec<String> = violations
+                    .iter()
+                    .map(|(fn_name, hit)| {
+                        let list: Vec<&str> = hit.iter().map(|c| c.as_str()).collect();
+                        format!("{fn_name} uses denied capability [{}]", list.join(", "))
+                    })
+                    .collect();
+                return Err(Diagnostic::error(format!(
+                    "capability policy violation in '{input_path}': {}",
+                    details.join("; ")
+                )));
+            }
+        }
         let curr_defs = noor::cache::extract_def_fingerprints(&program);
         let prev_defs = check_cache.load_def_fingerprints(Path::new(&input_path));
         let def_diff = noor::cache::compute_def_diff(&prev_defs, &curr_defs);
@@ -788,14 +840,29 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
             let escaped = input_path
                 .replace('\\', "\\\\")
                 .replace('"', "\\\"");
-            println!(
-                "{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":{},\"total_defs\":{},\"cached_defs\":{},\"rechecked_defs\":{},\"sig_changed_defs\":{}}}",
-                typed.warnings.len(),
-                def_diff.total_defs,
-                def_diff.cached_defs,
-                def_diff.rechecked_defs.len(),
-                def_diff.sig_changed_defs.len()
-            );
+            if show_caps {
+                let caps_json = inferred_caps
+                    .as_ref()
+                    .map(noor::caps::format_capability_json)
+                    .unwrap_or_else(|| "{}".to_string());
+                println!(
+                    "{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":{},\"total_defs\":{},\"cached_defs\":{},\"rechecked_defs\":{},\"sig_changed_defs\":{},\"caps\":{caps_json}}}",
+                    typed.warnings.len(),
+                    def_diff.total_defs,
+                    def_diff.cached_defs,
+                    def_diff.rechecked_defs.len(),
+                    def_diff.sig_changed_defs.len()
+                );
+            } else {
+                println!(
+                    "{{\"ok\":true,\"file\":\"{escaped}\",\"warnings\":{},\"total_defs\":{},\"cached_defs\":{},\"rechecked_defs\":{},\"sig_changed_defs\":{}}}",
+                    typed.warnings.len(),
+                    def_diff.total_defs,
+                    def_diff.cached_defs,
+                    def_diff.rechecked_defs.len(),
+                    def_diff.sig_changed_defs.len()
+                );
+            }
         } else if typed.warnings.is_empty() {
             println!(
                 "Checked '{input_path}' (ok) [{} defs: {} cached, {} rechecked]",
@@ -813,9 +880,11 @@ fn run_cli(args: &[String], _error_format: ErrorFormat) -> Result<u8, Diagnostic
                 def_diff.rechecked_defs.len()
             );
         }
-        if show_caps {
-            let caps = noor::caps::infer_capabilities(&program);
-            print!("{}", noor::caps::format_capability_report(&caps));
+        if show_caps
+            && error_format != ErrorFormat::Json
+            && let Some(ref caps) = inferred_caps
+        {
+            print!("{}", noor::caps::format_capability_report(caps));
         }
         return Ok(0);
     }
@@ -1306,6 +1375,16 @@ fn compile_c(
             // Noor math functions return IEEE-754 NaN/Inf without exposing C errno,
             // allowing GCC/Clang to emit single hardware instructions (e.g. sqrtsd).
             cmd.arg("-fno-math-errno");
+            #[cfg(target_arch = "x86_64")]
+            {
+                let cpu_override = env::var("NOOR_CPU").unwrap_or_default();
+                if cpu_override != "generic"
+                    && std::is_x86_feature_detected!("avx2")
+                    && std::is_x86_feature_detected!("bmi2")
+                {
+                    cmd.arg("-march=x86-64-v3");
+                }
+            }
         }
 
         match cmd.output() {

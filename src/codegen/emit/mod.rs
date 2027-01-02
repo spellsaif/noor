@@ -227,7 +227,15 @@ pub(super) fn emit_signature(func: &IrFunction, program: &IrProgram, opts: Codeg
             .join(", ")
     };
 
-    format!("{ret} {}({params})", func.c_name)
+    let storage = if opts.emit_kind == CodegenOptions::default().emit_kind
+        && func.c_name != "noor_main"
+        && !func.is_async
+    {
+        "static "
+    } else {
+        ""
+    };
+    format!("{storage}{ret} {}({params})", func.c_name)
 }
 
 pub(super) fn emit_function(

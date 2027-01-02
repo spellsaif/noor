@@ -1070,14 +1070,19 @@ pub(super) fn try_emit_hoisted_while(
     thread_ret: Option<Type>,
     opts: CodegenOptions,
 ) -> bool {
-    // 1. Match `j < limit` where `j` is a local Int variable (`is_mut_param: false`).
-    let IrExprKind::Binary {
-        op: BinaryOp::Lt,
-        left,
-        right: limit_expr,
-    } = &cond.kind
-    else {
-        return false;
+    // 1. Match `j < limit` or `j <= limit` where `j` is a local Int variable (`is_mut_param: false`).
+    let (inclusive, left, limit_expr) = match &cond.kind {
+        IrExprKind::Binary {
+            op: BinaryOp::Lt,
+            left,
+            right,
+        } => (false, left.as_ref(), right.as_ref()),
+        IrExprKind::Binary {
+            op: BinaryOp::Lte,
+            left,
+            right,
+        } => (true, left.as_ref(), right.as_ref()),
+        _ => return false,
     };
     let IrExprKind::Var {
         c_name: j_name,
@@ -1090,15 +1095,14 @@ pub(super) fn try_emit_hoisted_while(
         return false;
     }
 
-    // 2. Match trailing `j += 1` (or `j = j + 1`) at the end of `body`.
+    // 2. Match trailing `j += step` (where step is Int constant 1 or a loop-invariant Int expr).
     let Some(last) = body.last() else {
         return false;
     };
     if body.len() < 2 {
         return false;
     }
-    let is_j_inc = matches!(
-        last,
+    let step_expr: Option<&IrExpr> = match last {
         IrStmt::Assign {
             target:
                 IrExpr {
@@ -1110,17 +1114,17 @@ pub(super) fn try_emit_hoisted_while(
                     ..
                 },
             op: AssignOp::AddAssign,
-            value:
-                IrExpr {
-                    kind: IrExprKind::Int(1),
-                    ..
-                },
+            value,
             ..
-        } if c_name == j_name
-    );
-    if !is_j_inc {
-        return false;
-    }
+        } if c_name == j_name && value.ty == Type::Int => {
+            if matches!(value.kind, IrExprKind::Int(1)) {
+                None
+            } else {
+                Some(value)
+            }
+        }
+        _ => return false,
+    };
 
     let core_body = &body[..body.len() - 1];
     emit_hoisted_counted_loop(
@@ -1128,6 +1132,8 @@ pub(super) fn try_emit_hoisted_while(
         j_name,
         None,
         limit_expr,
+        inclusive,
+        step_expr,
         core_body,
         Some((cond, body)),
         indent,
@@ -1161,6 +1167,8 @@ pub(super) fn try_emit_hoisted_for_range(
         var_c_name,
         Some(start),
         end,
+        false,
+        None,
         body,
         None,
         indent,
@@ -1177,6 +1185,8 @@ fn emit_hoisted_counted_loop(
     j_name: &str,
     start_expr: Option<&IrExpr>,
     limit_expr: &IrExpr,
+    inclusive: bool,
+    step_expr: Option<&IrExpr>,
     core_body: &[IrStmt],
     fallback_while: Option<(&IrExpr, &[IrStmt])>,
     indent: usize,
@@ -1208,8 +1218,13 @@ fn emit_hoisted_counted_loop(
     if modified_vars.contains(j_name) {
         return false;
     }
-    // `limit_expr` must be pure & loop-invariant.
+    // `limit_expr` and optional `step_expr` must be pure & loop-invariant.
     if !is_pure_invariant(limit_expr, j_name, &modified_vars) {
+        return false;
+    }
+    if let Some(st) = step_expr
+        && !is_pure_invariant(st, j_name, &modified_vars)
+    {
         return false;
     }
     // Every base term in `accesses` must be pure & loop-invariant with respect to the
@@ -1284,6 +1299,8 @@ fn emit_hoisted_counted_loop(
     let restrict_kw = if opts.emit_restrict { "restrict " } else { "" };
 
     let lim_var = format!("__noor_lim_{loop_id}");
+    let lim_excl_var = format!("__noor_lim_excl_{loop_id}");
+    let step_var = format!("__noor_step_{loop_id}");
     let ok_var = format!("__noor_ok_{loop_id}");
     let limit_c = emit_expr(limit_expr, program);
 
@@ -1293,10 +1310,26 @@ fn emit_hoisted_counted_loop(
         emitln!(out, "{pad1}long long {j_name} = {start_c};");
     }
     emitln!(out, "{pad1}long long {lim_var} = {limit_c};");
+    if let Some(st) = step_expr {
+        let step_c = emit_expr(st, program);
+        emitln!(out, "{pad1}long long {step_var} = {step_c};");
+    }
+    let cmp_op = if inclusive { "<=" } else { "<" };
+    emitln!(out, "{pad1}if ({j_name} {cmp_op} {lim_var}) {{");
     emitln!(out, "{pad1}int {ok_var} = 0;");
-    // Zero-iteration & non-negative induction guard: only evaluate base expressions
-    // and perform hoisted checks when the loop will actually execute.
-    emitln!(out, "{pad1}if ({j_name} >= 0LL && {j_name} < {lim_var}) {{");
+    // Zero-iteration, non-negative, and overflow-safe induction guard.
+    let exec_cond = match (inclusive, step_expr.is_some()) {
+        (false, false) => format!("{j_name} >= 0LL && {j_name} < {lim_var}"),
+        (true, false) => format!("{j_name} >= 0LL && {j_name} <= {lim_var} && {lim_var} < 9223372036854775807LL"),
+        (false, true) => format!("{step_var} > 0LL && {j_name} >= 0LL && {j_name} < {lim_var} && {lim_var} <= 9223372036854775807LL - {step_var}"),
+        (true, true) => format!("{step_var} > 0LL && {j_name} >= 0LL && {j_name} <= {lim_var} && {lim_var} < 9223372036854775807LL && {lim_var} <= 9223372036854775807LL - {step_var}"),
+    };
+    emitln!(out, "{pad1}if ({exec_cond}) {{");
+    if inclusive {
+        emitln!(out, "{pad2}long long {lim_excl_var} = {lim_var} + 1LL;");
+    } else {
+        emitln!(out, "{pad2}long long {lim_excl_var} = {lim_var};");
+    }
     emitln!(out, "{pad2}{ok_var} = 1;");
 
     for (g_idx, group) in check_groups.iter().enumerate() {
@@ -1317,7 +1350,7 @@ fn emit_hoisted_counted_loop(
         if is_trivial_stride1 {
             emitln!(
                 out,
-                "{pad2}if ({ok_var}) {ok_var} = ((unsigned long long)({lim_var} - 1LL) < (unsigned long long){len_expr});"
+                "{pad2}if ({ok_var}) {ok_var} = ((unsigned long long)({lim_excl_var} - 1LL) < (unsigned long long){len_expr});"
             );
             continue;
         }
@@ -1351,7 +1384,7 @@ fn emit_hoisted_counted_loop(
         let d_max_c = fmt_i64_c(group.d_max);
         emitln!(
             out,
-            "{pad3}if ({ok_var}) {ok_var} = noor_bce_range_ok({base_var}, {j_name}, {lim_var}, {stride_c}, {}U, {d_min_c}, {d_max_c}, {len_expr});",
+            "{pad3}if ({ok_var}) {ok_var} = noor_bce_range_ok({base_var}, {j_name}, {lim_excl_var}, {stride_c}, {}U, {d_min_c}, {d_max_c}, {len_expr});",
             group.shift_r
         );
         emitln!(out, "{pad2}}}");
@@ -1384,10 +1417,17 @@ fn emit_hoisted_counted_loop(
     }
 
     // Fast path loop: clean signed induction, zero inner bounds checks.
-    emitln!(
-        out,
-        "{pad2}for (; {j_name} < {lim_var}; {j_name}++) {{"
-    );
+    if step_expr.is_some() {
+        emitln!(
+            out,
+            "{pad2}for (; {j_name} {cmp_op} {lim_var}; {j_name} += {step_var}) {{"
+        );
+    } else {
+        emitln!(
+            out,
+            "{pad2}for (; {j_name} {cmp_op} {lim_var}; {j_name}++) {{"
+        );
+    }
     {
         let _guard = enter_fast_lists(fast_map);
         emit_block_with_thread_ret(
@@ -1433,6 +1473,7 @@ fn emit_hoisted_counted_loop(
         );
         emitln!(out, "{pad2}}}");
     }
+    emitln!(out, "{pad1}}}");
     emitln!(out, "{pad1}}}");
     emitln!(out, "{pad}}}");
     true
@@ -1485,15 +1526,29 @@ fn analyze_hoistable_stmts<'a>(
                         reassigned_vars.insert(c_name.clone());
                         affine_env.remove(c_name);
                     }
-                    IrExprKind::Index { .. } => {
-                        if !analyze_hoistable_expr(
-                            target,
-                            j_name,
-                            modified_vars,
-                            affine_env,
-                            accesses,
-                        ) {
-                            return false;
+                    IrExprKind::Index { .. } | IrExprKind::FieldAccess { .. } => {
+                        let mut root = target;
+                        while let IrExprKind::FieldAccess { base, .. } = &root.kind {
+                            root = base;
+                        }
+                        match &root.kind {
+                            IrExprKind::Var { c_name, .. } => {
+                                modified_vars.insert(c_name.clone());
+                                reassigned_vars.insert(c_name.clone());
+                                affine_env.remove(c_name);
+                            }
+                            IrExprKind::Index { .. } => {
+                                if !analyze_hoistable_expr(
+                                    target,
+                                    j_name,
+                                    modified_vars,
+                                    affine_env,
+                                    accesses,
+                                ) {
+                                    return false;
+                                }
+                            }
+                            _ => return false,
                         }
                     }
                     _ => return false,
@@ -1557,6 +1612,17 @@ fn analyze_hoistable_expr<'a>(
         | IrExprKind::Var { .. } => true,
         IrExprKind::Unary { expr: inner, .. } | IrExprKind::Cast { expr: inner, .. } => {
             analyze_hoistable_expr(inner, j_name, modified_vars, affine_env, accesses)
+        }
+        IrExprKind::FieldAccess { base, .. } => {
+            analyze_hoistable_expr(base, j_name, modified_vars, affine_env, accesses)
+        }
+        IrExprKind::Call { c_callee, args } if is_pure_math_callee(c_callee) => {
+            args.iter().all(|a| match a {
+                IrCallArg::Value { mode: ParamMode::In, expr } => {
+                    analyze_hoistable_expr(expr, j_name, modified_vars, affine_env, accesses)
+                }
+                _ => false,
+            })
         }
         IrExprKind::Binary { left, right, .. } => {
             analyze_hoistable_expr(left, j_name, modified_vars, affine_env, accesses)
@@ -1703,4 +1769,16 @@ fn is_pure_invariant(expr: &IrExpr, j_name: &str, modified_vars: &HashSet<String
         }
         _ => false,
     }
+}
+
+
+fn is_pure_math_callee(c_callee: &str) -> bool {
+    const PURE_SUFFIXES: &[&str] = &[
+        "_sqrt", "_floor", "_ceil", "_round", "_trunc", "_abs", "_fabs",
+        "_sin", "_cos", "_tan", "_asin", "_acos", "_atan", "_atan2",
+        "_exp", "_log", "_log2", "_log10", "_pow", "_hypot", "_min", "_max",
+        "_abs_int", "_min_int", "_max_int", "_clamp_int",
+    ];
+    (c_callee.starts_with("noor___noor_m") || c_callee.starts_with("noor_math_"))
+        && PURE_SUFFIXES.iter().any(|suf| c_callee.ends_with(suf))
 }
