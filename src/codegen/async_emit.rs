@@ -340,13 +340,35 @@ fn emit_reactor_runtime(out: &mut String) {
     out.push('\n');
 }
 
-pub(super) fn emit_all_async_frames_and_decls(out: &mut String, program: &IrProgram) {
+pub(super) fn emit_all_async_frames_and_decls(
+    out: &mut String,
+    program: &IrProgram,
+    reachable_fns: Option<&HashSet<String>>,
+) {
     emit_reactor_runtime(out);
 
     let mut fn_by_fid: HashMap<FutureId, &IrFunction> = HashMap::new();
     for func in &program.functions {
         if let Some(fid) = func.future_id {
             fn_by_fid.insert(fid, func);
+        }
+    }
+
+    fn is_future_reachable(
+        fid: FutureId,
+        program: &IrProgram,
+        fn_by_fid: &HashMap<FutureId, &IrFunction>,
+        reachable: &HashSet<String>,
+    ) -> bool {
+        match program.futures[fid.0].kind {
+            FutureKind::Yield | FutureKind::Sleep => true,
+            FutureKind::User => fn_by_fid
+                .get(&fid)
+                .is_some_and(|func| reachable.contains(&func.c_name)),
+            FutureKind::Join(f1, f2) | FutureKind::Select(f1, f2) => {
+                is_future_reachable(f1, program, fn_by_fid, reachable)
+                    && is_future_reachable(f2, program, fn_by_fid, reachable)
+            }
         }
     }
 
@@ -500,8 +522,14 @@ NOOR_UNUSED static inline void __noor_spawn_{fc}(noor_{fc} __fut) {{ noor_{fc} *
     }
 
     for i in 0..program.futures.len() {
+        let fid = FutureId(i);
+        if let Some(rf) = reachable_fns
+            && !is_future_reachable(fid, program, &fn_by_fid, rf)
+        {
+            continue;
+        }
         emit_one(
-            FutureId(i),
+            fid,
             program,
             &fn_by_fid,
             &mut emitted,

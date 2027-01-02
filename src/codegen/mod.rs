@@ -1168,7 +1168,7 @@ NOOR_UNUSED static inline void noor_drop_File(noor_File *f) {{ if (f->fp) {{ fcl
     emit_string_try_slice_helper(&mut out, program);
 
     if !program.futures.is_empty() {
-        async_emit::emit_all_async_frames_and_decls(&mut out, program);
+        async_emit::emit_all_async_frames_and_decls(&mut out, program, reachable_fns.as_ref());
     }
 
     // Lifted non-escaping scoped callback helpers & lifted thread entrypoints.
